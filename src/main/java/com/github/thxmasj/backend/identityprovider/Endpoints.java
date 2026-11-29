@@ -57,10 +57,10 @@ final class Endpoints {
   /// The BCrypt hashes of the secrets of the imported clients, by client id
   private final Map<String, String> importedSecretHashes;
 
-  /// @param keys     the signing keys, or null for an inbox only giving its entity models
+  /// @param keys     the signing keys, or null for an inbox only giving its entity types
   /// @param upstream the client of the provider users sign in with, or null if users can't sign in. It is discovered
-  ///                 here, if it isn't already, as the response to an authorization request is created at once with
-  ///                 the URL of the provider, so it blocks until the provider has answered, or fails if it can't be used.
+  ///                 here, if it isn't already, as the response to an authorization request is created at once with the
+  ///                 URL of the provider, so it blocks until the provider has answered, or fails if it can't be used.
   Endpoints(Keys keys, OpenIdConnectClient upstream, Map<String, String> importedSecretHashes) {
     this.keys = keys;
     this.upstream = upstream;
@@ -154,8 +154,8 @@ final class Endpoints {
     return new Tokens.Refusal(null, "invalid_client", "Clients must authenticate with HTTP Basic");
   }
 
-  /// The error response of RFC 6749 section 5.2 to a request to the token endpoint which isn't authenticated, or null if
-  /// it is
+  /// The error response of RFC 6749 section 5.2 to a request to the token endpoint which isn't authenticated, or null
+  /// if it is
   private HttpResponse<byte[]> unauthenticatedRefusal(HttpRequest<byte[]> request) {
     Tokens.Refusal refusal = unauthenticated(request);
     if (refusal == null)
@@ -377,8 +377,8 @@ final class Endpoints {
     return Form.parse(request.uri().getRawQuery());
   }
 
-  /// Authorizes a request to the UserInfo endpoint of OpenID Connect Core section 5.3 for the `jti` of its access token,
-  /// which must have the scope `openid`
+  /// Authorizes a request to the UserInfo endpoint of OpenID Connect Core section 5.3 for the `jti` of its access
+  /// token, which must have the scope `openid`
   Authorization userInfoAuthorization(HttpRequest<byte[]> request, String tokenId) {
     return HttpInbox.<String>bearerToken(keys::verify, realm(), (token, _) -> Keys.tokenId(token), "openid")
         .apply(request, tokenId);

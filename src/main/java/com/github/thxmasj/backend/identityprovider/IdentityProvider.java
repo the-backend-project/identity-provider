@@ -31,7 +31,8 @@ import reactor.netty.DisposableServer;
 /// Usage:
 ///
 /// - `identity-provider` serves HTTP on `$PORT` until terminated.
-/// - `identity-provider migrate` creates the database schema and exits. Run it as a one-off admin process before serving.
+/// - `identity-provider migrate` creates the database schema and exits. Run it as a one-off admin process before
+/// serving.
 /// - `identity-provider generate-key` prints a JWK set with a new signing key, for `$SIGNING_KEYS`.
 ///
 /// A process which resolves the configuration otherwise, e.g. the signing keys from a key vault, runs the identity
@@ -129,7 +130,7 @@ public final class IdentityProvider {
     Database database = Database.named(config.database());
     return new StateMachine(
         null,
-        inbox.entityModels(),
+        inbox.entityTypes(),
         new DataSourceBuilder(database, config.databaseConfig()).buildPooled(),
         null, // The schema is created by the migrate admin process
         config.schema(),
