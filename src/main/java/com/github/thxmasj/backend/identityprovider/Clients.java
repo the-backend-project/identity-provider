@@ -7,7 +7,6 @@ import static com.github.thxmasj.backend.core.TransitionModelBuilder.WithEvent.o
 import static com.github.thxmasj.backend.core.Tuples.tuple;
 import static com.github.thxmasj.backend.http.inbox.HttpInbox.Request;
 
-import com.github.thxmasj.backend.core.BasicEventType;
 import com.github.thxmasj.backend.core.DataType;
 import com.github.thxmasj.backend.core.EntityId;
 import com.github.thxmasj.backend.core.EntityType;
@@ -80,19 +79,19 @@ public interface Clients {
 
   }
 
-  EventType<String, String> ClientIdClaimed = BasicEventType.of(
+  EventType<String, String> ClientIdClaimed = EventType.of(
       "Client id claimed",
       UUID.fromString("c4a1e8f2-93b7-4d06-8e5a-2f7b1c9d4e63"),
       DataType.string()
   );
   IdEntityType ClientIds = IdEntityType.of("ClientIds", UUID.fromString("5e8b2d7a-1f4c-4a93-b6e0-8c3d9f2a7b15"), ClientIdClaimed);
 
-  EventType<Registration, Registration> ClientRegistered = BasicEventType.of(
+  EventType<Registration, Registration> ClientRegistered = EventType.of(
       "Client registered",
       UUID.fromString("a9d4f1c7-3e62-4b8a-9f05-6c2e8d1b4a37"),
       DataType.json(Registration.class)
   );
-  EventType<Void, Registration> ClientLookedUp = BasicEventType.notStored(
+  EventType.NotStored<Void, Registration> ClientLookedUp = EventType.notStored(
       "Client looked up",
       UUID.fromString("e2b7c9a4-58d1-4f6e-a3b0-9d4c1e7f2a86"),
       DataType.none(),
@@ -113,19 +112,19 @@ public interface Clients {
 
   }
 
-  EventType<RegistrationRequest, Void> RegistrationRequested = BasicEventType.of(
+  EventType<RegistrationRequest, Void> RegistrationRequested = EventType.of(
       "Registration requested",
       UUID.fromString("3c9f6e1b-7a24-4d58-b1e3-0f5a8c2d6e94"),
       DataType.json(RegistrationRequest.class),
       DataType.none()
   );
-  EventType<Tuple2<RegistrationRequest, EntityId>, Registration> RegistrationAccepted = BasicEventType.of(
+  EventType<Tuple2<RegistrationRequest, EntityId>, Registration> RegistrationAccepted = EventType.of(
       "Registration accepted",
       UUID.fromString("8d2a5f7c-4b91-4e36-a0c8-1e7f3b9d5a24"),
       DataType.unknown(),
       DataType.json(Registration.class)
   );
-  EventType<Registration, Registration> RegistrationRejected = BasicEventType.of(
+  EventType<Registration, Registration> RegistrationRejected = EventType.of(
       "Registration rejected",
       UUID.fromString("1a7e4c9d-2f63-4b05-8e9a-6d3c0b8f1e72"),
       DataType.json(Registration.class)
