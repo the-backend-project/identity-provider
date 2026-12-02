@@ -41,6 +41,7 @@ services:
       - ./database/init.sql:/init.sql:ro
     environment:
       SQLCMDPASSWORD: A_Str0ng_Required_Password
+      IDP_ADMIN_PASSWORD: Idp_Admin_Passw0rd
       IDP_PASSWORD: Idp_Passw0rd
       IDP_BACKOFFICE_PASSWORD: Idp_Backoffice_Passw0rd
     entrypoint:
@@ -59,8 +60,8 @@ services:
         condition: service_completed_successfully
     environment:
       <<: *database
-      DATABASE_USER: sa
-      DATABASE_PASSWORD: A_Str0ng_Required_Password
+      DATABASE_USER: idp_admin
+      DATABASE_PASSWORD: Idp_Admin_Passw0rd
       DATABASE_ROLE: IdentityProvider
 
   app:
@@ -97,8 +98,8 @@ services:
         condition: service_completed_successfully
     environment:
       <<: *database
-      DATABASE_USER: sa
-      DATABASE_PASSWORD: A_Str0ng_Required_Password
+      DATABASE_USER: idp_admin
+      DATABASE_PASSWORD: Idp_Admin_Passw0rd
       DATABASE_ROLE: IdentityProviderBackoffice
 
   backoffice:
