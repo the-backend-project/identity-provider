@@ -1,6 +1,6 @@
 # Identity provider
 
-The `apps/identity-provider` module is an OAuth 2.0 authorization server for the
+The `modules/apps/identity-provider/app` module is an OAuth 2.0 authorization server for the
 [client credentials grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.4), built with the HTTP inbox and the
 state machine. Clients get access tokens to call other services with, and the services verify the tokens with the
 identity provider's public keys, e.g. with the HTTP inbox's [`bearerToken` authorizer](http-inbox.md#access-tokens).
@@ -196,7 +196,7 @@ every 30 seconds.
 
 ## Backoffice
 
-The [backoffice](backoffice.md) of the identity provider, `apps/identity-provider-backoffice`, is an application of
+The [backoffice](backoffice.md) of the identity provider, `modules/apps/identity-provider/backoffice`, is an application of
 its own, in which users look up the clients, authorizations and token requests, with the inbox requests which made
 them. It reads the schema of the identity provider, `identity_provider`, with a role which may only read it, and keeps
 its sessions in a schema of its own, `identity_provider_backoffice`. As the identity provider is public, its backoffice
@@ -279,7 +279,7 @@ clients are registered by `(import)`, which is no client id.
 
 ## Running
 
-Requires Docker (or Podman) with Compose. From the `apps/identity-provider` directory:
+Requires Docker (or Podman) with Compose. From the `modules/apps/identity-provider` directory:
 
 ```shell
 docker compose build migrate
@@ -306,7 +306,7 @@ Like the [demo](hello-world.md), the image holds a native executable built with 
 `scratch`. It can also be built alone, from the repository root:
 
 ```shell
-docker build -f apps/identity-provider/Dockerfile -t tits-identity-provider .
+docker build -f modules/apps/identity-provider/app/Dockerfile -t tits-identity-provider .
 ```
 
 To run the identity provider in Azure, see [Deploying to Azure Functions](azure-functions.md#deploying-the-identity-provider).

@@ -51,8 +51,8 @@ services:
 
   migrate:
     build:
-      context: ../..
-      dockerfile: apps/identity-provider/Dockerfile
+      context: ../../..
+      dockerfile: modules/apps/identity-provider/app/Dockerfile
     image: tits-identity-provider
     command: migrate
     depends_on:
@@ -89,8 +89,8 @@ services:
 
   backoffice-migrate:
     build:
-      context: ../..
-      dockerfile: apps/identity-provider-backoffice/Dockerfile
+      context: ../../..
+      dockerfile: modules/apps/identity-provider/backoffice/Dockerfile
     image: tits-identity-provider-backoffice
     command: migrate
     depends_on:
