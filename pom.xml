@@ -8,7 +8,7 @@
     <parent>
         <groupId>com.github.thxmasj.backend</groupId>
         <artifactId>backend-apps</artifactId>
-        <version>0.3.0-SNAPSHOT</version>
+        <version>0.4.0-SNAPSHOT</version>
     </parent>
 
     <!-- The identity provider: its domain, and its processes, the API and the backoffice -->
