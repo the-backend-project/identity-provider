@@ -1,7 +1,7 @@
 package com.github.thxmasj.backend.identityprovider.backoffice;
 
 import com.github.thxmasj.backend.backoffice.BackofficeApp;
-import com.github.thxmasj.backend.identityprovider.Inbox;
+import com.github.thxmasj.backend.identityprovider.api.Inbox;
 import java.time.Duration;
 
 /// The backoffice of the identity provider, an application of its own which reads the entities of the

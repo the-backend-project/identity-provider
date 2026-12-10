@@ -8,8 +8,8 @@ import com.github.thxmasj.backend.backoffice.BackofficeApp;
 import com.github.thxmasj.backend.core.StateMachine;
 import com.github.thxmasj.backend.core.database.DataSourceBuilder;
 import com.github.thxmasj.backend.core.database.Database;
-import com.github.thxmasj.backend.identityprovider.IdentityProvider;
-import com.github.thxmasj.backend.identityprovider.Inbox;
+import com.github.thxmasj.backend.identityprovider.api.IdentityProvider;
+import com.github.thxmasj.backend.identityprovider.api.Inbox;
 import java.time.Duration;
 import com.sun.net.httpserver.HttpServer;
 import java.net.InetAddress;
@@ -60,7 +60,7 @@ public class IdentityProviderBackofficeTest {
     // The application is migrated into its own schema, which the backoffice is given as APPLICATION_SCHEMA
     var applicationAdmin = new HashMap<>(admin);
     applicationAdmin.put("DATABASE_SCHEMA", applicationSchema);
-    IdentityProvider.migrate(com.github.thxmasj.backend.identityprovider.Config.fromEnvironment(applicationAdmin));
+    IdentityProvider.migrate(com.github.thxmasj.backend.identityprovider.api.Config.fromEnvironment(applicationAdmin));
     BackofficeApp.migrate(BackofficeApp.Config.fromEnvironment(admin, "identity_provider", false));
     var config = BackofficeApp.Config.fromEnvironment(env("testlogin", "Please_hide_me!", issuer), "identity_provider", true);
     DataSource dataSource = new DataSourceBuilder(Database.named(config.database()), config.databaseConfig()).buildPooled();

@@ -11,12 +11,13 @@
         <version>0.3.0-SNAPSHOT</version>
     </parent>
 
-    <!-- The identity provider and its backoffice -->
+    <!-- The identity provider: its domain, and its processes, the API and the backoffice -->
     <artifactId>backend-identity-provider</artifactId>
     <packaging>pom</packaging>
 
     <modules>
-        <module>app</module>
+        <module>domain</module>
+        <module>api</module>
         <module>backoffice</module>
     </modules>
 

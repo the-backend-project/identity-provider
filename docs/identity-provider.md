@@ -1,6 +1,6 @@
 # Identity provider
 
-The `modules/apps/identity-provider/app` module is an OAuth 2.0 authorization server for the
+The identity provider, `modules/apps/identity-provider`, is an OAuth 2.0 authorization server for the
 [client credentials grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.4), built with the HTTP inbox and the
 state machine. Clients get access tokens to call other services with, and the services verify the tokens with the
 identity provider's public keys, e.g. with the HTTP inbox's [`bearerToken` authorizer](http-inbox.md#access-tokens).
@@ -9,6 +9,12 @@ It is also an [OpenID Connect](https://openid.net/specs/openid-connect-core-1_0.
 [authorization code flow](https://www.rfc-editor.org/rfc/rfc6749#section-4.1), so web apps can sign users in with it
 (see [Signing users in](#signing-users-in)). Users sign in with an upstream OpenID Connect provider, e.g. Microsoft
 Entra ID, so they keep their single sign-on and no passwords are kept here.
+
+It has the [modules of an app](apps.md#modules-of-an-app). `domain` holds the clients, the token requests, the
+authorizations and the sign-ins with the upstream provider, which answer the requests with the replies of `Replies`,
+whatever the requests are. `api` holds the endpoints: the inbox requests routing to the entities, what they do with
+credentials and how their responses are made of the replies, the signing keys, the imported clients, the configuration
+and the main class. `backoffice` holds the backoffice.
 
 ## Model
 
@@ -283,7 +289,7 @@ Requires Docker (or Podman) with Compose. From the `modules/apps/identity-provid
 
 ```shell
 docker compose build migrate
-export SIGNING_KEYS=$(docker run --rm tits-identity-provider generate-key)
+export SIGNING_KEYS=$(docker run --rm identity-provider-api generate-key)
 docker compose up
 ```
 
@@ -297,7 +303,7 @@ curl -u admin:A_local_bootstrap_secret_of_32_characters -d grant_type=client_cre
 Compose also runs the [backoffice](#backoffice), at http://localhost:8081/backoffice/, with a login and role of its
 own and an imported client of its own. Build its image with `docker compose build migrate backoffice-migrate`. Users
 sign in to it with an upstream provider, so add `UPSTREAM_ISSUER`, `UPSTREAM_CLIENT_ID` and `UPSTREAM_CLIENT_SECRET`
-to the environment of `app`, and set `BACKOFFICE_USERS` to the email addresses of the users, separated by commas.
+to the environment of `api`, and set `BACKOFFICE_USERS` to the email addresses of the users, separated by commas.
 Without an upstream provider, the backoffice tells that the identity provider can't be reached. The backoffice shares
 the network of the identity provider, so the identity provider is at `localhost:8080` for both the browser and the
 backoffice, which the issuer must be.
@@ -306,12 +312,12 @@ Like the [demo](hello-world.md), the image holds a native executable built with 
 `scratch`. It can also be built alone, from the repository root:
 
 ```shell
-docker build -f modules/apps/identity-provider/app/Dockerfile -t tits-identity-provider .
+docker build -f modules/apps/identity-provider/api/Dockerfile -t identity-provider-api .
 ```
 
 To run the identity provider in Azure, see [Deploying to Azure Functions](azure-functions.md#deploying-the-identity-provider).
 
-The identity provider's own reachability metadata registers its records, which Jackson reads the components of, and
+The identity provider's own reachability metadata, in the module `identity-provider-api`, registers its records, which Jackson reads the components of, and
 the constructors the JSON parser of Nimbus JOSE + JWT creates collections with. Check it as described for the
 [demo](hello-world.md#reachability-metadata).
 

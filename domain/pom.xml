@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <parent>
+    <groupId>com.github.thxmasj.backend</groupId>
+    <artifactId>backend-identity-provider</artifactId>
+    <version>0.3.0-SNAPSHOT</version>
+  </parent>
+  <modelVersion>4.0.0</modelVersion>
+
+  <!-- The entity types of the identity provider, which its processes share. A library of the application, not a
+       process: no main class and no native image. -->
+  <artifactId>identity-provider-domain</artifactId>
+
+  <properties>
+    <java.module.name>com.github.thxmasj.backend.identityprovider</java.module.name>
+    <!-- Not a library of the project -->
+    <maven.deploy.skip>true</maven.deploy.skip>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <!-- The entities answer the requests that trigger events on them on the requests of the inbox, whatever the
+           requests are -->
+      <groupId>com.github.thxmasj.backend</groupId>
+      <artifactId>http-inbox</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <!-- The code of the upstream provider is redeemed by an outbox request -->
+      <groupId>com.github.thxmasj.backend</groupId>
+      <artifactId>http-outbox</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.nimbusds</groupId>
+      <artifactId>nimbus-jose-jwt</artifactId>
+    </dependency>
+  </dependencies>
+
+</project>

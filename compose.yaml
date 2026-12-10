@@ -2,7 +2,7 @@
 # directory:
 #
 #   docker compose build migrate
-#   export SIGNING_KEYS=$(docker run --rm tits-identity-provider generate-key)
+#   export SIGNING_KEYS=$(docker run --rm identity-provider-api generate-key)
 #   docker compose up
 #
 # and get a token for the bootstrap client:
@@ -11,7 +11,7 @@
 #
 # Its backoffice is at http://localhost:8081/backoffice/, signing its users in with the identity provider. Users sign in
 # with an upstream provider, so add UPSTREAM_ISSUER, UPSTREAM_CLIENT_ID and UPSTREAM_CLIENT_SECRET to the environment
-# of app to sign in, and set BACKOFFICE_USERS to the email addresses of the users permitted, separated by commas. Build
+# of api to sign in, and set BACKOFFICE_USERS to the email addresses of the users permitted, separated by commas. Build
 # its image too:
 #
 #   docker compose build migrate backoffice-migrate
@@ -52,8 +52,8 @@ services:
   migrate:
     build:
       context: ../../..
-      dockerfile: modules/apps/identity-provider/app/Dockerfile
-    image: tits-identity-provider
+      dockerfile: modules/apps/identity-provider/api/Dockerfile
+    image: identity-provider-api
     command: migrate
     depends_on:
       database-init:
@@ -64,8 +64,8 @@ services:
       DATABASE_PASSWORD: Idp_Admin_Passw0rd
       DATABASE_ROLE: IdentityProvider
 
-  app:
-    image: tits-identity-provider
+  api:
+    image: identity-provider-api
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -78,7 +78,7 @@ services:
       DATABASE_USER: idp
       DATABASE_PASSWORD: Idp_Passw0rd
       ISSUER: http://localhost:8080
-      # Generated with: docker run --rm tits-identity-provider generate-key
+      # Generated with: docker run --rm identity-provider-api generate-key
       SIGNING_KEYS: ${SIGNING_KEYS}
       BOOTSTRAP_CLIENT_ID: admin
       BOOTSTRAP_CLIENT_SECRET: A_local_bootstrap_secret_of_32_characters
@@ -91,7 +91,7 @@ services:
     build:
       context: ../../..
       dockerfile: modules/apps/identity-provider/backoffice/Dockerfile
-    image: tits-identity-provider-backoffice
+    image: identity-provider-backoffice
     command: migrate
     depends_on:
       migrate:
@@ -103,14 +103,14 @@ services:
       DATABASE_ROLE: IdentityProviderBackoffice
 
   backoffice:
-    image: tits-identity-provider-backoffice
+    image: identity-provider-backoffice
     depends_on:
       backoffice-migrate:
         condition: service_completed_successfully
-      app:
+      api:
         condition: service_started
     # The identity provider is at localhost:8080 for the backoffice as for the browser, which its issuer must be
-    network_mode: service:app
+    network_mode: service:api
     environment:
       <<: *database
       DATABASE_USER: idp_backoffice

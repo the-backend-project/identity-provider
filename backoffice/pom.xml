@@ -54,9 +54,10 @@
 
   <dependencies>
     <dependency>
-      <!-- The entity types of the application, which the backoffice reads the entities of -->
+      <!-- The entity types of the application, those of its domain and of the requests of its API, which the backoffice
+           reads the entities of -->
       <groupId>com.github.thxmasj.backend</groupId>
-      <artifactId>identity-provider</artifactId>
+      <artifactId>identity-provider-api</artifactId>
       <version>${project.version}</version>
     </dependency>
     <dependency>
