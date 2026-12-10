@@ -15,8 +15,6 @@
 
   <properties>
     <java.module.name>com.github.thxmasj.backend.identityprovider</java.module.name>
-    <!-- Not a library of the project -->
-    <maven.deploy.skip>true</maven.deploy.skip>
   </properties>
 
   <dependencies>

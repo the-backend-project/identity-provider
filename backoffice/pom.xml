@@ -13,8 +13,6 @@
 
   <properties>
     <java.module.name>com.github.thxmasj.backend.identityprovider.backoffice</java.module.name>
-    <!-- Not a library -->
-    <maven.deploy.skip>true</maven.deploy.skip>
   </properties>
 
   <build>
