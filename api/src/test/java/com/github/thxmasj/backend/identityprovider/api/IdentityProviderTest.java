@@ -8,14 +8,15 @@ import com.github.thxmasj.backend.core.DataType;
 import com.github.thxmasj.backend.core.EntityType;
 import com.github.thxmasj.backend.core.Severity;
 import com.github.thxmasj.backend.core.StateMachine;
-import com.github.thxmasj.backend.http.AccessTokenSupplier;
-import com.github.thxmasj.backend.http.NettyHttpClient;
-import com.github.thxmasj.backend.http.NettyHttpClientBuilder;
 import com.github.thxmasj.backend.core.test.Init;
-import com.github.thxmasj.backend.http.JdkHttpClient;
 import com.github.thxmasj.backend.http.inbox.Form;
 import com.github.thxmasj.backend.http.inbox.HttpInbox;
+import com.github.thxmasj.backend.http.inbox.HttpServer;
 import com.github.thxmasj.backend.http.inbox.Secrets;
+import com.github.thxmasj.backend.http.outbox.AccessTokenSupplier;
+import com.github.thxmasj.backend.http.outbox.JdkHttpClient;
+import com.github.thxmasj.backend.http.outbox.NettyHttpClient;
+import com.github.thxmasj.backend.http.outbox.NettyHttpClientBuilder;
 import com.github.thxmasj.backend.identityprovider.Clients;
 import com.github.thxmasj.backend.identityprovider.Tokens;
 import com.github.thxmasj.backend.identityprovider.api.Config.BootstrapClient;
@@ -72,7 +73,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
-import reactor.netty.DisposableServer;
 import tools.jackson.databind.JsonNode;
 
 /// Runs the identity provider against the test database, with a bootstrapped client registering the other clients,
@@ -102,7 +102,7 @@ public class IdentityProviderTest {
   private static final String schema = UUID.randomUUID().toString();
   private static HttpInbox inbox;
   private static StateMachine stateMachine;
-  private static DisposableServer server;
+  private static HttpServer.Listening server;
   private static String adminToken;
   private static String partnerHash;
   private static List<ImportedClient> importedClients;
@@ -135,7 +135,7 @@ public class IdentityProviderTest {
 
   @AfterAll
   public static void tearDown() throws Exception {
-    server.disposeNow();
+    server.close();
     upstream.close();
     stateMachine.close();
   }

@@ -9,11 +9,12 @@ import com.github.thxmasj.backend.core.StateMachine;
 import com.github.thxmasj.backend.core.database.DataSourceBuilder;
 import com.github.thxmasj.backend.core.database.Database;
 import com.github.thxmasj.backend.http.HttpResponse;
-import com.github.thxmasj.backend.http.JdkHttpClient;
 import com.github.thxmasj.backend.http.inbox.HttpInbox;
-import com.github.thxmasj.backend.http.inbox.HttpInboxListener;
+import com.github.thxmasj.backend.http.inbox.HttpServer;
+import com.github.thxmasj.backend.http.inbox.NettyHttpServer;
 import com.github.thxmasj.backend.http.inbox.OpenIdConnectClient;
 import com.github.thxmasj.backend.http.inbox.Secrets;
+import com.github.thxmasj.backend.http.outbox.JdkHttpClient;
 import com.github.thxmasj.backend.identityprovider.Clients;
 import com.github.thxmasj.backend.identityprovider.api.Config.BootstrapClient;
 import com.github.thxmasj.backend.identityprovider.api.ImportedClients.ImportedClient;
@@ -23,7 +24,6 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import reactor.netty.DisposableServer;
 
 /// An OAuth 2.0 authorization server for the client credentials grant, and an OpenID Connect provider for the
 /// authorization code flow, built with the HTTP inbox and the state machine. Clients are registered by other clients,
@@ -62,7 +62,7 @@ public final class IdentityProvider {
         Keys keys = keys(config.requireServing(), Clock.systemUTC());
         StateMachine stateMachine;
         HttpInbox inbox;
-        DisposableServer server;
+        HttpServer.Listening server;
         try {
           OpenIdConnectClient upstream = config.upstream() != null ? upstream(config.upstream(), config.issuer()) : null;
           inbox = inbox(config, keys, upstream);
@@ -86,8 +86,12 @@ public final class IdentityProvider {
         System.out.println("Listening on port " + server.port() + " after " + Duration.ofNanos(System.nanoTime() - t0).toMillis() + " ms");
         // A container runtime stops the process with SIGTERM, which runs the shutdown hooks
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-          server.disposeNow(Duration.ofSeconds(10));
-          System.out.println("Stopped listening");
+          try {
+            server.close();
+            System.out.println("Stopped listening");
+          } catch (RuntimeException e) {
+            System.err.println("Failed to stop listening: " + e);
+          }
           try {
             stateMachine.close();
             System.out.println("Stopped state machine");
@@ -95,7 +99,7 @@ public final class IdentityProvider {
             System.err.println("Failed to stop state machine: " + e);
           }
         }));
-        server.onDispose().block();
+        server.awaitClosed();
       }
       case "migrate" -> {
         migrate(config);
@@ -153,8 +157,8 @@ public final class IdentityProvider {
   }
 
   /// Serves the inbox, whose requests handle the credentials themselves, so it has no filter in front of it
-  static DisposableServer serve(StateMachine stateMachine, HttpInbox inbox, int port) {
-    return new HttpInboxListener(stateMachine, inbox).listen(port);
+  static HttpServer.Listening serve(StateMachine stateMachine, HttpInbox inbox, int port) {
+    return new NettyHttpServer(stateMachine, inbox).listen(port);
   }
 
   /// Registers the bootstrap client with the registration scope, unless its client id is taken. A taken client id is

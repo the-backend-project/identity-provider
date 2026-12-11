@@ -8,6 +8,7 @@ import com.github.thxmasj.backend.backoffice.BackofficeApp;
 import com.github.thxmasj.backend.core.StateMachine;
 import com.github.thxmasj.backend.core.database.DataSourceBuilder;
 import com.github.thxmasj.backend.core.database.Database;
+import com.github.thxmasj.backend.http.inbox.HttpServer.Listening;
 import com.github.thxmasj.backend.identityprovider.api.IdentityProvider;
 import com.github.thxmasj.backend.identityprovider.api.Inbox;
 import java.time.Duration;
@@ -27,7 +28,6 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledIfSystemProperty;
-import reactor.netty.DisposableServer;
 
 /// Runs the backoffice against the test database the way it is deployed: the identity provider and the backoffice
 /// migrated as admin, each into a schema of its own, and the backoffice served as an ordinary login, with a provider
@@ -40,7 +40,7 @@ public class IdentityProviderBackofficeTest {
   private static final String schema = UUID.randomUUID().toString();
   private static HttpServer provider;
   private static StateMachine stateMachine;
-  private static DisposableServer server;
+  private static Listening server;
   private static final HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
 
   @BeforeAll
@@ -71,7 +71,7 @@ public class IdentityProviderBackofficeTest {
 
   @AfterAll
   public static void tearDown() throws Exception {
-    server.disposeNow();
+    server.close();
     stateMachine.close();
     provider.stop(0);
   }
