@@ -1,5 +1,7 @@
 package com.github.thxmasj.backend.identityprovider;
 
+import com.github.thxmasj.backend.http.HttpRequest;
+import com.github.thxmasj.backend.http.outbox.HttpOutbox;
 import static com.github.thxmasj.backend.core.EntityType.Begin;
 import static com.github.thxmasj.backend.core.EntitySelector.entityId;
 import static com.github.thxmasj.backend.core.EntitySelector.entityIdFromSession;
@@ -31,11 +33,10 @@ import com.github.thxmasj.backend.http.HttpResponse;
 import com.github.thxmasj.backend.http.Masking;
 import com.github.thxmasj.backend.http.inbox.OpenIdConnectClient;
 import com.github.thxmasj.backend.http.inbox.Secrets;
-import com.github.thxmasj.backend.http.outbox.AtMostOnce;
-import com.github.thxmasj.backend.http.outbox.AtMostOnceDispatcher;
-import com.github.thxmasj.backend.http.outbox.DispatchContext;
+import com.github.thxmasj.backend.messaging.outbox.AtMostOnce;
+import com.github.thxmasj.backend.messaging.outbox.AtMostOnceDispatcher;
+import com.github.thxmasj.backend.messaging.outbox.DispatchContext;
 import com.github.thxmasj.backend.http.outbox.HttpClient;
-import com.github.thxmasj.backend.http.outbox.HttpOutboxRequest;
 import com.github.thxmasj.backend.identityprovider.Authorizations.Callback;
 import com.github.thxmasj.backend.identityprovider.Authorizations.Failure;
 import com.github.thxmasj.backend.identityprovider.Authorizations.Outcome;
@@ -70,7 +71,7 @@ public final class UpstreamSignIn {
   record Redemption(String code, String secret) {}
 
   private final OpenIdConnectClient upstream;
-  private final AtMostOnceDispatcher<Redemption, String> tokenRequests;
+  private final AtMostOnceDispatcher<Redemption, HttpRequest<String>> tokenRequests;
   private final EntityType entityType;
 
   /// @param upstream  the client of the upstream provider, which creates the token request and verifies the ID token,
@@ -79,7 +80,7 @@ public final class UpstreamSignIn {
   public UpstreamSignIn(OpenIdConnectClient upstream, HttpClient forwarder) {
     this.upstream = upstream;
     this.entityType = EntityType.of("Upstream sign-in", Id, this::transitions);
-    AtMostOnce<String, Void> tokenRequest = HttpOutboxRequest.atMostOnce()
+    AtMostOnce<HttpRequest<String>, Void> tokenRequest = HttpOutbox.atMostOnce()
         .requestPayloadType(DataType.string())
         .responsePayloadType(DataType.string())
         .forwarder(forwarder)

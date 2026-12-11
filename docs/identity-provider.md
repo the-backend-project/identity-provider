@@ -3,7 +3,7 @@
 The identity provider, `modules/apps/identity-provider`, is an OAuth 2.0 authorization server for the
 [client credentials grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.4), built with the HTTP inbox and the
 state machine. Clients get access tokens to call other services with, and the services verify the tokens with the
-identity provider's public keys, e.g. with the HTTP inbox's [`bearerToken` authorizer](http-inbox.md#access-tokens).
+identity provider's public keys, e.g. with the HTTP inbox's [`bearerToken` authorizer](http.md#access-tokens).
 
 It is also an [OpenID Connect](https://openid.net/specs/openid-connect-core-1_0.html) provider for the
 [authorization code flow](https://www.rfc-editor.org/rfc/rfc6749#section-4.1), so web apps can sign users in with it
@@ -25,7 +25,7 @@ and the main class. `backoffice` holds the backoffice.
 | `Token request` | A token request: the tokens issued, or why they were refused. Its entity id is the `jti` of the access token. The UserInfo endpoint reads the claims of the user from the token request of the access token. |
 | `Authorization` | An authorization request of a web app: the user who signed in and the code issued, or why it was refused or failed. Found by the hash of its code, which is an id event of `Codes`. |
 | `Upstream sign-in` | The user returning from the upstream provider, which redeems the code of the upstream provider and passes the user on to the authorization: the redemption requested, with the nonce of the sign-in, and the user signed in or the failure passed on. |
-| `UpstreamTokenRequest` | The request redeeming the code of the upstream provider, an at-most-once [outbox](http-outbox.md) request, as a code can be redeemed only once. Its code and PKCE verifier, the client secret of the identity provider and the tokens of its response are [masked](http-outbox.md#masking). |
+| `UpstreamTokenRequest` | The request redeeming the code of the upstream provider, an at-most-once [outbox](outbox.md) request, as a code can be redeemed only once. Its code and PKCE verifier, the client secret of the identity provider and the tokens of its response are [masked](http.md#masking-in-an-outbox). |
 | `Answers` | The answer to a request answered at once, e.g. the health check, the public keys, the metadata, or a request without the access token it needs. An entity of the session only, which is not stored. |
 
 Every registration, authorization and token request is an entity of its own, so the event log is a complete record of
@@ -63,7 +63,7 @@ The [state diagrams](diagrams.md#state-diagrams-of-entity-types) are generated f
 
 [Open the diagram in full size](images/com.github.thxmasj.backend.identityprovider.Authorization.svg)
 
-The entity types, with those of the [HTTP inbox](http-inbox.md), and how they relate through triggers:
+The entity types, with those of the [HTTP inbox](inbox.md), and how they relate through triggers:
 
 <object data="../images/com.github.thxmasj.backend.identityprovider.er.svg" type="image/svg+xml"></object>
 
@@ -196,7 +196,7 @@ registered there (see `UPSTREAM_ISSUER` below). The upstream provider must suppo
 to the browser it was started in by a cookie, which holds the secret its PKCE verifier and nonce are derived from, and
 which is sent to `/callback` only, for 10 minutes.
 
-The client of the upstream provider is the [`OpenIdConnectClient`](http-inbox.md#signing-users-in-with-openid-connect)
+The client of the upstream provider is the [`OpenIdConnectClient`](http.md#signing-users-in-with-openid-connect)
 of `http-inbox`, which fetches the keys of the upstream provider again when it signs an ID token with a new key, at most
 every 30 seconds.
 
@@ -223,7 +223,7 @@ groups to permit users by instead (see [Which claim to permit users by](backoffi
 Every request of the identity provider is an inbox request, with no filter in front of the inbox. The HTTP inbox stores
 the requests and responses in the event log, and keeps credentials out of it: the headers with credentials, e.g.
 `Authorization`, `Cookie` and `Set-Cookie`, are masked in every request and response stored, and each inbox request
-masks what else of its requests and responses has a credential (see [HTTP inboxes](http-inbox.md)). The credentials are
+masks what else of its requests and responses has a credential (see [masking in an HTTP inbox](http.md#masking-in-an-inbox)). The credentials are
 only in the session of a request, where its content parser, the transitions and its response creator handle them:
 
 - The content parser of the token endpoint parses its form and Basic credentials once. It takes the client id and the
@@ -259,7 +259,7 @@ The requests answered at once are not stored: the health check, the public keys 
 with the requests, a registration or a UserInfo request without an access token, or with several `Authorization`
 headers, which is answered with 400 `invalid_request` (RFC 6750 section 3.1), an authorization request which can't be
 redirected to its client, and the requests of unknown paths or methods, which are answered with 404 and 405.
-Following the [strategy of not storing requests which aren't authenticated](http-inbox.md#requests-which-arent-authenticated),
+Following the [strategy of not storing requests which aren't authenticated](inbox.md#requests-which-arent-authenticated),
 a request to the token endpoint without client authentication by HTTP Basic, with several `Authorization` headers, or
 whose body isn't a form, is answered at once with the error response of RFC 6749, 401 `invalid_client` or 400
 `invalid_request`, and not stored. A request
