@@ -38,6 +38,7 @@ import com.github.thxmasj.backend.identityprovider.Tokens;
 import com.github.thxmasj.backend.identityprovider.UpstreamSignIn;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -103,19 +104,21 @@ public interface Inbox {
         .build("ImmediateHttpRequest", UUID.fromString("8a4c2e6f-1d9b-4f73-a5e0-3c7b9d1f2e84"));
   }
 
-  /// The masking of a token request: its credentials in the form, in a body which isn't one and in the query, where a
-  /// client may put them by mistake, and the tokens of its response
+  /// The masking of a token request: its credentials in the form, the code, the code verifier, a client secret and a
+  /// client assertion, also in a body which isn't a form and in the query, where a client may put them by mistake, and
+  /// the tokens of its response
   private static Masking tokenMasking() {
     String[] credentials = {"code", "code_verifier", "client_secret", "client_assertion"};
     return Masking.formFields(credentials).andQueryParameters(credentials).andResponseBody();
   }
 
-  /// A request to the token endpoint, `POST /token`, with client authentication, processed on the token requests: one
-  /// refused at the endpoint, e.g. with a secret in its form as well as in HTTP Basic, a code redemption of the grant
-  /// type `authorization_code`, or a token request of the grant type `client_credentials`. One without client
-  /// authentication is answered at once, by the [#immediateHttpRequest(Endpoints)]. Its form and credentials are parsed
-  /// by its content parser, whose result chooses the process. The code, the code verifier and a client secret wrongly
-  /// in the form are masked in the event log, and the response, with the tokens signed.
+  /// A request to the token endpoint, `POST /token`, with client authentication by HTTP Basic or by a client assertion
+  /// of `private_key_jwt`, processed on the token requests: one refused at the endpoint, e.g. with a secret in its form
+  /// as well as in HTTP Basic, a code redemption of the grant type `authorization_code`, or a token request of the grant
+  /// type `client_credentials`. One without client authentication is answered at once, by the
+  /// [#immediateHttpRequest(Endpoints)]. Its form and credentials are parsed by its content parser, whose result
+  /// chooses the process. The code, the code verifier, the client assertion and a client secret wrongly in the form
+  /// are masked in the event log, and the response, with the tokens signed.
   static HttpInboxRequest<Endpoints.TokenEndpointRequest> tokenHttpRequest(EntityType tokenRequest, Endpoints endpoints) {
     return HttpInboxRequest
         .matching(m -> m.method() == Method.POST && m.uri().getPath().equals("/token"))
@@ -303,7 +306,8 @@ public interface Inbox {
   }
 
   /// A registration request, e.g. `{"client_id": "orders", "scope": "orders:read orders:write"}`, with an optional
-  /// `subject` for the `sub` of the client's tokens. A client without `scope` has no scopes.
+  /// `subject` for the `sub` of the client's tokens. A client without `scope` has no scopes. A client of
+  /// `private_key_jwt` registers its public keys, `jwks`, and gets no secret.
   ///
   /// @param registeredBy the client id of the client registering the client
   /// @param secretHash   the hash of the secret of the client
@@ -314,8 +318,8 @@ public interface Inbox {
     return registration.isInvalid() ? registration : valid(registration.validValue().registeredBy(registeredBy));
   }
 
-  /// A registration of the request's body, with the hash of the secret generated for the client, on behalf of no client
-  /// yet
+  /// A registration of the request's body, with the hash of the secret generated for the client unless it
+  /// authenticates with `private_key_jwt`, on behalf of no client yet
   static Validated<Registration> registration(HttpRequest<byte[]> request, String secretHash) {
     if (secretHash == null)
       return invalid("Unauthenticated");
@@ -331,32 +335,73 @@ public interface Inbox {
     if (clientId == null || !clientId.isString() || !Clients.isValidClientId(clientId.asString()))
       return invalid("client_id must be 1 to 100 of the characters A-Z, a-z, 0-9, '.', '_', '~' and '-'");
     // A client without scopes, which is imported, has no scope
-    JsonNode scope = body.get("scope");
+    JsonNode scope = optional(body, "scope");
     if (scope != null && (!scope.isString() || !Scopes.isValid(scope.asString())))
       return invalid("scope must be a space separated list of scopes");
-    JsonNode subject = body.get("subject");
+    JsonNode subject = optional(body, "subject");
     if (subject != null && (!subject.isString() || !Clients.isValidSubject(subject.asString())))
       return invalid("subject must be a string of 1 to " + Clients.maxSubjectLength + " characters, not blank and without control characters");
-    List<String> grantTypes = strings(body.get("grant_types"));
-    List<String> redirectUris = strings(body.get("redirect_uris"));
-    if (body.has("grant_types") && grantTypes == null)
+    List<String> grantTypes = strings(optional(body, "grant_types"));
+    List<String> redirectUris = strings(optional(body, "redirect_uris"));
+    if (optional(body, "grant_types") != null && grantTypes == null)
       return invalid("grant_types must be an array of strings");
-    if (body.has("redirect_uris") && redirectUris == null)
+    if (optional(body, "redirect_uris") != null && redirectUris == null)
       return invalid("redirect_uris must be an array of strings");
     grantTypes = grantTypes != null ? grantTypes.stream().distinct().toList() : List.of(Clients.ClientCredentials);
     redirectUris = redirectUris != null ? redirectUris.stream().distinct().toList() : List.of();
     String invalidGrant = Clients.invalidGrant(grantTypes, redirectUris);
     if (invalidGrant != null)
       return invalid(invalidGrant);
+    JsonNode method = optional(body, "token_endpoint_auth_method");
+    if (method != null && (!method.isString() || !Clients.tokenEndpointAuthMethods.contains(method.asString())))
+      return invalid("token_endpoint_auth_method must be one of " + String.join(", ", Clients.tokenEndpointAuthMethods));
+    boolean privateKeyJwt = method != null && method.asString().equals(Clients.PrivateKeyJwt);
+    // The identity provider doesn't fetch the keys of clients, so that it makes no requests to URLs clients choose
+    if (optional(body, "jwks_uri") != null)
+      return invalid("jwks_uri is not supported: register the public keys with jwks");
+    JsonNode jwks = optional(body, "jwks");
+    String publicKeys = null;
+    if (privateKeyJwt) {
+      if (jwks == null || !jwks.isObject() || (publicKeys = Clients.publicKeys(jwks.toString())) == null)
+        return invalid("jwks must be a JWK set of at most 10 public RSA keys of 2048 to 4096 bits or EC keys of the curve P-256, with unique key ids, for private_key_jwt");
+    } else if (jwks != null) {
+      return invalid("jwks are only for the token_endpoint_auth_method private_key_jwt");
+    }
+    // A client of private_key_jwt has no secret, and one with a secret no keys
+    if (optional(body, "client_secret") != null)
+      return invalid("client_secret can't be registered: a secret is generated for a client of client_secret_basic");
+    JsonNode claims = optional(body, "claims");
+    Map<String, Object> claimValues = Map.of();
+    if (claims != null) {
+      if (!claims.isObject())
+        return invalid("claims must be a JSON object");
+      var values = new LinkedHashMap<String, Object>();
+      for (Map.Entry<String, JsonNode> claim : claims.properties())
+        values.put(claim.getKey(), DataType.objectMapper.treeToValue(claim.getValue(), Object.class));
+      claimValues = values;
+      String invalidClaims = Clients.invalidClaims(claimValues, claims.toString().getBytes(UTF_8).length);
+      if (invalidClaims != null)
+        return invalid(invalidClaims);
+    }
     return valid(new Registration(
         clientId.asString(),
         subject != null ? subject.asString() : null,
-        secretHash,
+        privateKeyJwt ? null : secretHash,
         scope != null ? Scopes.parse(scope.asString()) : List.of(),
         null,
         grantTypes,
-        redirectUris
+        redirectUris,
+        privateKeyJwt ? Clients.PrivateKeyJwt : Clients.ClientSecretBasic,
+        publicKeys,
+        claimValues
     ));
+  }
+
+  /// The member of a registration, or null if it is absent or null, as many clients of dynamic client registration send
+  /// every member of the metadata they know, with null for those they have no value for
+  private static JsonNode optional(JsonNode body, String name) {
+    JsonNode member = body.get(name);
+    return member == null || member.isNull() ? null : member;
   }
 
   /// The strings of a JSON array, or null if the node is absent or not an array of strings

@@ -97,6 +97,12 @@
       "allDeclaredConstructors": true
     },
     {
+      "type": "com.github.thxmasj.backend.identityprovider.Tokens$ClientAssertion",
+      "allDeclaredFields": true,
+      "allDeclaredMethods": true,
+      "allDeclaredConstructors": true
+    },
+    {
       "type": "com.github.thxmasj.backend.identityprovider.Tokens$CodeRequest",
       "allDeclaredFields": true,
       "allDeclaredMethods": true,

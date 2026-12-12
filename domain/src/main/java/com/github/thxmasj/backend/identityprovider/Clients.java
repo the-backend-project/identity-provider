@@ -18,10 +18,12 @@ import com.github.thxmasj.backend.core.Tuples.Tuple2;
 import com.github.thxmasj.backend.identityprovider.Replies.Reply;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /// The clients of the identity provider. A client is registered by a client with the registration scope, and is
@@ -30,6 +32,11 @@ import java.util.regex.Pattern;
 ///
 /// A client has the grant types it may use: the client credentials grant, to get tokens for itself, and the
 /// authorization code grant, to sign users in with OpenID Connect at the redirect URIs it has registered.
+///
+/// A client authenticates to the token endpoint with the method it is registered with: with its secret by HTTP Basic,
+/// `client_secret_basic`, or with a JWT signed with its private key, `private_key_jwt`, whose public keys it registers
+/// instead of getting a secret. A client may have claims of its own, which go into the access tokens of its client
+/// credentials grant, e.g. the organisation behind it.
 ///
 /// Every registration request is an entity of its own, which records who requested what, and whether the client id
 /// was taken. Only accepted requests create a client.
@@ -51,12 +58,23 @@ public interface Clients {
   String AuthorizationCode = "authorization_code";
   List<String> grantTypes = List.of(ClientCredentials, AuthorizationCode);
 
+  /// The client authenticates with its secret by HTTP Basic, RFC 6749 section 2.3.1
+  String ClientSecretBasic = "client_secret_basic";
+  /// The client authenticates with a JWT signed with its private key, RFC 7523 section 2.2
+  String PrivateKeyJwt = "private_key_jwt";
+  List<String> tokenEndpointAuthMethods = List.of(ClientSecretBasic, PrivateKeyJwt);
+
   /// @param subject      the `sub` of the client's tokens, or null for its client id
   /// @param secretHash   the hash of the client's secret. The secret itself is never seen by the state machine.
   /// @param registeredBy the client id of the client which registered the client
   /// @param grantTypes   the grant types the client may use. Clients registered before there was a choice have the
   ///                     client credentials grant.
   /// @param redirectUris the URIs users may be redirected to with an authorization code, compared exactly
+  /// @param tokenEndpointAuthMethod how the client authenticates, [#ClientSecretBasic] or [#PrivateKeyJwt]. Clients
+  ///                                registered before there was a choice have a secret.
+  /// @param jwks         the JWK set of the public keys of a client of [#PrivateKeyJwt], or null for a client with a
+  ///                     secret, which has a secret hash instead
+  /// @param claims       the claims of the client, which go into the access tokens of its client credentials grant
   record Registration(
       String clientId,
       String subject,
@@ -64,17 +82,23 @@ public interface Clients {
       List<String> scopes,
       String registeredBy,
       List<String> grantTypes,
-      List<String> redirectUris
+      List<String> redirectUris,
+      String tokenEndpointAuthMethod,
+      String jwks,
+      Map<String, Object> claims
   ) {
 
     public Registration {
       grantTypes = grantTypes != null ? List.copyOf(grantTypes) : List.of(ClientCredentials);
       redirectUris = redirectUris != null ? List.copyOf(redirectUris) : List.of();
+      tokenEndpointAuthMethod = tokenEndpointAuthMethod != null ? tokenEndpointAuthMethod : ClientSecretBasic;
+      // Kept in order, as they are given back in the registration response, which Map.copyOf would lose
+      claims = Collections.unmodifiableMap(claims != null ? new LinkedHashMap<>(claims) : new LinkedHashMap<>());
     }
 
     /// The registration on behalf of the client
     public Registration registeredBy(String clientId) {
-      return new Registration(clientId(), subject, secretHash, scopes, clientId, grantTypes, redirectUris);
+      return new Registration(clientId(), subject, secretHash, scopes, clientId, grantTypes, redirectUris, tokenEndpointAuthMethod, jwks, claims);
     }
 
   }
@@ -182,6 +206,53 @@ public interface Clients {
     return null;
   }
 
+  /// The algorithms a client of [#PrivateKeyJwt] may sign its client assertions with
+  List<String> assertionSigningAlgorithms = List.of("RS256", "PS256", "ES256");
+
+  /// The public keys a client of [#PrivateKeyJwt] registers, a JWK set of at most 10 public RSA keys of 2048 to 4096
+  /// bits or EC keys of the curve P-256, for signing, with unique key ids if there are several
+  ///
+  /// @param jwks the JWK set as JSON
+  /// @return the JWK set with only the public members of the keys, or null if it isn't valid
+  static String publicKeys(String jwks) {
+    return ClientKeys.validated(jwks);
+  }
+
+  /// Claims a client may not have, as the identity provider sets them in its tokens, or they would make a token say
+  /// something about how it was issued which isn't so: the registered claims of a JWT, RFC 7519 section 4.1, those of
+  /// an access token, RFC 9068 section 2.2, with the authorization claims a service may grant access by, section
+  /// 2.2.3.1, `scp`, which some services read as `scope`, and `authorization_details`, RFC 9396, and the confirmation
+  /// and actor claims, RFC 7800 and RFC 8693. What a client may do is told by its scopes, which a registrar chooses for it. And the standard claims of a
+  /// user, OpenID Connect Core section 5.1, as a token of a client is not one of a user.
+  Set<String> reservedClaims = Set.of(
+      "iss", "sub", "aud", "exp", "nbf", "iat", "jti",
+      "client_id", "scope", "scp", "roles", "groups", "entitlements", "authorization_details",
+      "auth_time", "acr", "amr", "cnf", "act", "may_act",
+      "nonce", "azp", "at_hash", "c_hash", "sid",
+      "name", "given_name", "family_name", "middle_name", "nickname", "preferred_username", "profile", "picture",
+      "website", "email", "email_verified", "gender", "birthdate", "zoneinfo", "locale", "phone_number",
+      "phone_number_verified", "address", "updated_at"
+  );
+
+  /// The most bytes the claims of a client may be as JSON in UTF-8, so that its tokens stay a size HTTP headers can
+  /// hold
+  int maxClaimsLength = 2000;
+
+  /// The claims of a client are a JSON object of claims which are not reserved, of at most [#maxClaimsLength] bytes as
+  /// JSON in UTF-8
+  ///
+  /// @return why they are invalid, or null if they are valid
+  static String invalidClaims(Map<String, Object> claims, int jsonBytes) {
+    var reserved = claims.keySet().stream().filter(reservedClaims::contains).sorted().toList();
+    if (!reserved.isEmpty())
+      return "claims may not have the claims the identity provider sets: " + String.join(", ", reserved);
+    if (claims.keySet().stream().anyMatch(String::isEmpty))
+      return "claims may not have an empty name";
+    if (jsonBytes > maxClaimsLength)
+      return "claims must be at most " + maxClaimsLength + " bytes as JSON in UTF-8";
+    return null;
+  }
+
   private static Map<State, List<TransitionModel<?, ?>>> clientTransitions() {
     return Map.of(
         Begin, List.of(
@@ -234,7 +305,11 @@ public interface Clients {
       response.put("response_types", List.of("code"));
       response.put("redirect_uris", registration.redirectUris());
     }
-    response.put("token_endpoint_auth_method", "client_secret_basic");
+    response.put("token_endpoint_auth_method", registration.tokenEndpointAuthMethod());
+    if (registration.jwks() != null)
+      response.put("jwks", DataType.objectMapper.readTree(registration.jwks()));
+    if (!registration.claims().isEmpty())
+      response.put("claims", registration.claims());
     if (secret != null) {
       response.put("client_secret", secret);
       // The secret does not expire, RFC 7591 section 3.2.1

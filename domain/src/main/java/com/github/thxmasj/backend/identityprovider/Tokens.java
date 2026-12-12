@@ -3,6 +3,7 @@ package com.github.thxmasj.backend.identityprovider;
 import static com.github.thxmasj.backend.core.EntityType.Begin;
 import static com.github.thxmasj.backend.core.EntitySelector.entityIdFromSession;
 import static com.github.thxmasj.backend.core.EntitySelector.idEvent;
+import static com.github.thxmasj.backend.core.EntitySelector.newEntityId;
 import static com.github.thxmasj.backend.core.TransitionModelBuilder.WithEvent.onEvent;
 import static com.github.thxmasj.backend.core.Tuples.tuple;
 import static com.github.thxmasj.backend.http.inbox.HttpInbox.Request;
@@ -12,6 +13,7 @@ import static com.github.thxmasj.backend.identityprovider.Clients.ClientIdClaime
 import com.github.thxmasj.backend.core.DataType;
 import com.github.thxmasj.backend.core.EntityType;
 import com.github.thxmasj.backend.core.EventType;
+import com.github.thxmasj.backend.core.IdEntityType;
 import com.github.thxmasj.backend.core.Severity;
 import com.github.thxmasj.backend.core.State;
 import com.github.thxmasj.backend.core.StateMachine.ProcessResult;
@@ -25,11 +27,13 @@ import com.github.thxmasj.backend.identityprovider.Clients.Registration;
 import com.github.thxmasj.backend.identityprovider.Replies.Reply;
 import java.time.Duration;
 import java.time.ZonedDateTime;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Function;
 
 /// Access tokens for the client credentials grant of RFC 6749 section 4.4, and access tokens and ID tokens for the
 /// authorization code grant of section 4.1, with which users sign in to clients by OpenID Connect. Every token request
@@ -45,24 +49,50 @@ public interface Tokens {
     Refused
   }
 
-  /// A token request of a client which is yet to be authenticated
+  /// A JWT a client authenticates with, `private_key_jwt`, RFC 7523 section 2.2. The token endpoint has checked its
+  /// claims, which don't depend on the client: that it is issued by the client for the identity provider, and expires
+  /// soon. Its signature is verified here, with the keys of the client. It is only in the session of the request, as
+  /// the input of its event, which is not stored.
+  ///
+  /// @param jwt the JWT, of which only the signature is still to be verified
+  /// @param jti its `jti`, which can be used once
+  record ClientAssertion(String jwt, String jti) {}
+
+  /// A token request of a client which is yet to be authenticated, with the hash of its secret or with a client
+  /// assertion, of which one is null
   ///
   /// @param scope the requested scope, or null for all the scopes of the client
-  record Request(String clientId, String secretHash, String scope) {}
+  record Request(String clientId, String secretHash, ClientAssertion assertion, String scope) {}
 
   /// @param subject   the `sub` of the token: the subject of the client, or its client id if it has none
   /// @param issuedAt  in seconds since the epoch
   /// @param expiresAt in seconds since the epoch
-  record IssuedToken(String id, String clientId, String subject, String scope, long issuedAt, long expiresAt) {}
+  /// @param claims    the claims of the client, see [Registration#claims()], none for a token of a user
+  record IssuedToken(String id, String clientId, String subject, String scope, long issuedAt, long expiresAt, Map<String, Object> claims) {
 
-  /// @param error an error code of RFC 6749 section 5.2
-  record Refusal(String clientId, String error, String description) {}
+    public IssuedToken {
+      claims = claims != null ? Collections.unmodifiableMap(new LinkedHashMap<>(claims)) : Map.of();
+    }
 
-  /// A token request with an authorization code of a client which is yet to be authenticated
+  }
+
+  /// @param clientId    the client id the request claims, by its Basic credentials or the `iss` of its client
+  ///                    assertion, which is not authenticated by a refusal of a failed client authentication or of a
+  ///                    request refused before its client was authenticated, or null if it claims none
+  /// @param error       an error code of RFC 6749 section 5.2
+  /// @param description the description of the error response, which tells a failed client authentication by nothing
+  ///                    but that it failed, so that it doesn't tell which client ids exist, nor how they authenticate
+  /// @param reason      what was wrong, for the event log only, or null if the description tells it
+  /// @param assertion   whether the client authenticated with a client assertion, rather than by the Authorization
+  ///                    header, which decides the status of a failed client authentication
+  record Refusal(String clientId, String error, String description, String reason, boolean assertion) {}
+
+  /// A token request with an authorization code of a client which is yet to be authenticated, with the hash of its
+  /// secret or with a client assertion, of which one is null
   ///
   /// @param codeHash      the hash of the code
   /// @param codeChallenge the S256 PKCE challenge of the code verifier, or null if the request had none
-  record CodeRequest(String clientId, String secretHash, String codeHash, String redirectUri, String codeChallenge) {}
+  record CodeRequest(String clientId, String secretHash, ClientAssertion assertion, String codeHash, String redirectUri, String codeChallenge) {}
 
   /// The claims of an ID token, OpenID Connect Core section 2, and of the UserInfo response. The issuer is added when
   /// it is signed. The email and name are those of the user if the scopes `email` and `profile` were granted, and
@@ -101,6 +131,13 @@ public interface Tokens {
       UUID.fromString("6a3f0c8e-1b47-4d92-b5e6-4c7d2a9e8f13"),
       DataType.json(Refusal.class)
   );
+  /// A client assertion is used again, which its client doesn't do, so it may have been stolen. The client is answered
+  /// as for any failed client authentication.
+  EventType<Refusal, Refusal> ClientAssertionReused = EventType.of(
+      "Client assertion reused",
+      UUID.fromString("c6e2a9f4-1d73-4b58-8a0e-5f3b7d9c2e16"),
+      DataType.json(Refusal.class)
+  );
 
   EventType<CodeRequest, Void> CodeRedemptionRequested = EventType.of(
       "Code redemption requested",
@@ -108,6 +145,41 @@ public interface Tokens {
       DataType.json(CodeRequest.class),
       DataType.none()
   );
+  /// The client requesting a token is authenticated. Never stored, as it chooses the transition of the outcome.
+  EventType<Tuple2<Tuple3<Request, UUID, ZonedDateTime>, Registration>, Void> TokenRequestAuthenticated = EventType.of(
+      "Token request authenticated",
+      UUID.fromString("5b0e7c3d-9a41-4f2e-8d6b-1c7a3e9f0b52"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// The client requesting a token has signed its client assertion. Never stored, as it chooses the transition of the
+  /// outcome, by whether the assertion was used before.
+  EventType<Tuple2<Tuple3<Request, UUID, ZonedDateTime>, Registration>, Void> TokenRequestAsserted = EventType.of(
+      "Token request asserted",
+      UUID.fromString("e8a4f2b6-3c97-4d10-a5e1-7b9d2c6f4a83"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// The client redeeming a code has signed its client assertion. Never stored, as it chooses the transition of the
+  /// outcome, by whether the assertion was used before.
+  EventType<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> CodeRedemptionAsserted = EventType.of(
+      "Code redemption asserted",
+      UUID.fromString("2f6c9a1e-7d38-4b5f-9e02-4a8c1d7b3e65"),
+      DataType.unknown(),
+      DataType.none()
+  );
+
+  /// The client id and `jti` of a client assertion, which is claimed by the token request it authenticated, so that
+  /// the assertion can be used once, also on another instance, RFC 7523 section 3. The claims are kept for good, as id events
+  /// are, one for each token request authenticated by a client assertion, though an assertion which has expired could
+  /// not be used again anyway.
+  EventType<String, String> ClientAssertionClaimed = EventType.of(
+      "Client assertion claimed",
+      UUID.fromString("7c3b1e9d-4a62-4f85-b0d7-9e2a6c4f1b38"),
+      DataType.string()
+  );
+  IdEntityType ClientAssertions = IdEntityType.of("ClientAssertions", UUID.fromString("a1d7e3f9-6b24-4c8e-9f53-0e8b4d2a7c16"), ClientAssertionClaimed);
+
   /// The client redeeming a code is authenticated. Never stored, as it chooses the transition of the outcome.
   EventType<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> CodeRedemptionAuthenticated = EventType.of(
       "Code redemption authenticated",
@@ -139,40 +211,39 @@ public interface Tokens {
             onEvent(TokenRequested).to(States.Issued)
                 .assemble(c -> tuple(c.input(), c.log().entityId(), c.timestamp()))
                 .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(ClientIdClaimed, d.t1().clientId()))
-                // An unknown client and a wrong secret are refused alike, so the response does not tell which
-                // client ids exist. isRejected() marks a rejected read as handled.
-                .when(d -> d.t2().isRejected() || !d.t2().isAccepted() || !Secrets.matches(d.t1().t1().secretHash(), registration(d.t2()).secretHash())).then(
+                // An unknown client, a wrong secret and a client assertion which isn't the client's are refused alike,
+                // so the response does not tell which client ids exist. isRejected() marks a rejected read as handled.
+                .when(d -> authenticationFailure(d.t2(), d.t1().t1().secretHash(), d.t1().t1().assertion()) != null).then(
                     refuse(),
-                    d -> new Refusal(d.t1().t1().clientId(), "invalid_client", "Client authentication failed")
+                    d -> invalidClient(d.t1().t1().clientId(), d.t1().t1().assertion(), authenticationFailure(d.t2(), d.t1().t1().secretHash(), d.t1().t1().assertion()))
                 )
+                // Before the assertion is claimed, as for a code redemption
                 .when(d -> !registration(d.t2()).grantTypes().contains(Clients.ClientCredentials)).then(
                     refuse(),
-                    d -> new Refusal(d.t1().t1().clientId(), "unauthorized_client", "The client may not use the client_credentials grant")
+                    d -> new Refusal(d.t1().t1().clientId(), "unauthorized_client", "The client may not use the client_credentials grant", null, d.t1().t1().assertion() != null)
                 )
-                .when(d -> d.t1().t1().scope() != null && !registration(d.t2()).scopes().containsAll(Scopes.parse(d.t1().t1().scope()))).then(
-                    refuse(),
-                    d -> new Refusal(d.t1().t1().clientId(), "invalid_scope", "The requested scope exceeds the scope of the client")
+                .when(d -> d.t1().t1().assertion() != null).then(
+                    claimAssertion(TokenRequestAsserted, States.Issued, d -> d.t1().t1().clientId(), d -> d.t1().t1().assertion(), clientCredentials(lifetime)),
+                    d -> tuple(d.t1(), registration(d.t2()))
                 )
-                .otherwise(
-                    onEvent(TokenIssued).to(States.Issued)
-                        .assembleInput()
-                        .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, d)).on(Request).identifiedBy(entityIdFromSession())
-                        .output(Tuple2::t1),
-                    d -> issue(d.t1(), registration(d.t2()), lifetime)
-                ),
+                .otherwise(clientCredentials(lifetime), d -> tuple(d.t1(), registration(d.t2()))),
             onEvent(CodeRedemptionRequested).to(States.UserTokensIssued)
                 .assemble(c -> tuple(c.input(), c.log().entityId(), c.timestamp()))
                 .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(ClientIdClaimed, d.t1().clientId()))
-                .when(d -> d.t2().isRejected() || !d.t2().isAccepted() || !Secrets.matches(d.t1().t1().secretHash(), registration(d.t2()).secretHash())).then(
+                .when(d -> authenticationFailure(d.t2(), d.t1().t1().secretHash(), d.t1().t1().assertion()) != null).then(
                     refuse(),
-                    d -> new Refusal(d.t1().t1().clientId(), "invalid_client", "Client authentication failed")
+                    d -> invalidClient(d.t1().t1().clientId(), d.t1().t1().assertion(), authenticationFailure(d.t2(), d.t1().t1().secretHash(), d.t1().t1().assertion()))
                 )
                 .when(d -> !registration(d.t2()).grantTypes().contains(Clients.AuthorizationCode)).then(
                     refuse(),
-                    d -> new Refusal(d.t1().t1().clientId(), "unauthorized_client", "The client may not use the authorization_code grant")
+                    d -> new Refusal(d.t1().t1().clientId(), "unauthorized_client", "The client may not use the authorization_code grant", null, d.t1().t1().assertion() != null)
                 )
                 // The client is authenticated before the code is redeemed, so a client can't use up the codes
-                // of others without its secret
+                // of others without its secret or private key
+                .when(d -> d.t1().t1().assertion() != null).then(
+                    claimAssertion(CodeRedemptionAsserted, States.UserTokensIssued, d -> d.t1().clientId(), d -> d.t1().assertion(), redeem(lifetime)),
+                    Tuple2::t1
+                )
                 .otherwise(redeem(lifetime), Tuple2::t1)
         ),
         // The token of a client is not one of a user, which the UserInfo endpoint refuses
@@ -189,6 +260,78 @@ public interface Tokens {
         ),
         States.Refused, List.of()
     );
+  }
+
+  /// Issues the token of an authenticated client of the client credentials grant
+  private static TransitionModel<Tuple2<Tuple3<Request, UUID, ZonedDateTime>, Registration>, Void> clientCredentials(Duration lifetime) {
+    return onEvent(TokenRequestAuthenticated).to(States.Issued)
+        .assembleInput()
+        .when(d -> d.t1().t1().scope() != null && !d.t2().scopes().containsAll(Scopes.parse(d.t1().t1().scope()))).then(
+            refuse(),
+            d -> new Refusal(d.t1().t1().clientId(), "invalid_scope", "The requested scope exceeds the scope of the client", null, d.t1().t1().assertion() != null)
+        )
+        .otherwise(
+            onEvent(TokenIssued).to(States.Issued)
+                .assembleInput()
+                .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, d)).on(Request).identifiedBy(entityIdFromSession())
+                .output(Tuple2::t1),
+            d -> issue(d.t1(), d.t2(), lifetime)
+        );
+  }
+
+  /// Claims the client assertion a client authenticated with, and goes on with the authenticated request if it wasn't
+  /// used before. An assertion used before is a [#ClientAssertionReused], answered as any other failed client
+  /// authentication.
+  ///
+  /// @param eventType     the event of the request whose client signed its assertion, which is never stored
+  /// @param authenticated the transition of the authenticated request
+  private static <R> TransitionModel<R, Void> claimAssertion(
+      EventType<R, Void> eventType,
+      State state,
+      Function<R, String> clientId,
+      Function<R, ClientAssertion> assertion,
+      TransitionModel<R, ?> authenticated
+  ) {
+    return onEvent(eventType).to(state)
+        .assemble(c -> tuple(c.input(), c.entityId()))
+        .trigger(ClientAssertionClaimed).with(d -> clientId.apply(d.t1()) + " " + assertion.apply(d.t1()).jti()).on(ClientAssertions).identifiedBy(d -> newEntityId(d.t2()))
+        .when(d -> d.t2().isIdExists()).then(
+            refuse(ClientAssertionReused),
+            d -> invalidClient(clientId.apply(d.t1().t1()), assertion.apply(d.t1().t1()), "The client assertion was used before")
+        )
+        .otherwise(authenticated, d -> d.t1().t1());
+  }
+
+  /// Why the client isn't authenticated by the credentials of its method, the secret of its secret hash or the client
+  /// assertion signed with one of its keys, or null if it is
+  ///
+  /// @param client the client looked up, which is rejected if it is unknown
+  private static String authenticationFailure(ProcessResult<Registration> client, String secretHash, ClientAssertion assertion) {
+    // isRejected() marks a rejected read as handled
+    if (client.isRejected() || !client.isAccepted())
+      return "The client is unknown";
+    Registration registration = registration(client);
+    if (registration.tokenEndpointAuthMethod().equals(Clients.PrivateKeyJwt)) {
+      if (assertion == null)
+        return "The client authenticates with private_key_jwt, not with a secret";
+      if (!ClientKeys.verifies(assertion.jwt(), registration.jwks()))
+        return "The client assertion is not signed by a key of the client";
+      return null;
+    }
+    if (assertion != null)
+      return "The client authenticates with a secret, not with a client assertion";
+    if (registration.secretHash() == null || !Secrets.matches(secretHash, registration.secretHash()))
+      return "The secret is wrong";
+    return null;
+  }
+
+  /// A failed client authentication, which the client is told nothing about but that it failed, so that it does not
+  /// tell which client ids exist, nor how they authenticate. What failed is told the event log.
+  ///
+  /// @param assertion the client assertion the client authenticated with, or null if it used the Authorization header
+  /// @param reason    what failed
+  private static Refusal invalidClient(String clientId, ClientAssertion assertion, String reason) {
+    return new Refusal(clientId, "invalid_client", "Client authentication failed", reason, assertion != null);
   }
 
   /// Redeems the code of an authenticated client. The code is used up by the attempt, so a code which is refused, e.g.
@@ -227,7 +370,7 @@ public interface Tokens {
   }
 
   private static Refusal invalidGrant(CodeRequest request, String description) {
-    return new Refusal(request.clientId(), "invalid_grant", description);
+    return new Refusal(request.clientId(), "invalid_grant", description, null, request.assertion() != null);
   }
 
   private static Granted granted(ProcessResult<Granted> result) {
@@ -243,7 +386,7 @@ public interface Tokens {
     boolean email = scopes.contains("email");
     boolean profile = scopes.contains("profile");
     return new UserTokens(
-        new IssuedToken(request.t2().toString(), request.t1().clientId(), user.subject(), granted.request().scope(), issuedAt, expiresAt),
+        new IssuedToken(request.t2().toString(), request.t1().clientId(), user.subject(), granted.request().scope(), issuedAt, expiresAt, null),
         new IdToken(
             user.subject(),
             request.t1().clientId(),
@@ -273,36 +416,44 @@ public interface Tokens {
 
   /// A refused token request is a warning for monitoring, as many of them may be an attempt to guess a secret
   private static TransitionModel<Refusal, Refusal> refuse() {
-    return onEvent(TokenRefused).to(States.Refused).severity(Severity.Warning)
+    return refuse(TokenRefused);
+  }
+
+  /// A refused token request, of the event type naming why
+  private static TransitionModel<Refusal, Refusal> refuse(EventType<Refusal, Refusal> eventType) {
+    return onEvent(eventType).to(States.Refused).severity(Severity.Warning)
         .assembleInput()
         .trigger(Replies.ReplyCreated).with(Tokens::reply).on(Request).identifiedBy(entityIdFromSession())
         .output(Tuple2::t1);
   }
 
-  /// The error response of RFC 6749 section 5.2. A failed client authentication with the Authorization header is
-  /// answered with 401, to which the response creator of the token endpoint of the API adds the WWW-Authenticate header
-  /// with its realm.
+  /// The error response of RFC 6749 section 5.2, without the reason, which is for the event log only. A failed client
+  /// authentication by the Authorization header is answered with 401, to which the response creator of the token
+  /// endpoint of the API adds the WWW-Authenticate header with its realm.
   private static Reply reply(Refusal refusal) {
     return Reply.error(status(refusal), refusal.error(), refusal.description());
   }
 
-  /// The status code of the error response of a refusal: 401 for a failed client authentication, 400 otherwise
+  /// The status code of the error response of a refusal: 401 for a failed client authentication by the Authorization
+  /// header, and 400 otherwise, also for one by a client assertion, as a 401 must have a challenge, RFC 9110 section
+  /// 15.5.2, and there is none of client assertions
   static int status(Refusal refusal) {
-    return refusal.error().equals("invalid_client") ? 401 : 400;
+    return refusal.error().equals("invalid_client") && !refusal.assertion() ? 401 : 400;
   }
 
   private static Registration registration(ProcessResult<Registration> result) {
     return result.accepted().event().getUnmarshalledData();
   }
 
-  /// The token is issued with the requested scope, or with all the scopes of the client if none were requested
+  /// The token is issued with the requested scope, or with all the scopes of the client if none were requested, and
+  /// with the claims of the client
   private static IssuedToken issue(Tuple3<Request, UUID, ZonedDateTime> request, Registration client, Duration lifetime) {
     String scope = request.t1().scope() != null ?
         Scopes.format(Scopes.parse(request.t1().scope())) :
         Scopes.format(client.scopes());
     String subject = client.subject() != null ? client.subject() : client.clientId();
     long issuedAt = request.t3().toEpochSecond();
-    return new IssuedToken(request.t2().toString(), client.clientId(), subject, scope, issuedAt, issuedAt + lifetime.toSeconds());
+    return new IssuedToken(request.t2().toString(), client.clientId(), subject, scope, issuedAt, issuedAt + lifetime.toSeconds(), client.claims());
   }
 
 }

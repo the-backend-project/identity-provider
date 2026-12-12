@@ -34,6 +34,7 @@ final class Keys {
   private final URI issuer;
   private final String audience;
   private final AccessTokenVerifier verifier;
+  private final Clock clock;
 
   Keys(String jwkSet, URI issuer, String audience, Clock clock) {
     try {
@@ -51,6 +52,7 @@ final class Keys {
     this.issuer = issuer;
     this.audience = audience;
     this.verifier = new AccessTokenVerifier(keys.toPublicJWKSet().toString(), issuer, null, clock);
+    this.clock = clock;
   }
 
   /// A JWK set with a new private key, for the `generate-key` command
@@ -67,13 +69,22 @@ final class Keys {
     return issuer;
   }
 
+  /// The clock the tokens are verified with, and the client assertions
+  Clock clock() {
+    return clock;
+  }
+
   /// The public keys, served as the JWK set of the issuer
   String publicKeys() {
     return keys.toPublicJWKSet().toString();
   }
 
+  /// The access token, with the claims of its client, which are never those the identity provider sets, see
+  /// [com.github.thxmasj.backend.identityprovider.Clients#reservedClaims]
   String sign(Tokens.IssuedToken token) {
-    var claims = new JWTClaimsSet.Builder()
+    var claims = new JWTClaimsSet.Builder();
+    token.claims().forEach(claims::claim);
+    claims
         .issuer(issuer.toString())
         .subject(token.subject())
         .claim("client_id", token.clientId())
