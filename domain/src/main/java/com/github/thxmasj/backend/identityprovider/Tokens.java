@@ -211,12 +211,12 @@ public interface Tokens {
             onEvent(TokenRequested).to(States.Issued)
                 .assemble(c -> tuple(c.input(), c.log().entityId(), c.timestamp()))
                 .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(ClientIdClaimed, d.t1().clientId()))
+                // Why the client isn't authenticated, if it isn't, found once, as it verifies the signature of a client
+                // assertion. isRejected() in authenticationFailure marks a rejected read as handled.
+                .map(d -> tuple(d.t1(), d.t2(), authenticationFailure(d.t2(), d.t1().t1().secretHash(), d.t1().t1().assertion())))
                 // An unknown client, a wrong secret and a client assertion which isn't the client's are refused alike,
-                // so the response does not tell which client ids exist. isRejected() marks a rejected read as handled.
-                .when(d -> authenticationFailure(d.t2(), d.t1().t1().secretHash(), d.t1().t1().assertion()) != null).then(
-                    refuse(),
-                    d -> invalidClient(d.t1().t1().clientId(), d.t1().t1().assertion(), authenticationFailure(d.t2(), d.t1().t1().secretHash(), d.t1().t1().assertion()))
-                )
+                // so the response does not tell which client ids exist
+                .when(d -> d.t3() != null).then(refuse(), d -> invalidClient(d.t1().t1().clientId(), d.t1().t1().assertion(), d.t3()))
                 // Before the assertion is claimed, as for a code redemption
                 .when(d -> !registration(d.t2()).grantTypes().contains(Clients.ClientCredentials)).then(
                     refuse(),
@@ -230,10 +230,9 @@ public interface Tokens {
             onEvent(CodeRedemptionRequested).to(States.UserTokensIssued)
                 .assemble(c -> tuple(c.input(), c.log().entityId(), c.timestamp()))
                 .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(ClientIdClaimed, d.t1().clientId()))
-                .when(d -> authenticationFailure(d.t2(), d.t1().t1().secretHash(), d.t1().t1().assertion()) != null).then(
-                    refuse(),
-                    d -> invalidClient(d.t1().t1().clientId(), d.t1().t1().assertion(), authenticationFailure(d.t2(), d.t1().t1().secretHash(), d.t1().t1().assertion()))
-                )
+                // As for a token request
+                .map(d -> tuple(d.t1(), d.t2(), authenticationFailure(d.t2(), d.t1().t1().secretHash(), d.t1().t1().assertion())))
+                .when(d -> d.t3() != null).then(refuse(), d -> invalidClient(d.t1().t1().clientId(), d.t1().t1().assertion(), d.t3()))
                 .when(d -> !registration(d.t2()).grantTypes().contains(Clients.AuthorizationCode)).then(
                     refuse(),
                     d -> new Refusal(d.t1().t1().clientId(), "unauthorized_client", "The client may not use the authorization_code grant", null, d.t1().t1().assertion() != null)
@@ -242,9 +241,9 @@ public interface Tokens {
                 // of others without its secret or private key
                 .when(d -> d.t1().t1().assertion() != null).then(
                     claimAssertion(CodeRedemptionAsserted, States.UserTokensIssued, d -> d.t1().clientId(), d -> d.t1().assertion(), redeem(lifetime)),
-                    Tuple2::t1
+                    Tuple3::t1
                 )
-                .otherwise(redeem(lifetime), Tuple2::t1)
+                .otherwise(redeem(lifetime), Tuple3::t1)
         ),
         // The token of a client is not one of a user, which the UserInfo endpoint refuses
         States.Issued, List.of(
