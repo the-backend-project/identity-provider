@@ -12,7 +12,8 @@ import com.github.thxmasj.backend.http.HttpRequest;
 import com.github.thxmasj.backend.http.HttpRequest.Method;
 import com.github.thxmasj.backend.http.HttpResponse;
 import com.github.thxmasj.backend.http.Masking;
-import com.github.thxmasj.backend.http.inbox.Authorization;
+import com.github.thxmasj.backend.http.inbox.Refused;
+import com.github.thxmasj.backend.transport.inbox.Authorization;
 import com.github.thxmasj.backend.http.inbox.Cookies;
 import com.github.thxmasj.backend.http.inbox.Form;
 import com.github.thxmasj.backend.http.inbox.HttpInbox;
@@ -344,7 +345,7 @@ final class Endpoints {
   // The registration endpoint
 
   /// Authorizes a registration for the client of its access token, which must have the registration scope
-  Authorization registrationAuthorization(HttpRequest<byte[]> request, Clients.RegistrationRequest registration) {
+  Authorization<Refused> registrationAuthorization(HttpRequest<byte[]> request, Clients.RegistrationRequest registration) {
     return HttpInbox.<Clients.RegistrationRequest>bearerToken(keys::verify, realm(), (_, principal) -> Optional.of(principal.clientId()), Clients.RegistrationScope)
         .apply(request, registration);
   }
@@ -463,7 +464,7 @@ final class Endpoints {
 
   /// Authorizes a request to the UserInfo endpoint of OpenID Connect Core section 5.3 for the `jti` of its access
   /// token, which must have the scope `openid`
-  Authorization userInfoAuthorization(HttpRequest<byte[]> request, String tokenId) {
+  Authorization<Refused> userInfoAuthorization(HttpRequest<byte[]> request, String tokenId) {
     return HttpInbox.<String>bearerToken(keys::verify, realm(), (token, _) -> Keys.tokenId(token), "openid")
         .apply(request, tokenId);
   }
