@@ -48,6 +48,7 @@ import com.nimbusds.oauth2.sdk.ResponseType;
 import com.nimbusds.oauth2.sdk.Scope;
 import com.nimbusds.oauth2.sdk.TokenRequest;
 import com.nimbusds.oauth2.sdk.auth.ClientSecretBasic;
+import com.nimbusds.oauth2.sdk.dpop.DefaultDPoPProofFactory;
 import com.nimbusds.oauth2.sdk.auth.Secret;
 import com.nimbusds.oauth2.sdk.id.Audience;
 import com.nimbusds.oauth2.sdk.id.ClientID;
@@ -57,6 +58,7 @@ import com.nimbusds.oauth2.sdk.pkce.CodeChallengeMethod;
 import com.nimbusds.oauth2.sdk.pkce.CodeVerifier;
 import com.nimbusds.openid.connect.sdk.AuthenticationRequest;
 import com.nimbusds.openid.connect.sdk.Nonce;
+import com.nimbusds.oauth2.sdk.TokenResponse;
 import com.nimbusds.openid.connect.sdk.OIDCTokenResponse;
 import com.nimbusds.openid.connect.sdk.OIDCTokenResponseParser;
 import com.nimbusds.openid.connect.sdk.UserInfoRequest;
@@ -358,6 +360,16 @@ public class IdentityProviderTest {
     assertThat(post("/token", Map.of("Content-Type", "application/x-www-form-urlencoded"), "grant_type=client_credentials").statusCode()).isEqualTo(401);
     assertThat(post("/token", Map.of("Content-Type", "text/plain"), "grant_type=client_credentials").statusCode()).isEqualTo(400);
     assertThat(post("/clients", Map.of("Content-Type", "application/json"), "{}").statusCode()).isEqualTo(401);
+    // A scheme with only whitespace after it is no token, as the authorizers find
+    assertThat(post("/clients", Map.of("Content-Type", "application/json", "Authorization", "Bearer    "), "{}").statusCode()).isEqualTo(401);
+    assertThat(send(HttpRequest.newBuilder(uri("/userinfo")).header("Authorization", "Bearer    ").GET().build()).statusCode()).isEqualTo(401);
+    assertThat(send(HttpRequest.newBuilder(uri("/userinfo")).header("Authorization", "DPoP    ").GET().build()).statusCode()).isEqualTo(401);
+    // Several Authorization headers are an invalid request, answered with the challenges of both schemes
+    var several = send(HttpRequest.newBuilder(uri("/userinfo")).header("Authorization", "Bearer a").header("Authorization", "DPoP b").GET().build());
+    assertThat(several.statusCode()).isEqualTo(400);
+    assertThat(several.headers().firstValue("WWW-Authenticate").orElseThrow())
+        .startsWith("Bearer ")
+        .contains("error=\"invalid_request\"", ", DPoP ", "algs=\"RS256 PS256 ES256\"");
 
     assertThat(eventLog().split("\n").length).isEqualTo(events);
   }
@@ -511,7 +523,7 @@ public class IdentityProviderTest {
   @Test
   public void whenRegisteringWithInvalidTokenThenUnauthorized() throws Exception {
     String forged = new Keys(Keys.generate(), issuer, null, Clock.systemUTC()).sign(new Tokens.IssuedToken(
-        UUID.randomUUID().toString(), adminId, adminId, Clients.RegistrationScope, Instant.now().getEpochSecond(), Instant.now().getEpochSecond() + 300, null
+        UUID.randomUUID().toString(), adminId, adminId, Clients.RegistrationScope, Instant.now().getEpochSecond(), Instant.now().getEpochSecond() + 300, null, null
     ));
     var response = post("/clients", Map.of("Content-Type", "application/json", "Authorization", "Bearer " + forged), "{\"client_id\":\"x\",\"scope\":\"a\"}");
     assertThat(response.statusCode()).isEqualTo(401);
@@ -553,6 +565,7 @@ public class IdentityProviderTest {
     assertThat(metadata.get("jwks_uri").asString()).isEqualTo(issuer + "/.well-known/jwks.json");
     assertThat(metadata.get("token_endpoint_auth_methods_supported").toString()).isEqualTo("[\"client_secret_basic\",\"private_key_jwt\"]");
     assertThat(metadata.get("token_endpoint_auth_signing_alg_values_supported").toString()).isEqualTo("[\"RS256\",\"PS256\",\"ES256\"]");
+    assertThat(metadata.get("dpop_signing_alg_values_supported").toString()).isEqualTo("[\"RS256\",\"PS256\",\"ES256\"]");
   }
 
   // Clients authenticating with private_key_jwt
@@ -1171,6 +1184,295 @@ public class IdentityProviderTest {
   @Test
   public void whenHealthRequestedThenOk() throws Exception {
     assertThat(get("/health").statusCode()).isEqualTo(200);
+  }
+
+  // Access tokens bound by DPoP, RFC 9449
+
+  /// The key of the client the DPoP proofs are made with
+  private static final ECKey dpopKey = ecKey();
+
+  @Test
+  public void whenTokenRequestedWithDPoPProofThenTokenIsBoundToItsKey() throws Exception {
+    String secret = register("dpop-client", "a");
+
+    HttpResponse<String> response = dpopToken("dpop-client", secret, "grant_type=client_credentials", tokenProof(dpopKey));
+
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    assertThat(json(response).get("token_type").asString()).isEqualTo("DPoP");
+    assertThat(jkt(json(response))).isEqualTo(dpopKey.computeThumbprint().toString());
+    // Without a proof the client gets a bearer token
+    JsonNode bearer = json(token("dpop-client", secret, "grant_type=client_credentials"));
+    assertThat(bearer.get("token_type").asString()).isEqualTo("Bearer");
+    assertThat(claims(bearer).getClaim("cnf")).isNull();
+  }
+
+  @Test
+  public void whenClientOfPrivateKeyJwtRequestsTokenWithDPoPProofThenTokenIsBoundToTheKeyOfTheProof() throws Exception {
+    RSAKey key = rsaKey();
+    registerPrivateKeyJwt("dpop-asserting", "a", key, Map.of());
+    var request = HttpRequest.newBuilder(uri("/token"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("DPoP", tokenProof(dpopKey))
+        .POST(BodyPublishers.ofString("grant_type=client_credentials&client_assertion_type=" + URLEncoder.encode(ClientAssertions.Type, UTF_8)
+            + "&client_assertion=" + assertion("dpop-asserting", key, JWSAlgorithm.RS256, issuer.toString(), 60)))
+        .build();
+
+    HttpResponse<String> response = send(request);
+
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    assertThat(json(response).get("token_type").asString()).isEqualTo("DPoP");
+    assertThat(jkt(json(response))).isEqualTo(dpopKey.computeThumbprint().toString());
+  }
+
+  /// A web app redeems the code with a DPoP proof made by the OpenID Connect SDK of Nimbus, and calls UserInfo with the
+  /// token bound to its key
+  @Test
+  public void whenCodeRedeemedWithDPoPProofThenAccessTokenIsBoundAndUserInfoTakesItWithAProof() throws Exception {
+    var clientId = new ClientID("dpop-webapp");
+    var secret = new Secret(registerWebApp(clientId.getValue()));
+    upstream.signInAs(new UpstreamStub.User("upstream-grace", "grace@example.com", "Grace Hopper"));
+    var provider = OIDCProviderMetadata.resolve(new Issuer(issuer));
+    var proofs = new DefaultDPoPProofFactory(dpopKey, JWSAlgorithm.ES256);
+    var verifier = new CodeVerifier();
+    String code = signIn(clientId.getValue(), "openid email", verifier.getValue());
+    var tokenRequest = new TokenRequest.Builder(
+        provider.getTokenEndpointURI(),
+        new ClientSecretBasic(clientId, secret),
+        new AuthorizationCodeGrant(new com.nimbusds.oauth2.sdk.AuthorizationCode(code), appRedirectUri, verifier)
+    ).build().toHTTPRequest();
+    tokenRequest.setDPoP(proofs.createDPoPJWT("POST", provider.getTokenEndpointURI()));
+
+    var tokenResponse = OIDCTokenResponseParser.parse(tokenRequest.send());
+
+    assertThat(tokenResponse.indicatesSuccess()).as(() -> tokenResponse.toErrorResponse().getErrorObject().toString()).isTrue();
+    var tokens = ((OIDCTokenResponse) tokenResponse.toSuccessResponse()).getOIDCTokens();
+    assertThat(tokens.getDPoPAccessToken()).isNotNull();
+    String accessToken = tokens.getAccessToken().getValue();
+    userCredentials.addAll(List.of(tokens.getIDTokenString(), accessToken));
+    assertThat(SignedJWT.parse(accessToken).getJWTClaimsSet().getJSONObjectClaim("cnf")).containsEntry("jkt", dpopKey.computeThumbprint().toString());
+    var userInfoRequest = new UserInfoRequest(provider.getUserInfoEndpointURI(), tokens.getDPoPAccessToken()).toHTTPRequest();
+    userInfoRequest.setDPoP(proofs.createDPoPJWT("GET", provider.getUserInfoEndpointURI(), tokens.getDPoPAccessToken()));
+    var userInfoResponse = UserInfoResponse.parse(userInfoRequest.send());
+    assertThat(userInfoResponse.indicatesSuccess()).as(() -> userInfoResponse.toErrorResponse().getErrorObject().toString()).isTrue();
+    assertThat(userInfoResponse.toSuccessResponse().getUserInfo().getSubject().getValue()).isEqualTo("upstream-grace");
+    // The proof of a UserInfo request is claimed by the inbox, so it can't be used again
+    var replayed = send(HttpRequest.newBuilder(uri("/userinfo"))
+        .header("Authorization", "DPoP " + accessToken)
+        .header("DPoP", userInfoRequest.getDPoP().serialize())
+        .GET()
+        .build());
+    assertThat(replayed.statusCode()).isEqualTo(401);
+    assertThat(replayed.headers().firstValue("WWW-Authenticate")).hasValueSatisfying(v -> assertThat(v)
+        .startsWith("DPoP realm=\"" + issuer + "\", algs=\"RS256 PS256 ES256\"")
+        .contains("error=\"invalid_dpop_proof\""));
+    // Bound to the key, the token is refused as a bearer token
+    var asBearer = userInfo(accessToken);
+    assertThat(asBearer.statusCode()).isEqualTo(401);
+    assertThat(asBearer.headers().firstValue("WWW-Authenticate")).hasValueSatisfying(v -> assertThat(v)
+        .contains("error=\"invalid_token\"")
+        .endsWith(", DPoP realm=\"" + issuer + "\", algs=\"RS256 PS256 ES256\""));
+  }
+
+  /// A code redemption with a proof used before is refused before the code is redeemed, so the code can be redeemed
+  /// with a new proof
+  @Test
+  public void whenCodeRedemptionHasAProofUsedBeforeThenTheCodeIsNotUsedUp() throws Exception {
+    var clientId = new ClientID("dpop-replaying-webapp");
+    var secret = new Secret(registerWebApp(clientId.getValue()));
+    upstream.signInAs(new UpstreamStub.User("upstream-ada", "ada@example.com", "Ada Lovelace"));
+    var provider = OIDCProviderMetadata.resolve(new Issuer(issuer));
+    var proofs = new DefaultDPoPProofFactory(dpopKey, JWSAlgorithm.ES256);
+    var proof = proofs.createDPoPJWT("POST", provider.getTokenEndpointURI());
+    var first = redeemWithProof(provider, clientId, secret, signIn(clientId.getValue(), "openid", null), proof);
+    assertThat(first.indicatesSuccess()).as(() -> first.toErrorResponse().getErrorObject().toString()).isTrue();
+    userCredentials.add(first.toSuccessResponse().getTokens().getAccessToken().getValue());
+    String code = signIn(clientId.getValue(), "openid", null);
+
+    var replayed = redeemWithProof(provider, clientId, secret, code, proof);
+
+    assertThat(replayed.indicatesSuccess()).isFalse();
+    assertThat(replayed.toErrorResponse().getErrorObject().getCode()).isEqualTo("invalid_dpop_proof");
+    var retried = redeemWithProof(provider, clientId, secret, code, proofs.createDPoPJWT("POST", provider.getTokenEndpointURI()));
+    assertThat(retried.indicatesSuccess()).as(() -> retried.toErrorResponse().getErrorObject().toString()).isTrue();
+    userCredentials.add(retried.toSuccessResponse().getTokens().getAccessToken().getValue());
+  }
+
+  private TokenResponse redeemWithProof(OIDCProviderMetadata provider, ClientID clientId, Secret secret, String code, SignedJWT proof) throws Exception {
+    var request = new TokenRequest.Builder(
+        provider.getTokenEndpointURI(),
+        new ClientSecretBasic(clientId, secret),
+        new AuthorizationCodeGrant(new com.nimbusds.oauth2.sdk.AuthorizationCode(code), appRedirectUri)
+    ).build().toHTTPRequest();
+    request.setDPoP(proof);
+    return OIDCTokenResponseParser.parse(request.send());
+  }
+
+  /// The token of a client is refused at the UserInfo endpoint, with the challenge of the scheme of the token: DPoP for
+  /// a token bound to a key, and Bearer for one which isn't
+  @Test
+  public void whenTokenOfAClientIsSentToUserInfoThenItIsRefusedWithTheChallengeOfItsScheme() throws Exception {
+    String secret = register("dpop-service", "openid");
+    String bound = json(dpopToken("dpop-service", secret, "grant_type=client_credentials", tokenProof(dpopKey))).get("access_token").asString();
+    String bearer = json(token("dpop-service", secret, "grant_type=client_credentials")).get("access_token").asString();
+
+    var response = send(HttpRequest.newBuilder(uri("/userinfo"))
+        .header("Authorization", "DPoP " + bound)
+        .header("DPoP", new DefaultDPoPProofFactory(dpopKey, JWSAlgorithm.ES256)
+            .createDPoPJWT("GET", uri("/userinfo"), new com.nimbusds.oauth2.sdk.token.DPoPAccessToken(bound)).serialize())
+        .GET()
+        .build());
+
+    assertThat(response.statusCode()).isEqualTo(401);
+    assertThat(response.headers().firstValue("WWW-Authenticate")).hasValue(
+        "DPoP realm=\"" + issuer + "\", algs=\"RS256 PS256 ES256\", error=\"invalid_token\", error_description=\"The access token is not one of a user\""
+    );
+    var asBearer = userInfo(bearer);
+    assertThat(asBearer.statusCode()).isEqualTo(401);
+    assertThat(asBearer.headers().firstValue("WWW-Authenticate")).hasValueSatisfying(v -> assertThat(v)
+        .startsWith("Bearer")
+        .contains("error_description=\"The access token is not one of a user\""));
+  }
+
+  /// A bearer token sent with DPoP is refused, as it isn't bound to the key of the proof
+  @Test
+  public void whenBearerTokenIsSentWithDPoPThenRefused() throws Exception {
+    String secret = registerWebApp("bearer-webapp");
+    upstream.signInAs(new UpstreamStub.User("upstream-alan", "alan@example.com", "Alan Turing"));
+    String code = signIn("bearer-webapp", "openid", null);
+    String accessToken = json(redeem("bearer-webapp", secret, code, null)).get("access_token").asString();
+    userCredentials.add(accessToken);
+    assertThat(userInfo(accessToken).statusCode()).isEqualTo(200);
+
+    var response = send(HttpRequest.newBuilder(uri("/userinfo"))
+        .header("Authorization", "DPoP " + accessToken)
+        .header("DPoP", new DefaultDPoPProofFactory(dpopKey, JWSAlgorithm.ES256)
+            .createDPoPJWT("GET", uri("/userinfo"), new com.nimbusds.oauth2.sdk.token.DPoPAccessToken(accessToken)).serialize())
+        .GET()
+        .build());
+
+    assertThat(response.statusCode()).isEqualTo(401);
+    assertThat(response.headers().firstValue("WWW-Authenticate")).hasValueSatisfying(v -> assertThat(v).startsWith("DPoP").contains("error=\"invalid_token\""));
+  }
+
+  /// A token bound by DPoP can register clients too, with a proof, and is refused as a bearer token there
+  @Test
+  public void whenRegistrarHasDPoPTokenThenItRegistersWithAProof() throws Exception {
+    String bound = json(dpopToken(adminId, adminSecret, "grant_type=client_credentials", tokenProof(dpopKey))).get("access_token").asString();
+    String body = "{\"client_id\":\"registered-with-dpop\",\"scope\":\"a\"}";
+
+    var asBearer = post("/clients", Map.of("Content-Type", "application/json", "Authorization", "Bearer " + bound), body);
+    assertThat(asBearer.statusCode()).isEqualTo(401);
+    String proof = new DefaultDPoPProofFactory(dpopKey, JWSAlgorithm.ES256)
+        .createDPoPJWT("POST", uri("/clients"), new com.nimbusds.oauth2.sdk.token.DPoPAccessToken(bound)).serialize();
+    var withProof = post("/clients", Map.of("Content-Type", "application/json", "Authorization", "DPoP " + bound, "DPoP", proof), body);
+    assertThat(withProof.statusCode()).as(withProof.body()).isEqualTo(201);
+  }
+
+  /// Each kind of invalid proof is refused with invalid_dpop_proof of RFC 9449 section 5, which tells the client nothing
+  /// else, while the event log tells what is wrong
+  @Test
+  public void whenDPoPProofIsInvalidThenTokenRequestIsRefused() throws Exception {
+    String secret = register("invalid-proofs", "a");
+    String tokenEndpoint = issuer + "/token";
+    Map<String, String> proofs = new LinkedHashMap<>();
+    proofs.put("The typ of the DPoP proof is not dpop+jwt", dpopProof(dpopKey, h -> h.type(JOSEObjectType.JWT), proofClaims("POST", tokenEndpoint)));
+    proofs.put("The DPoP proof has no jwk", dpopProof(dpopKey, h -> new JWSHeader.Builder(JWSAlgorithm.ES256).type(new JOSEObjectType("dpop+jwt")), proofClaims("POST", tokenEndpoint)));
+    proofs.put("The DPoP proof is not signed by its jwk", dpopProof(dpopKey, h -> h.jwk(ecKey().toPublicJWK()), proofClaims("POST", tokenEndpoint)));
+    proofs.put("The htm of the DPoP proof is not the method of the request", dpopProof(dpopKey, h -> h, proofClaims("GET", tokenEndpoint)));
+    proofs.put("The htu of the DPoP proof is not the URL of the request", dpopProof(dpopKey, h -> h, proofClaims("POST", issuer + "/userinfo")));
+    proofs.put("The DPoP proof was issued more than 60 seconds ago", dpopProof(dpopKey, h -> h, proofClaims("POST", tokenEndpoint).issueTime(Date.from(Instant.now().minusSeconds(600)))));
+    proofs.put("The DPoP proof has no iat", dpopProof(dpopKey, h -> h, proofClaims("POST", tokenEndpoint).issueTime(null)));
+    proofs.put("The jti of the DPoP proof is missing", dpopProof(dpopKey, h -> h, proofClaims("POST", tokenEndpoint).jwtID(null)));
+    proofs.put("The DPoP proof is not a signed JWT", "not-a-proof");
+    for (var proof : proofs.entrySet()) {
+      HttpResponse<String> response = dpopToken("invalid-proofs", secret, "grant_type=client_credentials", proof.getValue());
+      assertDPoPProofRefused(response, "The DPoP proof is invalid");
+      assertThat(response.body()).doesNotContain(proof.getKey());
+    }
+    var several = send(HttpRequest.newBuilder(uri("/token"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Authorization", basic("invalid-proofs", secret))
+        .header("DPoP", tokenProof(dpopKey))
+        .header("DPoP", tokenProof(dpopKey))
+        .POST(BodyPublishers.ofString("grant_type=client_credentials"))
+        .build());
+    assertDPoPProofRefused(several, "The DPoP proof is invalid");
+    String eventLog = eventLog();
+    for (String reason : proofs.keySet())
+      assertThat(eventLog).contains(reason);
+    assertThat(eventLog).contains("Several DPoP headers");
+  }
+
+  /// The jti of a proof is claimed by its token request, so it can be used once, also on another instance
+  @Test
+  public void whenDPoPProofIsReplayedThenTokenRequestIsRefused() throws Exception {
+    String secret = register("replaying-client", "a");
+    String proof = tokenProof(dpopKey);
+    assertThat(dpopToken("replaying-client", secret, "grant_type=client_credentials", proof).statusCode()).isEqualTo(200);
+
+    HttpResponse<String> replayed = dpopToken("replaying-client", secret, "grant_type=client_credentials", proof);
+
+    assertDPoPProofRefused(replayed, "The DPoP proof is invalid");
+    assertThat(eventLog()).contains("The DPoP proof was used before");
+  }
+
+  /// A client registered with dpop_bound_access_tokens, RFC 9449 section 5.2, gets only tokens bound by DPoP
+  @Test
+  public void whenClientIsRegisteredWithDPoPBoundAccessTokensThenItsRequestsWithoutProofAreRefused() throws Exception {
+    String body = "{\"client_id\":\"dpop-bound\",\"scope\":\"a\",\"dpop_bound_access_tokens\":true}";
+    HttpResponse<String> registered = post("/clients", Map.of("Content-Type", "application/json", "Authorization", "Bearer " + adminToken), body);
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    assertThat(json(registered).get("dpop_bound_access_tokens").asBoolean()).isTrue();
+    String secret = json(registered).get("client_secret").asString();
+
+    assertDPoPProofRefused(token("dpop-bound", secret, "grant_type=client_credentials"), "The client must send a DPoP proof");
+    assertThat(dpopToken("dpop-bound", secret, "grant_type=client_credentials", tokenProof(dpopKey)).statusCode()).isEqualTo(200);
+    String notBoolean = "{\"client_id\":\"dpop-bound-2\",\"scope\":\"a\",\"dpop_bound_access_tokens\":\"yes\"}";
+    assertThat(post("/clients", Map.of("Content-Type", "application/json", "Authorization", "Bearer " + adminToken), notBoolean).statusCode()).isEqualTo(400);
+  }
+
+  private static void assertDPoPProofRefused(HttpResponse<String> response, String description) {
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
+    assertThat(json(response).get("error").asString()).isEqualTo("invalid_dpop_proof");
+    assertThat(json(response).get("error_description").asString()).isEqualTo(description);
+  }
+
+  private static ECKey ecKey() {
+    try {
+      return new ECKeyGenerator(Curve.P_256).generate();
+    } catch (JOSEException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  /// A proof for the token endpoint, made with the key by the OpenID Connect SDK of Nimbus
+  private static String tokenProof(ECKey key) throws JOSEException {
+    return new DefaultDPoPProofFactory(key, JWSAlgorithm.ES256).createDPoPJWT("POST", URI.create(issuer + "/token")).serialize();
+  }
+
+  private static JWTClaimsSet.Builder proofClaims(String method, String url) {
+    return new JWTClaimsSet.Builder()
+        .jwtID(UUID.randomUUID().toString())
+        .claim("htm", method)
+        .claim("htu", url)
+        .issueTime(new Date());
+  }
+
+  /// A proof signed with the EC key, with its public key in the header unless the header is changed
+  private static String dpopProof(ECKey key, java.util.function.UnaryOperator<JWSHeader.Builder> header, JWTClaimsSet.Builder claims) throws JOSEException {
+    var builder = new JWSHeader.Builder(JWSAlgorithm.ES256).type(new JOSEObjectType("dpop+jwt")).jwk(key.toPublicJWK());
+    var jwt = new SignedJWT(header.apply(builder).build(), claims.build());
+    jwt.sign(new ECDSASigner(key));
+    return jwt.serialize();
+  }
+
+  private static HttpResponse<String> dpopToken(String clientId, String secret, String form, String proof) throws IOException, InterruptedException {
+    return post("/token", Map.of("Content-Type", "application/x-www-form-urlencoded", "Authorization", basic(clientId, secret), "DPoP", proof), form);
+  }
+
+  /// The cnf.jkt of the access token of a token response
+  private static String jkt(JsonNode tokenResponse) throws ParseException {
+    return (String) claims(tokenResponse).getJSONObjectClaim("cnf").get("jkt");
   }
 
   @Test

@@ -75,6 +75,8 @@ public interface Clients {
   /// @param jwks         the JWK set of the public keys of a client of [#PrivateKeyJwt], or null for a client with a
   ///                     secret, which has a secret hash instead
   /// @param claims       the claims of the client, which go into the access tokens of its client credentials grant
+  /// @param dpopBoundAccessTokens whether the client always gets access tokens bound to its key by DPoP, RFC 9449
+  ///                              section 5.2, so that its token requests without a DPoP proof are refused
   record Registration(
       String clientId,
       String subject,
@@ -85,7 +87,8 @@ public interface Clients {
       List<String> redirectUris,
       String tokenEndpointAuthMethod,
       String jwks,
-      Map<String, Object> claims
+      Map<String, Object> claims,
+      boolean dpopBoundAccessTokens
   ) {
 
     public Registration {
@@ -98,7 +101,7 @@ public interface Clients {
 
     /// The registration on behalf of the client
     public Registration registeredBy(String clientId) {
-      return new Registration(clientId(), subject, secretHash, scopes, clientId, grantTypes, redirectUris, tokenEndpointAuthMethod, jwks, claims);
+      return new Registration(clientId(), subject, secretHash, scopes, clientId, grantTypes, redirectUris, tokenEndpointAuthMethod, jwks, claims, dpopBoundAccessTokens);
     }
 
   }
@@ -310,6 +313,8 @@ public interface Clients {
       response.put("jwks", DataType.objectMapper.readTree(registration.jwks()));
     if (!registration.claims().isEmpty())
       response.put("claims", registration.claims());
+    if (registration.dpopBoundAccessTokens())
+      response.put("dpop_bound_access_tokens", true);
     if (secret != null) {
       response.put("client_secret", secret);
       // The secret does not expire, RFC 7591 section 3.2.1

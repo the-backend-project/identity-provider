@@ -13,17 +13,33 @@ public interface Replies {
 
   /// A JSON reply to a request, with the status of the response, as the status of an OAuth 2.0 and OpenID Connect
   /// response is part of the protocols
-  record Reply(int status, String body) {
+  ///
+  /// @param tokenType the `token_type` of the access token the reply refuses, `Bearer` or `DPoP`, whose scheme the
+  ///                  challenge of the response is of, or null if it refuses none
+  record Reply(int status, String body, String tokenType) {
+
+    public Reply(int status, String body) {
+      this(status, body, null);
+    }
 
     public static Reply json(int status, Object body) {
       return new Reply(status, DataType.objectMapper.writeValueAsString(body));
     }
 
     public static Reply error(int status, String error, String description) {
+      return new Reply(status, errorBody(error, description));
+    }
+
+    /// The refusal of an access token of the token type, as section 3 of RFC 6750 and section 7.1 of RFC 9449 say
+    public static Reply tokenError(int status, String error, String description, String tokenType) {
+      return new Reply(status, errorBody(error, description), tokenType);
+    }
+
+    private static String errorBody(String error, String description) {
       var body = new LinkedHashMap<String, String>();
       body.put("error", error);
       body.put("error_description", description);
-      return json(status, body);
+      return DataType.objectMapper.writeValueAsString(body);
     }
 
   }

@@ -1,6 +1,8 @@
 package com.github.thxmasj.backend.identityprovider;
 
 import static com.github.thxmasj.backend.core.EntityType.Begin;
+import static com.github.thxmasj.backend.core.EntitySelector.CreationMode.CreateIfNotExists;
+import static com.github.thxmasj.backend.core.EntitySelector.entityId;
 import static com.github.thxmasj.backend.core.EntitySelector.entityIdFromSession;
 import static com.github.thxmasj.backend.core.EntitySelector.idEvent;
 import static com.github.thxmasj.backend.core.EntitySelector.newEntityId;
@@ -40,6 +42,9 @@ import java.util.function.Function;
 /// is an entity of its own, which records the tokens issued or why they were refused. Its entity id is the `jti` of
 /// the access token. The claims of the user a token was issued for are read from its token request by the UserInfo
 /// endpoint.
+///
+/// A token request with a DPoP proof, RFC 9449, gets an access token bound to the key of the proof, whichever grant and
+/// client authentication it has. The proof is claimed, so that it is used once, before the tokens are issued.
 public interface Tokens {
 
 
@@ -58,17 +63,26 @@ public interface Tokens {
   /// @param jti its `jti`, which can be used once
   record ClientAssertion(String jwt, String jti) {}
 
+  /// The DPoP proof of RFC 9449 of a token request, which the token endpoint has verified, and with whose key the
+  /// access token is bound. It is only in the session of the request, as the input of its event, which is not stored.
+  ///
+  /// @param jkt the JWK SHA-256 thumbprint of the key of the proof, the `cnf.jkt` of the access token
+  /// @param jti its `jti`, which can be used once with the key
+  record DPoPProof(String jkt, String jti) {}
+
   /// A token request of a client which is yet to be authenticated, with the hash of its secret or with a client
   /// assertion, of which one is null
   ///
   /// @param scope the requested scope, or null for all the scopes of the client
-  record Request(String clientId, String secretHash, ClientAssertion assertion, String scope) {}
+  /// @param proof the DPoP proof of the request, or null for a bearer token
+  record Request(String clientId, String secretHash, ClientAssertion assertion, String scope, DPoPProof proof) {}
 
   /// @param subject   the `sub` of the token: the subject of the client, or its client id if it has none
   /// @param issuedAt  in seconds since the epoch
   /// @param expiresAt in seconds since the epoch
   /// @param claims    the claims of the client, see [Registration#claims()], none for a token of a user
-  record IssuedToken(String id, String clientId, String subject, String scope, long issuedAt, long expiresAt, Map<String, Object> claims) {
+  /// @param jkt       the thumbprint of the key the token is bound to by DPoP, its `cnf.jkt`, or null for a bearer token
+  record IssuedToken(String id, String clientId, String subject, String scope, long issuedAt, long expiresAt, Map<String, Object> claims, String jkt) {
 
     public IssuedToken {
       claims = claims != null ? Collections.unmodifiableMap(new LinkedHashMap<>(claims)) : Map.of();
@@ -92,7 +106,8 @@ public interface Tokens {
   ///
   /// @param codeHash      the hash of the code
   /// @param codeChallenge the S256 PKCE challenge of the code verifier, or null if the request had none
-  record CodeRequest(String clientId, String secretHash, ClientAssertion assertion, String codeHash, String redirectUri, String codeChallenge) {}
+  /// @param proof         the DPoP proof of the request, or null for a bearer token
+  record CodeRequest(String clientId, String secretHash, ClientAssertion assertion, String codeHash, String redirectUri, String codeChallenge, DPoPProof proof) {}
 
   /// The claims of an ID token, OpenID Connect Core section 2, and of the UserInfo response. The issuer is added when
   /// it is signed. The email and name are those of the user if the scopes `email` and `profile` were granted, and
@@ -178,7 +193,39 @@ public interface Tokens {
       UUID.fromString("7c3b1e9d-4a62-4f85-b0d7-9e2a6c4f1b38"),
       DataType.string()
   );
-  IdEntityType ClientAssertions = IdEntityType.of("ClientAssertions", UUID.fromString("a1d7e3f9-6b24-4c8e-9f53-0e8b4d2a7c16"), ClientAssertionClaimed);
+
+  /// The client requesting a token has made a DPoP proof for it, whose key the token is bound to. Never stored, as it
+  /// chooses the transition of the outcome, by whether the proof was used before.
+  EventType<Tuple2<Tuple3<Request, UUID, ZonedDateTime>, Registration>, Void> TokenRequestProven = EventType.of(
+      "Token request proven",
+      UUID.fromString("9e3d7b15-c842-4a6f-b0e9-5d1a8c3f7e26"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// The client redeeming a code has made a DPoP proof for it, as for a token request. Never stored.
+  EventType<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> CodeRedemptionProven = EventType.of(
+      "Code redemption proven",
+      UUID.fromString("4b8f2d6a-e173-4c95-a2d8-7f0c3e9b1a54"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// A DPoP proof is used again, which its client doesn't do, so it may have been stolen. The client is answered as for
+  /// any invalid proof.
+  EventType<Refusal, Refusal> DPoPProofReused = EventType.of(
+      "DPoP proof reused",
+      UUID.fromString("d1f6a3c8-2b94-4e07-9c5a-8e3b7d0f2a61"),
+      DataType.json(Refusal.class)
+  );
+  /// The key thumbprint and `jti` of a DPoP proof, which is claimed by the token request it was made for, so that the
+  /// proof can be used once, also on another instance, RFC 9449 section 11.1. Kept for good, as id events are.
+  EventType<String, String> DPoPProofClaimed = EventType.of(
+      "DPoP proof claimed",
+      UUID.fromString("6a2c9e4f-1d75-4b38-a0f6-3e8d5b7c9a12"),
+      DataType.string()
+  );
+  /// The ids of the credentials a token request is made with which may be used once, its client assertion and its DPoP
+  /// proof, which the token request claims as the events of the entity with its entity id
+  IdEntityType CredentialIds = IdEntityType.of("CredentialIds", UUID.fromString("a1d7e3f9-6b24-4c8e-9f53-0e8b4d2a7c16"), ClientAssertionClaimed, DPoPProofClaimed);
 
   /// The client redeeming a code is authenticated. Never stored, as it chooses the transition of the outcome.
   EventType<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> CodeRedemptionAuthenticated = EventType.of(
@@ -222,10 +269,16 @@ public interface Tokens {
                     refuse(),
                     d -> new Refusal(d.t1().t1().clientId(), "unauthorized_client", "The client may not use the client_credentials grant", null, d.t1().t1().assertion() != null)
                 )
+                .when(d -> registration(d.t2()).dpopBoundAccessTokens() && d.t1().t1().proof() == null).then(
+                    refuse(),
+                    d -> proofRequired(d.t1().t1().clientId(), d.t1().t1().assertion())
+                )
+                // The credentials are claimed before the request is checked any further, the assertion first
                 .when(d -> d.t1().t1().assertion() != null).then(
-                    claimAssertion(TokenRequestAsserted, States.Issued, d -> d.t1().t1().clientId(), d -> d.t1().t1().assertion(), clientCredentials(lifetime)),
+                    claimAssertion(TokenRequestAsserted, States.Issued, d -> d.t1().t1().clientId(), d -> d.t1().t1().assertion(), d -> d.t1().t1().proof(), tokenRequestProven(lifetime), clientCredentials(lifetime)),
                     d -> tuple(d.t1(), registration(d.t2()))
                 )
+                .when(d -> d.t1().t1().proof() != null).then(tokenRequestProven(lifetime), d -> tuple(d.t1(), registration(d.t2())))
                 .otherwise(clientCredentials(lifetime), d -> tuple(d.t1(), registration(d.t2()))),
             onEvent(CodeRedemptionRequested).to(States.UserTokensIssued)
                 .assemble(c -> tuple(c.input(), c.log().entityId(), c.timestamp()))
@@ -237,18 +290,26 @@ public interface Tokens {
                     refuse(),
                     d -> new Refusal(d.t1().t1().clientId(), "unauthorized_client", "The client may not use the authorization_code grant", null, d.t1().t1().assertion() != null)
                 )
+                .when(d -> registration(d.t2()).dpopBoundAccessTokens() && d.t1().t1().proof() == null).then(
+                    refuse(),
+                    d -> proofRequired(d.t1().t1().clientId(), d.t1().t1().assertion())
+                )
                 // The client is authenticated before the code is redeemed, so a client can't use up the codes
                 // of others without its secret or private key
+                // and so are its credentials, the assertion first, so that a credential used again doesn't use up the code
                 .when(d -> d.t1().t1().assertion() != null).then(
-                    claimAssertion(CodeRedemptionAsserted, States.UserTokensIssued, d -> d.t1().clientId(), d -> d.t1().assertion(), redeem(lifetime)),
+                    claimAssertion(CodeRedemptionAsserted, States.UserTokensIssued, d -> d.t1().clientId(), d -> d.t1().assertion(), d -> d.t1().proof(), codeRedemptionProven(lifetime), redeem(lifetime)),
                     Tuple3::t1
                 )
+                .when(d -> d.t1().t1().proof() != null).then(codeRedemptionProven(lifetime), Tuple3::t1)
                 .otherwise(redeem(lifetime), Tuple3::t1)
         ),
         // The token of a client is not one of a user, which the UserInfo endpoint refuses
         States.Issued, List.of(
             onEvent(UserInfoRequested).toSelf()
-                .trigger(Replies.ReplyCreated).with(_ -> Reply.error(401, "invalid_token", "The access token is not one of a user")).on(Request).identifiedBy(entityIdFromSession())
+                .assemble((_, log) -> log.one(TokenIssued))
+                // Refused with the scheme of the token, as a token bound to a key is only accepted with DPoP
+                .trigger(Replies.ReplyCreated).with(d -> Reply.tokenError(401, "invalid_token", "The access token is not one of a user", d.jkt() != null ? "DPoP" : "Bearer")).on(Request).identifiedBy(entityIdFromSession())
                 .output()
         ),
         States.UserTokensIssued, List.of(
@@ -269,13 +330,63 @@ public interface Tokens {
             refuse(),
             d -> new Refusal(d.t1().t1().clientId(), "invalid_scope", "The requested scope exceeds the scope of the client", null, d.t1().t1().assertion() != null)
         )
-        .otherwise(
-            onEvent(TokenIssued).to(States.Issued)
-                .assembleInput()
-                .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, d)).on(Request).identifiedBy(entityIdFromSession())
-                .output(Tuple2::t1),
-            d -> issue(d.t1(), d.t2(), lifetime)
-        );
+        .otherwise(tokenIssued(), d -> issue(d.t1(), d.t2(), lifetime));
+  }
+
+  /// Claims the DPoP proof of a token request, before its scope is checked
+  private static TransitionModel<Tuple2<Tuple3<Request, UUID, ZonedDateTime>, Registration>, Void> tokenRequestProven(Duration lifetime) {
+    return claimProof(TokenRequestProven, States.Issued, d -> d.t1().t1().clientId(), d -> d.t1().t1().proof(), d -> d.t1().t1().assertion() != null, clientCredentials(lifetime));
+  }
+
+  /// Claims the DPoP proof of a code redemption, before the code is redeemed, so that a proof used again doesn't use up
+  /// the code
+  private static TransitionModel<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> codeRedemptionProven(Duration lifetime) {
+    return claimProof(CodeRedemptionProven, States.UserTokensIssued, d -> d.t1().clientId(), d -> d.t1().proof(), d -> d.t1().assertion() != null, redeem(lifetime));
+  }
+
+  private static TransitionModel<IssuedToken, IssuedToken> tokenIssued() {
+    return onEvent(TokenIssued).to(States.Issued)
+        .assembleInput()
+        .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, d)).on(Request).identifiedBy(entityIdFromSession())
+        .output(Tuple2::t1);
+  }
+
+  /// Claims the DPoP proof the access token is bound with, and goes on with the request if the proof wasn't used
+  /// before. A proof used before is a [#DPoPProofReused], answered as any other invalid proof.
+  ///
+  /// @param eventType the event of the request whose client made the proof, which is never stored
+  /// @param next      the transition going on with the request
+  private static <R> TransitionModel<R, Void> claimProof(
+      EventType<R, Void> eventType,
+      State state,
+      Function<R, String> clientId,
+      Function<R, DPoPProof> proof,
+      Function<R, Boolean> asserted,
+      TransitionModel<R, ?> next
+  ) {
+    // An id of the token request, as its client assertion is, which it may have claimed before
+    return onEvent(eventType).to(state)
+        .assemble(c -> tuple(c.input(), c.entityId()))
+        .trigger(DPoPProofClaimed).with(d -> proof.apply(d.t1()).jkt() + " " + proof.apply(d.t1()).jti()).on(CredentialIds).identifiedBy(d -> entityId(d.t2(), CreateIfNotExists))
+        .when(d -> d.t2().isIdExists()).then(
+            refuse(DPoPProofReused),
+            d -> invalidProof(clientId.apply(d.t1().t1()), asserted.apply(d.t1().t1()), "The DPoP proof was used before")
+        )
+        .otherwise(next, d -> d.t1().t1());
+  }
+
+  /// A token request with an invalid DPoP proof, which the client is told nothing about but that the proof is invalid.
+  /// What is wrong with it is told the event log.
+  ///
+  /// @param asserted whether the client authenticated with a client assertion
+  /// @param reason   what is wrong with the proof
+  static Refusal invalidProof(String clientId, boolean asserted, String reason) {
+    return new Refusal(clientId, "invalid_dpop_proof", "The DPoP proof is invalid", reason, asserted);
+  }
+
+  /// The refusal of a token request without a DPoP proof of a client registered with `dpop_bound_access_tokens`
+  private static Refusal proofRequired(String clientId, ClientAssertion assertion) {
+    return new Refusal(clientId, "invalid_dpop_proof", "The client must send a DPoP proof", "The client is registered with dpop_bound_access_tokens", assertion != null);
   }
 
   /// Claims the client assertion a client authenticated with, and goes on with the authenticated request if it wasn't
@@ -283,21 +394,26 @@ public interface Tokens {
   /// authentication.
   ///
   /// @param eventType     the event of the request whose client signed its assertion, which is never stored
+  /// @param proof         the DPoP proof of the request, or null if it has none
+  /// @param proven        the transition claiming the DPoP proof of the request, if it has one
   /// @param authenticated the transition of the authenticated request
   private static <R> TransitionModel<R, Void> claimAssertion(
       EventType<R, Void> eventType,
       State state,
       Function<R, String> clientId,
       Function<R, ClientAssertion> assertion,
+      Function<R, DPoPProof> proof,
+      TransitionModel<R, ?> proven,
       TransitionModel<R, ?> authenticated
   ) {
     return onEvent(eventType).to(state)
         .assemble(c -> tuple(c.input(), c.entityId()))
-        .trigger(ClientAssertionClaimed).with(d -> clientId.apply(d.t1()) + " " + assertion.apply(d.t1()).jti()).on(ClientAssertions).identifiedBy(d -> newEntityId(d.t2()))
+        .trigger(ClientAssertionClaimed).with(d -> clientId.apply(d.t1()) + " " + assertion.apply(d.t1()).jti()).on(CredentialIds).identifiedBy(d -> newEntityId(d.t2()))
         .when(d -> d.t2().isIdExists()).then(
             refuse(ClientAssertionReused),
             d -> invalidClient(clientId.apply(d.t1().t1()), assertion.apply(d.t1().t1()), "The client assertion was used before")
         )
+        .when(d -> proof.apply(d.t1().t1()) != null).then(proven, d -> d.t1().t1())
         .otherwise(authenticated, d -> d.t1().t1());
   }
 
@@ -359,13 +475,14 @@ public interface Tokens {
             refuse(),
             d -> invalidGrant(d.t1().t1(), "The authorization code has expired")
         )
-        .otherwise(
-            onEvent(UserTokensIssued).to(States.UserTokensIssued)
-                .assembleInput()
-                .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, d)).on(Request).identifiedBy(entityIdFromSession())
-                .output(Tuple2::t1),
-            d -> userTokens(d.t1(), granted(d.t2()), lifetime)
-        );
+        .otherwise(userTokensIssued(), d -> userTokens(d.t1(), granted(d.t2()), lifetime));
+  }
+
+  private static TransitionModel<UserTokens, UserTokens> userTokensIssued() {
+    return onEvent(UserTokensIssued).to(States.UserTokensIssued)
+        .assembleInput()
+        .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, d)).on(Request).identifiedBy(entityIdFromSession())
+        .output(Tuple2::t1);
   }
 
   private static Refusal invalidGrant(CodeRequest request, String description) {
@@ -385,7 +502,7 @@ public interface Tokens {
     boolean email = scopes.contains("email");
     boolean profile = scopes.contains("profile");
     return new UserTokens(
-        new IssuedToken(request.t2().toString(), request.t1().clientId(), user.subject(), granted.request().scope(), issuedAt, expiresAt, null),
+        new IssuedToken(request.t2().toString(), request.t1().clientId(), user.subject(), granted.request().scope(), issuedAt, expiresAt, null, jkt(request.t1().proof())),
         new IdToken(
             user.subject(),
             request.t1().clientId(),
@@ -452,7 +569,12 @@ public interface Tokens {
         Scopes.format(client.scopes());
     String subject = client.subject() != null ? client.subject() : client.clientId();
     long issuedAt = request.t3().toEpochSecond();
-    return new IssuedToken(request.t2().toString(), client.clientId(), subject, scope, issuedAt, issuedAt + lifetime.toSeconds(), client.claims());
+    return new IssuedToken(request.t2().toString(), client.clientId(), subject, scope, issuedAt, issuedAt + lifetime.toSeconds(), client.claims(), jkt(request.t1().proof()));
+  }
+
+  /// The thumbprint the access token is bound to, of the key of the DPoP proof of its request, or null if it had none
+  private static String jkt(DPoPProof proof) {
+    return proof != null ? proof.jkt() : null;
   }
 
 }

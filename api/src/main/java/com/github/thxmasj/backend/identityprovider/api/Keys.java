@@ -94,6 +94,9 @@ final class Keys {
         .expirationTime(Date.from(Instant.ofEpochSecond(token.expiresAt())));
     if (audience != null)
       claims.audience(audience);
+    // Bound to the key of the client by DPoP, RFC 9449 section 6.1
+    if (token.jkt() != null)
+      claims.claim("cnf", java.util.Map.of("jkt", token.jkt()));
     var jwt = new SignedJWT(
         new JWSHeader.Builder(JWSAlgorithm.RS256).type(accessTokenType).keyID(signingKey.getKeyID()).build(),
         claims.build()

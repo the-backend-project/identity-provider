@@ -22,8 +22,8 @@ fully audited, and its behaviour can be read as diagrams:
   selection of log lines (see [Model](#model)). Requests that identify no client, e.g. without credentials, are
   answered at once and not stored, as anyone can send them (see [Credentials](#credentials)).
 - Each situation an operator needs to see has an event type of its own, with a [severity](monitoring.md#severity),
-  e.g. `Token refused` and `Client assertion reused`, so the monitoring alerts on event types rather than parsing logs.
-- The event log never holds a secret, a code, a token or a client assertion, only their hashes or the claims of what
+  e.g. `Token refused`, `Client assertion reused` and `DPoP proof reused`, so the monitoring alerts on event types rather than parsing logs.
+- The event log never holds a secret, a code, a token, a client assertion or a DPoP proof, only their hashes or the claims of what
   was issued (see [Credentials](#credentials)).
 - The transitions of each entity are the code that runs, and the [state diagrams](#model) are generated from them, so
   the flows of registering clients, issuing tokens and signing users in can be reviewed as diagrams that can't drift
@@ -105,7 +105,7 @@ publishes at a `jwks_uri`. Imported clients authenticate with `client_secret_bas
 |---|---|
 | `Client` | A registered client, with its subject if it has one, the hash of its secret or its public keys, its scopes, its claims and the client id of the client which registered it. Found by its client id, which is an id event of `ClientIds` and therefore unique. |
 | `Client registration` | A registration request: accepted, creating a client, or rejected because the client id is taken. |
-| `Token request` | A token request, of either grant: the tokens issued, or why they were refused. Its entity id is the `jti` of the access token. The UserInfo endpoint reads the claims of the user from the token request of the access token. A token request of a client authenticating with a client assertion claims the client id and `jti` of the assertion as an id event of `ClientAssertions`, so that the assertion can be used once. |
+| `Token request` | A token request, of either grant: the tokens issued, or why they were refused. Its entity id is the `jti` of the access token. The UserInfo endpoint reads the claims of the user from the token request of the access token. A token request of a client authenticating with a client assertion claims the client id and `jti` of the assertion as an id event of `CredentialIds`, so that the assertion can be used once, and one with a [DPoP proof](#dpop) the thumbprint of its key and its `jti`, so that the proof can be used once. |
 | `Authorization` | An authorization request of a web app: the user who signed in and the code issued, or why it was refused or failed. Found by the hash of its code, which is an id event of `Codes`. |
 | `Upstream sign-in` | The user returning from the upstream provider, which redeems the code of the upstream provider and passes the user on to the authorization: the redemption requested, with the nonce of the sign-in, and the user signed in or the failure passed on. |
 | `UpstreamTokenRequest` | The request redeeming the code of the upstream provider, an at-most-once [outbox](outbox.md) request, as a code can be redeemed only once. Its code and PKCE verifier, the client secret of the identity provider and the tokens of its response are [masked](http.md#masking-in-an-outbox). |
@@ -119,12 +119,14 @@ which is [not stored](entities.md#events-and-entities-not-stored).
 A refused token request is an event of [severity](monitoring.md#severity) `Warning`, so attempts to guess a secret show
 up in the monitoring. A failed client authentication is a `Token refused` with the reason in its data, e.g. an unknown
 client, a wrong secret or a client assertion signed with another key, which the client isn't told. A client assertion
-used again is a `Client assertion reused` of its own, as it may have been stolen. So are an authorization request with
+used again is a `Client assertion reused` of its own, as it may have been stolen, and a DPoP proof used again a
+`DPoP proof reused`. So are an authorization request with
 an unknown client or redirect URI, and a failed sign-in with the upstream provider.
 
 The client id of a refused token request is the one the request claims, by its Basic credentials or the `iss` of its
 client assertion, which isn't authenticated if the request is refused: a refusal for a wrong secret, an invalid client
-assertion, or a form which is invalid before the client is authenticated, e.g. without `grant_type`, may have been sent
+assertion, an invalid DPoP proof (see [Gaps](#gaps)), or a form which is invalid before the client is authenticated,
+e.g. without `grant_type`, may have been sent
 by anyone who knows the client id. It tells which client a request claimed to be, e.g. the target of attempts to guess
 its secret, not that the client sent it. Only a token issued, or a refusal after the client was authenticated, e.g.
 `invalid_scope`, is of the client itself.
@@ -167,10 +169,10 @@ The entity types, with those of the [HTTP inbox](inbox.md), and how they relate 
 | Endpoint | Description |
 |---|---|
 | `POST /token` | The [token endpoint](https://www.rfc-editor.org/rfc/rfc6749#section-3.2), where clients authenticated with HTTP Basic or a client assertion (see [Clients](#clients)) get tokens of the `client_credentials` and `authorization_code` grants. See the token requests below. |
-| `POST /clients` | Registers a client, e.g. `{"client_id": "orders", "scope": "orders:read orders:write"}`, with an optional `subject`, `grant_types`, `redirect_uris`, `token_endpoint_auth_method`, `jwks` and `claims` (see below). A member which is `null` is taken as absent, as many clients send every member they know. Without a `scope` the client has no scopes. Requires a bearer token with the scope `client-registration`. Responds with the client's generated `client_secret`, which is shown only this once, unless the client authenticates with `private_key_jwt`, and with its `subject`, `jwks` and `claims` if it has them. |
+| `POST /clients` | Registers a client, e.g. `{"client_id": "orders", "scope": "orders:read orders:write"}`, with an optional `subject`, `grant_types`, `redirect_uris`, `token_endpoint_auth_method`, `jwks`, `claims` and `dpop_bound_access_tokens` (see below). A member which is `null` is taken as absent, as many clients send every member they know. Without a `scope` the client has no scopes. Requires an access token with the scope `client-registration`, as a bearer token or by [DPoP](#dpop). Responds with the client's generated `client_secret`, which is shown only this once, unless the client authenticates with `private_key_jwt`, and with its `subject`, `jwks`, `claims` and `dpop_bound_access_tokens` if it has them. |
 | `GET /authorize` | The [authorization endpoint](https://openid.net/specs/openid-connect-core-1_0.html#AuthorizationEndpoint), where users sign in to web apps. Only if an upstream provider is configured. |
 | `GET /callback` | Where the upstream provider redirects users to after they signed in. Only if an upstream provider is configured. |
-| `GET /userinfo` | The [UserInfo endpoint](https://openid.net/specs/openid-connect-core-1_0.html#UserInfo), with the access token of a user as bearer token. Only if an upstream provider is configured. |
+| `GET /userinfo` | The [UserInfo endpoint](https://openid.net/specs/openid-connect-core-1_0.html#UserInfo), with the access token of a user, as a bearer token or by [DPoP](#dpop). Only if an upstream provider is configured. |
 | `GET /.well-known/jwks.json` | The public keys the tokens are signed with. |
 | `GET /.well-known/oauth-authorization-server` | The [authorization server metadata](https://www.rfc-editor.org/rfc/rfc8414). |
 | `GET /.well-known/openid-configuration` | The [OpenID provider metadata](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata), the same as the authorization server metadata. Only if an upstream provider is configured. |
@@ -195,7 +197,7 @@ grant_type=client_credentials&scope=orders%3Aread
 ```
 
 The response is the access token response of [RFC 6749 section 5.1](https://www.rfc-editor.org/rfc/rfc6749#section-5.1),
-with `Cache-Control: no-store`: the `access_token`, its `token_type`, `Bearer`, `expires_in`, the seconds it is valid
+with `Cache-Control: no-store`: the `access_token`, its `token_type`, `Bearer`, or `DPoP` for a token bound by [DPoP](#dpop), `expires_in`, the seconds it is valid
 for, the `scope` it has, and for the `authorization_code` grant the `id_token` of the user too. Errors are the error
 responses of RFC 6749 section 5.2 (see [Clients](#clients)).
 
@@ -306,6 +308,63 @@ at once and not stored, as one without credentials.
 
 The metadata has the methods in `token_endpoint_auth_methods_supported` and the algorithms in
 `token_endpoint_auth_signing_alg_values_supported`.
+
+### DPoP
+
+A client can bind its access tokens to a key of its own by [DPoP](https://www.rfc-editor.org/rfc/rfc9449), so that a
+token is of no use to whoever steals it without the key. It sends a token request with a DPoP proof, a JWT signed with
+the key for that request, in the `DPoP` header, in either grant and with either method of client authentication:
+
+```http
+POST /token HTTP/1.1
+Authorization: Basic b3JkZXJzOi4uLg==
+Content-Type: application/x-www-form-urlencoded
+DPoP: eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2IiwiandrIjp7Li4ufX0...
+
+grant_type=client_credentials&scope=orders%3Aread
+```
+
+The response has the `token_type` `DPoP`, and the access token has the thumbprint of the key,
+[RFC 7638](https://www.rfc-editor.org/rfc/rfc7638), as its `cnf.jkt`, which binds it to the key:
+
+```json
+{"access_token": "eyJ...", "token_type": "DPoP", "expires_in": 300, "scope": "orders:read"}
+```
+
+```json
+{
+  "iss": "https://idp.example.com",
+  "sub": "orders",
+  "client_id": "orders",
+  "scope": "orders:read",
+  "jti": "01a2758b-c461-7258-be65-7c5401dd252a",
+  "iat": 1797235200,
+  "exp": 1797235500,
+  "cnf": {"jkt": "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"}
+}
+```
+
+The client then sends the token as `Authorization: DPoP <token>`, with a new proof for each request. A service verifies
+the token and the proof with `HttpInbox.dpopToken`, which takes only bound tokens, or `HttpInbox.accessToken`, which
+takes either kind (see [DPoP-bound access tokens](http.md#dpop-bound-access-tokens)). The registration and UserInfo
+endpoints take either kind, but a bound token only with a proof.
+
+The identity provider verifies the proof of a token request as a service verifies the proof of a request with a token,
+except that there is no token to check the `ath` of. Its base URL is the issuer, so the `htu` of the proof is the
+issuer with `/token`, e.g. `https://idp.example.com/token`, whatever URL the identity provider sees behind a proxy.
+
+A client registered with `"dpop_bound_access_tokens": true` must send a proof with every token request.
+
+A proof is used once: the token request claims the thumbprint of its key and its `jti` as an id event of
+`CredentialIds`, once the client is found to be allowed the grant, as client assertions are, and before the scope or
+the code is checked, so that a request with a proof used before doesn't use up its code. A token request with a
+proof which is invalid, of a client which must send one but didn't, or with several `DPoP` headers, is refused as a
+`Token refused` with 400 `invalid_dpop_proof` and the description `The DPoP proof is invalid`, or `The client must send
+a DPoP proof`. The event log has the reason, e.g. that the proof has expired, which the client isn't told. A proof used
+again is refused the same way, as a `DPoP proof reused` of severity `Warning`, as it may have been stolen.
+
+The metadata has the algorithms of the proofs, RS256, PS256 and ES256, in `dpop_signing_alg_values_supported`.
+Server-provided nonces aren't supported (see [Gaps](#gaps)).
 
 ### Claims of a client
 
@@ -424,9 +483,11 @@ only in the session of a request, where its content parser, the transitions and 
 - The content parser checks the claims of a client assertion, and passes the assertion on to the token request as the
   input of its event, which is not stored. The transition verifies its signature with the public keys of the client,
   and the event log has the client id and `jti` it claims. The assertion is masked in the request stored.
+- The content parser verifies the DPoP proof of a token request, and passes on the thumbprint of its key and its
+  `jti`, which the event log has. The `DPoP` header is masked in every request stored.
 - The state machine issues the claims of a token, which the response creator of the token endpoint signs. The response
   is masked in the event log, and the signing keys are never seen by the transitions.
-- The authorizer of a registration verifies its bearer token, and its content parser generates the secret of the new
+- The authorizer of a registration verifies its access token, and its DPoP proof if it has one, and its content parser generates the secret of the new
   client and gives the registration its hash. The secret is only passed on in the session to the response, which is masked.
 - The code for the client is generated when the ID token of the upstream provider is verified, and only its hash is
   stored, as the id of the authorization. The code is in the redirect to the client, whose `Location` is masked. At the token
@@ -438,13 +499,13 @@ only in the session of a request, where its content parser, the transitions and 
   response against the nonce, and passes on the claims of the user. The upstream provider's code is masked in the
   request stored and in the token request, its tokens in the response, and the client secret of the identity provider
   there and the secret of the cookie never reach an event.
-- The authorizer of the UserInfo endpoint verifies the access token, and its `jti` is the entity id of the token
+- The authorizer of the UserInfo endpoint verifies the access token, and its DPoP proof if it has one, and its `jti` is the entity id of the token
   request with the claims of the user.
 
 The registrations of the identity provider itself, of the bootstrap client and the imported clients, are requests with
 an `X-Idp-Internal` header with a key generated by the process, which the event log masks, and which no other request
 can know. The event log therefore holds the hashes of secrets and codes, the claims of tokens and of the users who
-signed in, but never a secret, a code, a token or a client assertion. Secrets and codes are 256 random bits, so a fast
+signed in, but never a secret, a code, a token, a client assertion or a DPoP proof. Secrets and codes are 256 random bits, so a fast
 hash (SHA-256) is enough: slow hashes only protect secrets that can be guessed.
 
 The requests answered at once are not stored: the health check, the public keys and the metadata, which don't change
@@ -457,7 +518,8 @@ several `Authorization` headers, or whose body isn't a form, is answered at once
 401 `invalid_client`, 400 `invalid_client` for a client assertion of no client, or 400 `invalid_request`, and not
 stored. A request with Basic credentials or a client assertion which is refused, e.g. for a wrong secret, an assertion
 signed with another key, a grant type it may not use or a secret in its form too, is stored as a token request refused
-with `Token refused`, or with `Client assertion reused` for an assertion used before, without its credentials, as is one
+with `Token refused`, with `Client assertion reused` for an assertion used before, or with `DPoP proof reused` for
+a DPoP proof used before, without its credentials, as is one
 with an access token which its authorizer refuses.
 
 ### Imported clients
@@ -605,6 +667,14 @@ and a stub upstream provider.
 - The time of a refused client assertion may tell which client ids are clients of `private_key_jwt`, as a wrong secret
   of an imported client tells that it is imported. A minimum time for refusals is
   [#498](https://github.com/the-backend-project/backend/issues/498).
+- DPoP has no server-provided nonces, so a proof can be made ahead of time, for up to the 60 seconds a proof is
+  accepted, by whoever runs code on the client for a moment. Nonces are
+  [#526](https://github.com/the-backend-project/backend/issues/526).
+- The thumbprints and `jti`s of DPoP proofs are kept for good, as those of client assertions are.
+- An invalid DPoP proof is refused before the client is authenticated, so anyone who knows a client id can make
+  `Token refused` warnings with `invalid_dpop_proof` reasons for it, as if the client sent invalid proofs. Refusing it
+  after the client is authenticated, as a missing proof is, is
+  [#528](https://github.com/the-backend-project/backend/issues/528).
 - Tokens can't be revoked, which keeps their lifetime short. A code redeemed twice does not revoke the tokens issued
   for it, as [RFC 6749 section 4.1.2](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.2) suggests.
 - Signing users in has no refresh tokens, no session (so `prompt=none` always fails with `login_required`), and no

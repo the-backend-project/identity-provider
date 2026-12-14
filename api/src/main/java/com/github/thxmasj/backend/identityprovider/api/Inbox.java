@@ -22,6 +22,7 @@ import com.github.thxmasj.backend.http.HttpRequest;
 import com.github.thxmasj.backend.http.HttpResponse;
 import com.github.thxmasj.backend.http.Masking;
 import com.github.thxmasj.backend.http.inbox.Form;
+import com.github.thxmasj.backend.transport.inbox.Authorizer;
 import com.github.thxmasj.backend.transport.inbox.RoutedRequest;
 import com.github.thxmasj.backend.http.inbox.HttpInbox;
 import com.github.thxmasj.backend.http.inbox.HttpInboxRequest;
@@ -144,13 +145,13 @@ public interface Inbox {
       .response(ReplyCreated, Inbox::reply)
       .build("InternalRegistrationHttpRequest", UUID.fromString("2e6c0a4f-8b3d-4f91-a7e5-d9c1b5f3a068"));
 
-  /// A client registration request, `POST /clients`, of a client with the registration scope. The response, with the
-  /// secret generated for the client, is masked in the event log.
+  /// A client registration request, `POST /clients`, of a client with the registration scope, by a bearer token or one
+  /// bound by DPoP with its proof. The response, with the secret generated for the client, is masked in the event log.
   static HttpInboxRequest<Clients.RegistrationRequest> registrationHttpRequest(Endpoints endpoints) {
     return HttpInboxRequest
         .matching(m -> m.method() == Method.POST && m.uri().getPath().equals("/clients"))
         .contentParser(endpoints::registration)
-        .authorizer(endpoints::registrationAuthorization)
+        .authorizer(Authorizer.once(endpoints::registrationAuthorization))
         .masking(Masking.responseBody())
         .process(Clients.RegistrationRequested, Clients.ClientRegistration, r -> r.body().registeredBy(r.authorizedSubject()), newEntity())
         .response(ReplyCreated, Endpoints::registered)
@@ -181,13 +182,13 @@ public interface Inbox {
         .build("CallbackHttpRequest", UUID.fromString("0c0f5f0e-4a5d-4b8e-9d6b-2a7c3e1f8d42"));
   }
 
-  /// A UserInfo request, `GET /userinfo`, with a valid access token, processed on the token request which issued the
-  /// token
+  /// A UserInfo request, `GET /userinfo`, with a valid access token, a bearer token or one bound by DPoP with its
+  /// proof, processed on the token request which issued the token
   static HttpInboxRequest<String> userInfoHttpRequest(EntityType tokenRequest, Endpoints endpoints) {
     return HttpInboxRequest
         .matching(m -> m.method() == Method.GET && m.uri().getPath().equals("/userinfo"))
         .contentParser(Endpoints::tokenId)
-        .authorizer(endpoints::userInfoAuthorization)
+        .authorizer(Authorizer.once(endpoints::userInfoAuthorization))
         .process(Tokens.UserInfoRequested, tokenRequest, (_, tokenId) -> HttpInboxRequest.entityId(tokenId))
         .response(ReplyCreated, endpoints::userInfoResponse)
         .build("UserInfoHttpRequest", UUID.fromString("1d6e8f3a-9b2c-4c7d-a5e0-3f8b6d1c9e24"));
@@ -307,7 +308,8 @@ public interface Inbox {
 
   /// A registration request, e.g. `{"client_id": "orders", "scope": "orders:read orders:write"}`, with an optional
   /// `subject` for the `sub` of the client's tokens. A client without `scope` has no scopes. A client of
-  /// `private_key_jwt` registers its public keys, `jwks`, and gets no secret.
+  /// `private_key_jwt` registers its public keys, `jwks`, and gets no secret. A client with `dpop_bound_access_tokens`
+  /// `true`, RFC 9449 section 5.2, gets only access tokens bound by DPoP.
   ///
   /// @param registeredBy the client id of the client registering the client
   /// @param secretHash   the hash of the secret of the client
@@ -370,6 +372,9 @@ public interface Inbox {
     // A client of private_key_jwt has no secret, and one with a secret no keys
     if (optional(body, "client_secret") != null)
       return invalid("client_secret can't be registered: a secret is generated for a client of client_secret_basic");
+    JsonNode dpopBound = optional(body, "dpop_bound_access_tokens");
+    if (dpopBound != null && !dpopBound.isBoolean())
+      return invalid("dpop_bound_access_tokens must be a boolean");
     JsonNode claims = optional(body, "claims");
     Map<String, Object> claimValues = Map.of();
     if (claims != null) {
@@ -393,7 +398,8 @@ public interface Inbox {
         redirectUris,
         privateKeyJwt ? Clients.PrivateKeyJwt : Clients.ClientSecretBasic,
         publicKeys,
-        claimValues
+        claimValues,
+        dpopBound != null && dpopBound.asBoolean()
     ));
   }
 

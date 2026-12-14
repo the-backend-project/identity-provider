@@ -15,6 +15,8 @@ import com.github.thxmasj.backend.http.Masking;
 import com.github.thxmasj.backend.http.inbox.Refused;
 import com.github.thxmasj.backend.transport.inbox.Authorization;
 import com.github.thxmasj.backend.http.inbox.Cookies;
+import com.github.thxmasj.backend.http.inbox.DPoPProofs;
+import com.github.thxmasj.backend.http.inbox.PresentedToken;
 import com.github.thxmasj.backend.http.inbox.Form;
 import com.github.thxmasj.backend.http.inbox.HttpInbox;
 import com.github.thxmasj.backend.http.inbox.OpenIdConnectClient;
@@ -59,6 +61,9 @@ final class Endpoints {
 
   private final Keys keys;
   private final ClientAssertions assertions;
+  /// The DPoP proofs of the token requests and of the requests with access tokens bound by DPoP, made for URLs of the
+  /// issuer
+  private final DPoPProofs proofs;
   private final OpenIdConnectClient upstream;
   private final String metadata;
   /// The BCrypt hashes of the secrets of the imported clients, by client id
@@ -71,6 +76,7 @@ final class Endpoints {
   Endpoints(Keys keys, OpenIdConnectClient upstream, Map<String, String> importedSecretHashes) {
     this.keys = keys;
     this.assertions = keys != null ? new ClientAssertions(keys.issuer(), keys.clock()) : null;
+    this.proofs = keys != null ? new DPoPProofs(keys.issuer(), keys.clock()) : null;
     this.upstream = upstream;
     if (upstream != null && keys != null)
       upstream.discover()
@@ -225,13 +231,15 @@ final class Endpoints {
   }
 
   /// The request to the token endpoint, which is always valid, as a refusal is answered by the token requests. One
-  /// which isn't authenticated is answered at once, and doesn't get here.
+  /// which isn't authenticated is answered at once, and doesn't get here. A request with a DPoP proof, RFC 9449
+  /// section 5, has it verified here, and claimed by the token request, which binds the access token to its key.
   Validated<TokenEndpointRequest> tokenEndpointRequest(HttpRequest<byte[]> request) {
     Credentials credentials = credentials(request);
     if (credentials.unauthenticated() != null)
       return valid(new TokenEndpointRequest(credentials.unauthenticated(), null, null));
+    Validated<Tokens.DPoPProof> proof = proof(request);
     if (credentials.assertion() != null)
-      return valid(assertedTokenEndpointRequest(credentials.form(), credentials.assertion()));
+      return valid(assertedTokenEndpointRequest(credentials.form(), credentials.assertion(), proof));
     String clientId = credentials.basic()[0];
     Map<String, String> form;
     try {
@@ -242,13 +250,29 @@ final class Endpoints {
     // A client authenticates with one method, RFC 6749 section 2.3
     if (form.containsKey("client_secret") || form.containsKey("client_assertion") || form.containsKey("client_assertion_type"))
       return valid(TokenEndpointRequest.refused(clientId, false, "invalid_request", "Clients must authenticate with one method only"));
-    return valid(tokenEndpointRequest(form, clientId, credentials.basic()[1], null));
+    return valid(tokenEndpointRequest(form, clientId, credentials.basic()[1], null, proof));
+  }
+
+  /// The DPoP proof of a request to the token endpoint, verified for the endpoint, or null if it has none. The token
+  /// request claims its `jti`.
+  ///
+  /// @return the proof, or why it is invalid, which only the event log is told
+  private Validated<Tokens.DPoPProof> proof(HttpRequest<byte[]> request) {
+    List<String> headers = request.headerValues("DPoP");
+    if (headers.isEmpty())
+      return null;
+    if (headers.size() > 1)
+      return invalid("Several DPoP headers");
+    Validated<DPoPProofs.Proof> verified = proofs().verify(headers.getFirst(), request, null);
+    return verified.isInvalid() ?
+        invalid(verified.invalidReason()) :
+        valid(new Tokens.DPoPProof(verified.validValue().jkt(), verified.validValue().jti()));
   }
 
   /// The request of a client authenticating with a client assertion, of `private_key_jwt`. The claims of the assertion
   /// are checked here, and its signature by the token request, with the keys of the client. An assertion which isn't
   /// valid is refused as a failed client authentication, whatever is wrong with it, which only the event log is told.
-  private TokenEndpointRequest assertedTokenEndpointRequest(Map<String, String> form, ClientAssertions.Assertion assertion) {
+  private TokenEndpointRequest assertedTokenEndpointRequest(Map<String, String> form, ClientAssertions.Assertion assertion, Validated<Tokens.DPoPProof> proof) {
     String clientId = assertion.clientId();
     // A client authenticates with one method, RFC 6749 section 2.3
     if (form.containsKey("client_secret"))
@@ -256,7 +280,7 @@ final class Endpoints {
     ClientAssertions.Checked checked = assertions().check(assertion);
     if (checked.jti() == null)
       return new TokenEndpointRequest(new Tokens.Refusal(clientId, "invalid_client", "Client authentication failed", checked.invalid(), true), null, null);
-    return tokenEndpointRequest(form, clientId, null, new Tokens.ClientAssertion(assertion.jwt(), checked.jti()));
+    return tokenEndpointRequest(form, clientId, null, new Tokens.ClientAssertion(assertion.jwt(), checked.jti()), proof);
   }
 
   /// The client assertions, which an inbox for its entity types only, without keys, has not
@@ -266,9 +290,18 @@ final class Endpoints {
     return assertions;
   }
 
+  /// The DPoP proofs, which an inbox for its entity types only, without keys, has not
+  private DPoPProofs proofs() {
+    if (proofs == null)
+      throw new IllegalStateException("The inbox of the identity provider for its entity types only serves no requests, as it has no keys");
+    return proofs;
+  }
+
   /// @param secret    the secret of the client, or null if it authenticates with the assertion
   /// @param assertion the client assertion of the client, or null if it authenticates with the secret
-  private TokenEndpointRequest tokenEndpointRequest(Map<String, String> form, String clientId, String secret, Tokens.ClientAssertion assertion) {
+  /// @param proof     the DPoP proof of the request, or null if it has none. An invalid one is refused, as RFC 9449
+  ///                  section 5.1 says, with the reason in the event log only.
+  private TokenEndpointRequest tokenEndpointRequest(Map<String, String> form, String clientId, String secret, Tokens.ClientAssertion assertion, Validated<Tokens.DPoPProof> proof) {
     if (form.containsKey("client_id") && !form.get("client_id").equals(clientId))
       return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_request", "client_id does not match the authenticated client");
     String grantType = form.get("grant_type");
@@ -278,10 +311,13 @@ final class Endpoints {
       return TokenEndpointRequest.refused(clientId, assertion != null, "unsupported_grant_type", "Only the client_credentials and authorization_code grants are supported");
     if (!Clients.isValidClientId(clientId))
       return TokenEndpointRequest.refused(null, assertion != null, "invalid_client", "Client authentication failed");
+    if (proof != null && proof.isInvalid())
+      return new TokenEndpointRequest(Tokens.invalidProof(clientId, assertion != null, proof.invalidReason()), null, null);
+    Tokens.DPoPProof verifiedProof = proof != null ? proof.validValue() : null;
     if (grantType.equals(Clients.ClientCredentials)) {
       if (form.containsKey("scope") && !Scopes.isValid(form.get("scope")))
         return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_scope", "scope must be a space separated list of scopes");
-      return new TokenEndpointRequest(null, new Tokens.Request(clientId, secretHash(clientId, secret), assertion, form.get("scope")), null);
+      return new TokenEndpointRequest(null, new Tokens.Request(clientId, secretHash(clientId, secret), assertion, form.get("scope"), verifiedProof), null);
     }
     String code = form.get("code");
     String verifier = form.get("code_verifier");
@@ -297,7 +333,8 @@ final class Endpoints {
         assertion,
         Secrets.hash(code),
         form.get("redirect_uri"),
-        verifier != null ? Secrets.hash(verifier) : null
+        verifier != null ? Secrets.hash(verifier) : null,
+        verifiedProof
     ));
   }
 
@@ -333,7 +370,8 @@ final class Endpoints {
         DataType.objectMapper.treeToValue(tree, Tokens.IssuedToken.class);
     var body = new LinkedHashMap<String, Object>();
     body.put("access_token", keys.sign(accessToken));
-    body.put("token_type", "Bearer");
+    // An access token bound to the key of a DPoP proof is of the token type DPoP, RFC 9449 section 5
+    body.put("token_type", accessToken.jkt() != null ? "DPoP" : "Bearer");
     body.put("expires_in", accessToken.expiresAt() - accessToken.issuedAt());
     body.put("scope", accessToken.scope());
     if (userTokens != null)
@@ -344,9 +382,10 @@ final class Endpoints {
 
   // The registration endpoint
 
-  /// Authorizes a registration for the client of its access token, which must have the registration scope
+  /// Authorizes a registration for the client of its access token, a bearer token or one bound by DPoP with its proof,
+  /// which must have the registration scope
   Authorization<Refused> registrationAuthorization(HttpRequest<byte[]> request, Clients.RegistrationRequest registration) {
-    return HttpInbox.<Clients.RegistrationRequest>bearerToken(keys::verify, realm(), (_, principal) -> Optional.of(principal.clientId()), Clients.RegistrationScope)
+    return HttpInbox.<Clients.RegistrationRequest>accessToken(keys::verify, proofs(), realm(), (_, principal) -> Optional.of(principal.clientId()), Clients.RegistrationScope)
         .apply(request, registration);
   }
 
@@ -463,47 +502,49 @@ final class Endpoints {
   }
 
   /// Authorizes a request to the UserInfo endpoint of OpenID Connect Core section 5.3 for the `jti` of its access
-  /// token, which must have the scope `openid`
+  /// token, a bearer token or one bound by DPoP with its proof, which must have the scope `openid`
   Authorization<Refused> userInfoAuthorization(HttpRequest<byte[]> request, String tokenId) {
-    return HttpInbox.<String>bearerToken(keys::verify, realm(), (token, _) -> Keys.tokenId(token), "openid")
+    return HttpInbox.<String>accessToken(keys::verify, proofs(), realm(), (token, _) -> Keys.tokenId(token), "openid")
         .apply(request, tokenId);
   }
 
-  /// The realm of the challenges of RFC 6750 and of HTTP Basic, the issuer
+  /// The realm of the challenges of RFC 6750, RFC 9449 and HTTP Basic, the issuer
   private String realm() {
     return keys.issuer().toString();
   }
 
-  /// The refusal of RFC 6750 section 3 of a request without an access token, or null if it has one, which the
-  /// authorizer of its inbox request verifies
+  /// The refusal of RFC 6750 section 3 and RFC 9449 section 7.1 of a request without an access token, or null if it
+  /// has one, which the authorizer of its inbox request verifies. A token is found as the authorizer finds it, so that
+  /// the two agree on whether a request has one.
   private HttpResponse<byte[]> withoutToken(HttpRequest<byte[]> request) {
-    // Several Authorization headers are an invalid request, RFC 6750 section 3.1
-    if (request.headerValues("Authorization").size() > 1)
-      return bearerError(400, "invalid_request", "Several Authorization headers", null);
-    return bearerToken(request) == null ? bearerError(401, null, null, null) : null;
-  }
-
-  /// The bearer token of the request, or null if it has none
-  private static String bearerToken(HttpRequest<byte[]> request) {
-    String authorization = request.singleHeaderValue("Authorization");
-    if (authorization == null || !authorization.regionMatches(true, 0, "Bearer ", 0, 7))
+    // Several Authorization headers are an invalid request, RFC 6750 section 3.1, answered with the challenges of
+    // both schemes, as the authorizer does
+    if (request.headerValues("Authorization").size() > 1) {
+      String description = "Several Authorization headers";
+      String challenges = bearerChallenge("invalid_request", description, null) + ", " + HttpInbox.dpopChallenge(realm(), "invalid_request", description);
+      return new HttpResponse<>(400, "Bad Request", Headers.of("WWW-Authenticate", challenges), null);
+    }
+    if (PresentedToken.of(request).isPresent())
       return null;
-    return authorization.substring(7).trim();
+    return new HttpResponse<>(401, "Unauthorized", Headers.of("WWW-Authenticate", bearerChallenge(null, null, null) + ", " + HttpInbox.dpopChallenge(realm(), null, null)), null);
   }
 
   /// The `jti` of the access token of a UserInfo request, the entity id of the token request which issued it, or null
   /// if it has none. The authorizer verifies the token.
   static Validated<String> tokenId(HttpRequest<byte[]> request) {
-    String token = bearerToken(request);
-    return valid(token != null ? Keys.tokenId(token).orElse(null) : null);
+    return valid(PresentedToken.of(request).flatMap(token -> Keys.tokenId(token.token())).orElse(null));
   }
 
-  /// The UserInfo response, or the refusal of a token which is not one of a user, e.g. of the client credentials grant
+  /// The UserInfo response, or the refusal of a token which is not one of a user, e.g. of the client credentials grant,
+  /// with the challenge of the scheme of the token: DPoP for a token bound to a key, which is only accepted with DPoP
   HttpResponse<byte[]> userInfoResponse(TransitionContext<Reply> c) {
     HttpResponse<byte[]> response = Inbox.reply(c);
-    return response.statusCode() == 200 ?
-        new HttpResponse<>(200, "OK", noStore(response.headers()), response.body()) :
-        bearerError(401, "invalid_token", "The access token is not one of a user", null);
+    if (response.statusCode() == 200)
+      return new HttpResponse<>(200, "OK", noStore(response.headers()), response.body());
+    String description = "The access token is not one of a user";
+    if (!"DPoP".equals(c.input().tokenType()))
+      return bearerError(401, "invalid_token", description, null);
+    return new HttpResponse<>(401, "Unauthorized", Headers.of("WWW-Authenticate", HttpInbox.dpopChallenge(realm(), "invalid_token", description)), null);
   }
 
   /// The client id and secret of a Basic Authorization header, which are form-urlencoded, RFC 6749 section 2.3.1
@@ -619,6 +660,7 @@ final class Endpoints {
     if (signIn)
       metadata.put("userinfo_endpoint", issuer + "/userinfo");
     metadata.put("jwks_uri", issuer + "/.well-known/jwks.json");
+    metadata.put("dpop_signing_alg_values_supported", DPoPProofs.algorithms);
     metadata.put("registration_endpoint", issuer + "/clients");
     if (signIn) {
       metadata.put("scopes_supported", Authorizations.SupportedScopes);
