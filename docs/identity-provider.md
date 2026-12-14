@@ -207,8 +207,9 @@ responses of RFC 6749 section 5.2 (see [Clients](#clients)).
 
 Access tokens are JWTs as profiled by [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068): of type `at+jwt`, signed with
 RS256, and with the claims `iss`, `sub`, `client_id`, `scope`, `jti`, `iat`, `exp`, `aud` if configured, and the claims
-of the client (see [Claims of a client](#claims-of-a-client)). The `AccessTokenSupplier` of the http-outbox module gets
-tokens from the identity provider as from any other.
+of the client (see [Claims of a client](#claims-of-a-client)). The [`AccessTokenSupplier`](http.md#access-tokens-of-a-client) of the http-outbox module
+gets tokens from the identity provider as from any other, with a secret or `private_key_jwt`, and bound by DPoP if it
+is built so.
 
 The `sub` of a token is the subject of its client, or the client id if the client has no subject. The `client_id` is
 always the client id. A subject lets a client be known to a service by a value a client id can't hold, e.g.

@@ -438,6 +438,56 @@ public class IdentityProviderTest {
   }
 
   @Test
+  public void whenClientOfPrivateKeyJwtRequestsTokenByAccessTokenSupplierThenItGetsOne() throws Exception {
+    RSAKey key = rsaKey();
+    registerPrivateKeyJwt("supplied-signer", "a b", key, Map.of());
+    var httpClient = new NettyHttpClient(new NettyHttpClientBuilder().responseTimeout(Duration.ofSeconds(10)).build());
+    try (var supplier = new AccessTokenSupplier.Builder(httpClient, uri("/token"))
+        .privateKeyJwt("supplied-signer", key.toJSONString(), issuer)
+        .scopes(List.of("b"))
+        .build()) {
+      JWTClaimsSet claims = SignedJWT.parse(supplier.get()).getJWTClaimsSet();
+      assertThat(claims.getSubject()).isEqualTo("supplied-signer");
+      assertThat(claims.getStringClaim("scope")).isEqualTo("b");
+    }
+  }
+
+  /// The supplier gets a token bound by DPoP, which the HTTP client sends with a proof for each request: the
+  /// registration endpoint takes it, and the UserInfo endpoint verifies it and its proof, and then refuses it for want
+  /// of the scope openid
+  @Test
+  public void whenAccessTokenSupplierBindsTokensByDPoPThenTheHttpClientSendsThemWithProofs() throws Exception {
+    var tokenClient = new NettyHttpClient(new NettyHttpClientBuilder().responseTimeout(Duration.ofSeconds(10)).build());
+    try (var supplier = new AccessTokenSupplier.Builder(tokenClient, uri("/token"))
+        .clientCredentials(adminId, adminSecret)
+        .scopes(List.of("client-registration"))
+        .dpop()
+        .build()) {
+      String token = supplier.get();
+      userCredentials.add(token);
+      assertThat(SignedJWT.parse(token).getJWTClaimsSet().getJSONObjectClaim("cnf")).containsKey("jkt");
+      var client = new NettyHttpClient(new NettyHttpClientBuilder().responseTimeout(Duration.ofSeconds(10)).build(), supplier);
+
+      var registered = client.exchange(new com.github.thxmasj.backend.http.HttpRequest<>(
+          com.github.thxmasj.backend.http.HttpRequest.Method.POST,
+          uri("/clients"),
+          com.github.thxmasj.backend.http.Headers.of("Content-Type", "application/json"),
+          "{\"client_id\": \"registered-by-supplied-dpop\", \"scope\": \"a\"}".getBytes(UTF_8)
+      ), Duration.ofSeconds(10)).block(Duration.ofSeconds(20));
+      assertThat(registered.statusCode()).as(() -> new String(registered.body(), UTF_8)).isEqualTo(201);
+
+      var userInfo = client.exchange(new com.github.thxmasj.backend.http.HttpRequest<>(
+          com.github.thxmasj.backend.http.HttpRequest.Method.GET,
+          uri("/userinfo")
+      ), Duration.ofSeconds(10)).block(Duration.ofSeconds(20));
+      assertThat(userInfo.statusCode()).isEqualTo(403);
+      assertThat(userInfo.headers().firstValue("WWW-Authenticate")).hasValueSatisfying(v -> assertThat(v)
+          .startsWith("DPoP ")
+          .contains("error=\"insufficient_scope\""));
+    }
+  }
+
+  @Test
   public void whenScopeExceedsClientThenInvalidScope() throws Exception {
     String secret = register("limited", "a");
 
