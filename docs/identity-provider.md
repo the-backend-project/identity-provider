@@ -571,7 +571,9 @@ Like the [demo](hello-world.md), the image holds a native executable built with 
 docker build -f modules/apps/identity-provider/api/Dockerfile -t identity-provider-api .
 ```
 
-To run the identity provider in Azure, see [Deploying to Azure Functions](azure-functions.md#deploying-the-identity-provider).
+To run the identity provider in Azure, see
+[deploy-azure](https://github.com/the-backend-project/deploy-azure#deploying-the-identity-provider), which deploys it as
+[Deploying the applications](deployment.md) describes.
 
 The identity provider's own reachability metadata, in the module `identity-provider-api`, registers its records, which Jackson reads the components of, and
 the constructors the JSON parser of Nimbus JOSE + JWT creates collections with. Check it as described for the
