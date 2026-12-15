@@ -16,9 +16,14 @@ RUN curl -fsSL -o /tmp/maven.tar.gz https://repo.maven.apache.org/maven2/org/apa
 ENV PATH=/opt/apache-maven-${MAVEN_VERSION}/bin:$PATH
 
 WORKDIR /src
+# .dockerignore leaves out everything but the poms and the main sources of the libraries and apps, so that a change to
+# anything else, such as the documentation or a test, doesn't build the image again. A change to the main sources of any
+# library or app does, also of one the image isn't built from. The cache mount keeps the dependencies between builds,
+# also when a pom changed. maven.test.skip doesn't compile the tests either, and the profile image makes the test-jar of
+# core that the other modules' test dependencies are resolved to.
 COPY . .
 RUN --mount=type=cache,target=/root/.m2 \
-    mvn -B -q package -pl :identity-provider-api -am -DskipTests \
+    mvn -B -q package -P image -pl :identity-provider-api -am -Dmaven.test.skip=true \
       -Daether.artifactResolver.postProcessor.trustedChecksums.failIfMissing=true
 
 # NATIVE_IMAGE_OPTS passes extra options to native-image. CI sets it to -Ob (quick build mode), which builds faster
