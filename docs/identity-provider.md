@@ -573,7 +573,8 @@ docker build -f modules/apps/identity-provider/api/Dockerfile -t identity-provid
 
 To run the identity provider in Azure, see
 [deploy-azure](https://github.com/the-backend-project/deploy-azure#deploying-the-identity-provider), which deploys it as
-[Deploying the applications](deployment.md) describes.
+[Deploying the applications](deployment.md) describes, from the image a release publishes (see
+[The images of a release](deployment.md#the-images-of-a-release)) or one built locally.
 
 The identity provider's own reachability metadata, in the module `identity-provider-api`, registers its records, which Jackson reads the components of, and
 the constructors the JSON parser of Nimbus JOSE + JWT creates collections with. Check it as described for the

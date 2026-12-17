@@ -21,13 +21,18 @@ WORKDIR /src
 # library or app does, also of one the image isn't built from. The cache mount keeps the dependencies between builds,
 # also when a pom changed. maven.test.skip doesn't compile the tests either, and the profile image makes the test-jar of
 # core that the other modules' test dependencies are resolved to.
+#
+# The checksums of every dependency are verified against .mvn/checksums. A release sets the version of the modules to
+# its own, at which the modules depending on each other have no recorded checksums, so it sets
+# TRUSTED_CHECKSUMS_FAIL_IF_MISSING to false, as it does when publishing the libraries. Mismatches still fail the build.
+ARG TRUSTED_CHECKSUMS_FAIL_IF_MISSING=true
 COPY . .
 RUN --mount=type=cache,target=/root/.m2 \
     mvn -B -q package -P image -pl :identity-provider-backoffice -am -Dmaven.test.skip=true \
-      -Daether.artifactResolver.postProcessor.trustedChecksums.failIfMissing=true
+      -Daether.artifactResolver.postProcessor.trustedChecksums.failIfMissing=${TRUSTED_CHECKSUMS_FAIL_IF_MISSING}
 
-# NATIVE_IMAGE_OPTS passes extra options to native-image. CI sets it to -Ob (quick build mode), which builds faster
-# but optimizes less, as it only checks that the image runs.
+# NATIVE_IMAGE_OPTS passes extra options to native-image. The checks of pull requests set it to -Ob (quick build mode),
+# which builds faster but optimizes less, as they only check that the image runs. A release doesn't.
 ARG NATIVE_IMAGE_OPTS=
 
 # --static-nolibc links everything but glibc statically, which works on both amd64 and arm64 (fully static musl
