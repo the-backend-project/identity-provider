@@ -9,6 +9,7 @@ import com.github.thxmasj.backend.identityprovider.Clients;
 import com.github.thxmasj.backend.identityprovider.api.ImportedClients.ImportedClient;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -158,7 +159,7 @@ public class ConfigTest {
   }
 
   @Test
-  public void whenUpstreamIsGivenThenItIsConfiguredWithDefaultScope() {
+  public void whenUpstreamIsGivenThenItIsConfiguredWithDefaultScopeAndTimeout() {
     var upstream = Config.forServing(env(
         "DATABASE_USER", "u", "DATABASE_PASSWORD", "p",
         "UPSTREAM_ISSUER", "https://login.example.com/tenant/v2.0", "UPSTREAM_CLIENT_ID", "idp", "UPSTREAM_CLIENT_SECRET", "s"
@@ -166,6 +167,12 @@ public class ConfigTest {
     assertThat(upstream.issuer().toString()).isEqualTo("https://login.example.com/tenant/v2.0");
     assertThat(upstream.clientId()).isEqualTo("idp");
     assertThat(upstream.scope()).isEqualTo("openid email profile");
+    assertThat(upstream.timeout()).isEqualTo(Duration.ofSeconds(120));
+    assertThat(Config.forServing(env(
+        "DATABASE_USER", "u", "DATABASE_PASSWORD", "p",
+        "UPSTREAM_ISSUER", "https://login.example.com/tenant/v2.0", "UPSTREAM_CLIENT_ID", "idp", "UPSTREAM_CLIENT_SECRET", "s",
+        "UPSTREAM_TIMEOUT_SECONDS", "30"
+    )).upstream().timeout()).isEqualTo(Duration.ofSeconds(30));
     assertThat(Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p")).upstream()).isNull();
   }
 
@@ -181,6 +188,11 @@ public class ConfigTest {
         "DATABASE_USER", "u", "DATABASE_PASSWORD", "p",
         "UPSTREAM_ISSUER", "https://login.example.com", "UPSTREAM_CLIENT_ID", "idp", "UPSTREAM_CLIENT_SECRET", "s", "UPSTREAM_SCOPE", "email"
     ))).hasMessageContaining("UPSTREAM_SCOPE");
+    for (String timeout : new String[] {"soon", "0"})
+      assertThatThrownBy(() -> Config.forServing(env(
+          "DATABASE_USER", "u", "DATABASE_PASSWORD", "p",
+          "UPSTREAM_ISSUER", "https://login.example.com", "UPSTREAM_CLIENT_ID", "idp", "UPSTREAM_CLIENT_SECRET", "s", "UPSTREAM_TIMEOUT_SECONDS", timeout
+      ))).hasMessageContaining("UPSTREAM_TIMEOUT_SECONDS");
   }
 
   @Test

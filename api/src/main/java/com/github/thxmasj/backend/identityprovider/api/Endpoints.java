@@ -73,6 +73,8 @@ final class Endpoints {
   /// @param upstream the client of the provider users sign in with, or null if users can't sign in. It is discovered
   ///                 here, if it isn't already, as the response to an authorization request is created at once with the
   ///                 URL of the provider, so it blocks until the provider has answered, or fails if it can't be used.
+  ///                 Serving discovers it before, waiting for a provider that is starting, see
+  ///                 [OpenIdConnectClient#discover(Duration)].
   Endpoints(Keys keys, OpenIdConnectClient upstream, Map<String, String> importedSecretHashes) {
     this.keys = keys;
     this.assertions = keys != null ? new ClientAssertions(keys.issuer(), keys.clock()) : null;

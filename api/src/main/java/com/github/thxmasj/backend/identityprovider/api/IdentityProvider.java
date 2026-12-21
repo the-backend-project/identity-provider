@@ -66,6 +66,8 @@ public final class IdentityProvider {
         HttpServer.Listening server;
         try {
           OpenIdConnectClient upstream = config.upstream() != null ? upstream(config.upstream(), config.issuer()) : null;
+          if (upstream != null)
+            discover(upstream, config.upstream());
           inbox = inbox(config, keys, upstream);
           stateMachine = stateMachine(config, inbox);
         } catch (RuntimeException e) {
@@ -139,10 +141,21 @@ public final class IdentityProvider {
     return new Keys(config.signingKeys(), config.issuer(), config.audience(), clock);
   }
 
-  /// The client of the upstream provider, which the endpoints discover when they are created, so that the identity
-  /// provider fails to start if the upstream provider is misconfigured or can't be reached
+  /// The client of the upstream provider, which is discovered before serving, see
+  /// [#discover(OpenIdConnectClient, Config.Upstream)]
   static OpenIdConnectClient upstream(Config.Upstream upstream, URI issuer) {
     return new OpenIdConnectClient(upstream.client(issuer));
+  }
+
+  /// Discovers the upstream provider before serving, as the response to an authorization request is created at once
+  /// with its URL. Waits for an upstream provider that is unavailable, as it may be starting itself, e.g. from zero
+  /// instances, until the timeout of the configuration, and fails at once if it is misconfigured.
+  private static void discover(OpenIdConnectClient client, Config.Upstream upstream) {
+    long t0 = System.nanoTime();
+    client.discover(upstream.timeout())
+        .onErrorMap(e -> new IllegalStateException("The upstream provider of UPSTREAM_ISSUER can't be used: " + e.getMessage(), e))
+        .block();
+    System.out.println("Discovered the upstream provider " + upstream.issuer() + " after " + Duration.ofNanos(System.nanoTime() - t0).toMillis() + " ms");
   }
 
   /// Serves the inbox, whose requests handle the credentials themselves, so it has no filter in front of it

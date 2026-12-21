@@ -50,7 +50,12 @@ public record Config(
   /// @param issuer   the issuer of the upstream provider, at which its discovery document is found
   /// @param clientId the client id of the identity provider at the upstream provider
   /// @param scope    the scope requested from the upstream provider
-  public record Upstream(URI issuer, String clientId, String clientSecret, String scope) {
+  /// @param timeout  how long serving waits at startup for the upstream provider to be discovered, as it may be
+  ///                 starting itself, e.g. from zero instances
+  public record Upstream(URI issuer, String clientId, String clientSecret, String scope, Duration timeout) {
+
+    /// How long serving waits for the upstream provider, unless `UPSTREAM_TIMEOUT_SECONDS` gives another
+    static final Duration DefaultTimeout = Duration.ofSeconds(120);
 
     /// The client of the upstream provider, whose redirect URI is the `/callback` of the identity provider
     OpenIdConnectClient.Config client(URI identityProviderIssuer) {
@@ -97,7 +102,18 @@ public record Config(
     String scope = env.getOrDefault("UPSTREAM_SCOPE", "openid email profile");
     if (!Scopes.isValid(scope) || !Scopes.parse(scope).contains("openid"))
       throw new IllegalArgumentException("Environment variable UPSTREAM_SCOPE must be a space separated list of scopes with openid");
-    return new Upstream(uri, clientId, secret, scope);
+    Duration timeout = Upstream.DefaultTimeout;
+    String timeoutSeconds = env.get("UPSTREAM_TIMEOUT_SECONDS");
+    if (timeoutSeconds != null) {
+      try {
+        timeout = Duration.ofSeconds(Long.parseLong(timeoutSeconds));
+      } catch (NumberFormatException e) {
+        throw new IllegalArgumentException("Environment variable UPSTREAM_TIMEOUT_SECONDS must be a number of seconds");
+      }
+      if (!timeout.isPositive())
+        throw new IllegalArgumentException("Environment variable UPSTREAM_TIMEOUT_SECONDS must be positive");
+    }
+    return new Upstream(uri, clientId, secret, scope, timeout);
   }
 
   private static List<ImportedClient> importedClients(Map<String, String> env) {

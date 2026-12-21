@@ -137,7 +137,7 @@ public class IdentityProviderTest {
       port = socket.getLocalPort();
     }
     issuer = URI.create("http://localhost:" + port);
-    var upstreamConfig = new Config.Upstream(URI.create(upstream.issuer()), UpstreamStub.clientId, UpstreamStub.clientSecret, "openid email profile");
+    var upstreamConfig = new Config.Upstream(URI.create(upstream.issuer()), UpstreamStub.clientId, UpstreamStub.clientSecret, "openid email profile", Duration.ofSeconds(10));
     inbox = Inbox.inbox(
         tokenLifetime,
         new Keys(Keys.generate(), issuer, null, Clock.systemUTC()),
