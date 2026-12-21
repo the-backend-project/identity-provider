@@ -60,7 +60,7 @@ public class IdentityProviderBackofficeTest {
     // The application is migrated into its own schema, which the backoffice is given as APPLICATION_SCHEMA
     var applicationAdmin = new HashMap<>(admin);
     applicationAdmin.put("DATABASE_SCHEMA", applicationSchema);
-    IdentityProvider.migrate(com.github.thxmasj.backend.identityprovider.api.Config.fromEnvironment(applicationAdmin));
+    IdentityProvider.migrate(com.github.thxmasj.backend.identityprovider.api.Config.forMigration(applicationAdmin));
     BackofficeApp.migrate(BackofficeApp.Config.fromEnvironment(admin, "identity_provider", false));
     var config = BackofficeApp.Config.fromEnvironment(env("testlogin", "Please_hide_me!", issuer), "identity_provider", true);
     DataSource dataSource = new DataSourceBuilder(Database.named(config.database()), config.databaseConfig()).buildPooled();

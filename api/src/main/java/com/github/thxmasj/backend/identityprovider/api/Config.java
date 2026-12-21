@@ -13,11 +13,13 @@ import java.util.Map;
 /// All configuration is read from environment variables (12-factor III). Only settings with a sensible value in every
 /// deploy have defaults; credentials, keys and the location of the database never do.
 ///
+/// Serving reads all the settings, with [#forServing(Map)], and migrating only those of the database, with
+/// [#forMigration(Map)], so that a migration needs neither the secrets nor the other settings only serving uses.
+///
 /// @param database        the name of the database, `mssql` or `pgsql`
-/// @param issuer          the URL the identity provider is reached at, which is the `iss` of its tokens. Required to
-///                        serve.
-/// @param signingKeys     a JWK set with the private keys, required to serve. The first key signs the tokens, and the
-///                        public keys of all are published, so a new key can be published before it is used.
+/// @param issuer          the URL the identity provider is reached at, which is the `iss` of its tokens
+/// @param signingKeys     a JWK set with the private keys. The first key signs the tokens, and the public keys of all
+///                        are published, so a new key can be published before it is used.
 /// @param tokenLifetime   how long an access token is valid
 /// @param audience        the `aud` of the access tokens, if any
 /// @param bootstrapClient a client registered at startup, which can register other clients
@@ -54,21 +56,48 @@ public record Config(
 
   }
 
-  public static Config fromEnvironment(Map<String, String> env) {
+  /// The configuration serving needs, with all the settings checked, so that an incomplete or invalid one fails at
+  /// once
+  public static Config forServing(Map<String, String> env) {
     String database = env.getOrDefault("DATABASE", "mssql");
+    if (!env.containsKey("ISSUER"))
+      throw new IllegalArgumentException("Environment variable ISSUER is required");
+    String signingKeys = env.get("SIGNING_KEYS");
+    if (signingKeys == null || signingKeys.isBlank())
+      throw new IllegalArgumentException("Environment variable SIGNING_KEYS is required");
     return new Config(
         Integer.parseInt(env.getOrDefault("PORT", "8080")),
         database,
         DatabaseClient.Config.fromEnvironment(env, database),
         env.getOrDefault("DATABASE_SCHEMA", "identity_provider"),
         env.get("DATABASE_ROLE"),
-        env.containsKey("ISSUER") ? issuer(env.get("ISSUER")) : null,
-        env.get("SIGNING_KEYS"),
+        issuer(env.get("ISSUER")),
+        signingKeys,
         Duration.ofSeconds(Long.parseLong(env.getOrDefault("TOKEN_LIFETIME_SECONDS", "300"))),
         env.get("TOKEN_AUDIENCE"),
         bootstrapClient(env),
         importedClients(env),
         upstream(env)
+    );
+  }
+
+  /// The configuration migrating needs, which has only the settings of the database. The other settings are not read,
+  /// so the components that only serving uses are null, and the imported clients empty.
+  public static Config forMigration(Map<String, String> env) {
+    String database = env.getOrDefault("DATABASE", "mssql");
+    return new Config(
+        0,
+        database,
+        DatabaseClient.Config.fromEnvironment(env, database),
+        env.getOrDefault("DATABASE_SCHEMA", "identity_provider"),
+        env.get("DATABASE_ROLE"),
+        null,
+        null,
+        null,
+        null,
+        null,
+        List.of(),
+        null
     );
   }
 
@@ -95,15 +124,6 @@ public record Config(
     if (clients.stream().anyMatch(client -> client.clientId().equals(bootstrapId)))
       throw new IllegalArgumentException("The bootstrap client " + bootstrapId + " can't also be imported");
     return clients;
-  }
-
-  /// Fails unless the configuration has what serving requires, which migration does not
-  public Config requireServing() {
-    if (issuer == null)
-      throw new IllegalArgumentException("Environment variable ISSUER is required");
-    if (signingKeys == null || signingKeys.isBlank())
-      throw new IllegalArgumentException("Environment variable SIGNING_KEYS is required");
-    return this;
   }
 
   private static URI issuer(String value) {

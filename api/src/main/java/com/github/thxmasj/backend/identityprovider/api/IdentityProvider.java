@@ -55,11 +55,11 @@ public final class IdentityProvider {
       System.out.println(Keys.generate());
       return;
     }
-    Config config = Config.fromEnvironment(env);
     switch (command) {
       case "serve" -> {
+        Config config = Config.forServing(env);
         // Invalid keys fail before connecting to the database
-        Keys keys = keys(config.requireServing(), Clock.systemUTC());
+        Keys keys = keys(config, Clock.systemUTC());
         StateMachine stateMachine;
         HttpInbox inbox;
         HttpServer.Listening server;
@@ -102,6 +102,7 @@ public final class IdentityProvider {
         server.awaitClosed();
       }
       case "migrate" -> {
+        Config config = Config.forMigration(env);
         migrate(config);
         System.out.println("Migrated schema " + config.schema());
       }

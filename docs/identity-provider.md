@@ -611,6 +611,11 @@ identity-provider migrate        # creates the schema, with credentials allowed 
 identity-provider                # serves
 ```
 
+`migrate` reads only the settings of the database, those starting with `DATABASE`, and requires `DATABASE_ROLE`.
+The others, such as the signing keys, the bootstrap client and the upstream provider, are read and checked only to serve,
+so a migration can run in a process that has the app's settings but not its secrets. Serving fails at once on an
+incomplete or invalid setting.
+
 To register a client, get a token for the bootstrap client and post the registration:
 
 ```shell
