@@ -5,6 +5,7 @@ import static java.util.stream.Collectors.toMap;
 
 import com.github.thxmasj.backend.core.DataType;
 import com.github.thxmasj.backend.core.JsonLinesListener;
+import com.github.thxmasj.backend.core.Migration;
 import com.github.thxmasj.backend.core.StateMachine;
 import com.github.thxmasj.backend.core.database.DataSourceBuilder;
 import com.github.thxmasj.backend.core.database.Database;
@@ -101,26 +102,13 @@ public final class IdentityProvider {
         }));
         server.awaitClosed();
       }
-      case "migrate" -> {
-        Config config = Config.forMigration(env);
-        migrate(config);
-        System.out.println("Migrated schema " + config.schema());
-      }
+      // Reads only the settings of the database, and waits for it if it is not available yet
+      case "migrate" -> Migration.run(env, Config.DefaultSchema);
       default -> {
         System.err.println("Usage: identity-provider-api [serve|migrate|generate-key]");
         System.exit(2);
       }
     }
-  }
-
-  /// Creates the schema if it does not exist, and fails if it exists with a different structure.
-  public static void migrate(Config config) {
-    if (config.role() == null)
-      throw new IllegalArgumentException("Environment variable DATABASE_ROLE is required for migration");
-    Database database = Database.named(config.database());
-    database.createSchema(new DataSourceBuilder(database, config.databaseConfig()).build(), config.schema(), config.role())
-        .timeout(Duration.ofSeconds(30))
-        .block();
   }
 
   /// The inbox of the identity provider, with the keys tokens are signed and verified with

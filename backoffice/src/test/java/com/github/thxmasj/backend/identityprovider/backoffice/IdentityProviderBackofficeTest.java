@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.github.thxmasj.backend.backoffice.Backoffice;
 import com.github.thxmasj.backend.backoffice.BackofficeApp;
+import com.github.thxmasj.backend.core.Migration;
 import com.github.thxmasj.backend.core.StateMachine;
 import com.github.thxmasj.backend.core.database.DataSourceBuilder;
 import com.github.thxmasj.backend.core.database.Database;
@@ -60,9 +61,9 @@ public class IdentityProviderBackofficeTest {
     // The application is migrated into its own schema, which the backoffice is given as APPLICATION_SCHEMA
     var applicationAdmin = new HashMap<>(admin);
     applicationAdmin.put("DATABASE_SCHEMA", applicationSchema);
-    IdentityProvider.migrate(com.github.thxmasj.backend.identityprovider.api.Config.forMigration(applicationAdmin));
-    BackofficeApp.migrate(BackofficeApp.Config.fromEnvironment(admin, "identity_provider", false));
-    var config = BackofficeApp.Config.fromEnvironment(env("testlogin", "Please_hide_me!", issuer), "identity_provider", true);
+    Migration.migrate(applicationAdmin, com.github.thxmasj.backend.identityprovider.api.Config.DefaultSchema);
+    BackofficeApp.migrate(admin, "identity_provider");
+    var config = BackofficeApp.Config.fromEnvironment(env("testlogin", "Please_hide_me!", issuer), "identity_provider");
     DataSource dataSource = new DataSourceBuilder(Database.named(config.database()), config.databaseConfig()).buildPooled();
     var backoffice = BackofficeApp.backoffice("Identity provider", config, dataSource, Inbox.inbox(Duration.ofMinutes(5)).entityTypes());
     stateMachine = BackofficeApp.stateMachine(config, dataSource, backoffice);
@@ -118,7 +119,7 @@ public class IdentityProviderBackofficeTest {
   @Test
   public void whenMigratedAgainThenSchemaIsVerified() {
     // The migration of the backoffice can be run again, as with every deploy
-    BackofficeApp.migrate(BackofficeApp.Config.fromEnvironment(env("testadmin", "Please_hide_me_too!", "http://localhost"), "identity_provider", false));
+    BackofficeApp.migrate(env("testadmin", "Please_hide_me_too!", "http://localhost"), "identity_provider");
   }
 
   private static HttpResponse<String> get(String path) throws Exception {

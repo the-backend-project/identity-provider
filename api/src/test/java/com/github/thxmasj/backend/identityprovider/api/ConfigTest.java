@@ -3,6 +3,7 @@ package com.github.thxmasj.backend.identityprovider.api;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.github.thxmasj.backend.core.Migration;
 import com.github.thxmasj.backend.core.database.DatabaseClient.Config.Authentication;
 import com.github.thxmasj.backend.identityprovider.Clients;
 import com.github.thxmasj.backend.identityprovider.api.ImportedClients.ImportedClient;
@@ -27,59 +28,59 @@ public class ConfigTest {
 
   @Test
   public void whenNoAuthenticationThenSqlPasswordWithUserAndPassword() {
-    var config = Config.forMigration(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p")).databaseConfig();
+    var config = Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p")).databaseConfig();
     assertThat(config.authentication()).isEqualTo(Authentication.SqlPassword);
     assertThat(config.user()).isEqualTo("u");
     assertThat(config.password()).isEqualTo("p");
-    assertThatThrownBy(() -> Config.forMigration(env("DATABASE_USER", "u")))
+    assertThatThrownBy(() -> Config.forServing(env("DATABASE_USER", "u")))
         .hasMessageContaining("DATABASE_PASSWORD");
   }
 
   @Test
   public void whenServicePrincipalThenClientIdAndSecretAreRequired() {
-    var config = Config.forMigration(env(
+    var config = Config.forServing(env(
         "DATABASE_AUTHENTICATION", "ActiveDirectoryServicePrincipal", "DATABASE_USER", "client-id", "DATABASE_PASSWORD", "client-secret"
     )).databaseConfig();
     assertThat(config.authentication()).isEqualTo(Authentication.ActiveDirectoryServicePrincipal);
     assertThat(config.user()).isEqualTo("client-id");
     assertThat(config.password()).isEqualTo("client-secret");
-    assertThatThrownBy(() -> Config.forMigration(env("DATABASE_AUTHENTICATION", "ActiveDirectoryServicePrincipal", "DATABASE_USER", "client-id")))
+    assertThatThrownBy(() -> Config.forServing(env("DATABASE_AUTHENTICATION", "ActiveDirectoryServicePrincipal", "DATABASE_USER", "client-id")))
         .hasMessageContaining("DATABASE_PASSWORD");
   }
 
   @Test
   public void whenManagedIdentityThenUserIsOptionalAndPasswordIsNotAllowed() {
-    var systemAssigned = Config.forMigration(env("DATABASE_AUTHENTICATION", "ActiveDirectoryManagedIdentity")).databaseConfig();
+    var systemAssigned = Config.forServing(env("DATABASE_AUTHENTICATION", "ActiveDirectoryManagedIdentity")).databaseConfig();
     assertThat(systemAssigned.authentication()).isEqualTo(Authentication.ActiveDirectoryManagedIdentity);
     assertThat(systemAssigned.user()).isNull();
     assertThat(systemAssigned.password()).isNull();
-    var userAssigned = Config.forMigration(env("DATABASE_AUTHENTICATION", "ActiveDirectoryManagedIdentity", "DATABASE_USER", "client-id")).databaseConfig();
+    var userAssigned = Config.forServing(env("DATABASE_AUTHENTICATION", "ActiveDirectoryManagedIdentity", "DATABASE_USER", "client-id")).databaseConfig();
     assertThat(userAssigned.user()).isEqualTo("client-id");
-    assertThatThrownBy(() -> Config.forMigration(env("DATABASE_AUTHENTICATION", "ActiveDirectoryManagedIdentity", "DATABASE_PASSWORD", "p")))
+    assertThatThrownBy(() -> Config.forServing(env("DATABASE_AUTHENTICATION", "ActiveDirectoryManagedIdentity", "DATABASE_PASSWORD", "p")))
         .hasMessageContaining("DATABASE_PASSWORD");
   }
 
   @Test
   public void whenAccessTokenThenTokenIsRequiredAndUserAndPasswordAreNotAllowed() {
-    var config = Config.forMigration(env("DATABASE_AUTHENTICATION", "ActiveDirectoryAccessToken", "DATABASE_ACCESS_TOKEN", "token")).databaseConfig();
+    var config = Config.forServing(env("DATABASE_AUTHENTICATION", "ActiveDirectoryAccessToken", "DATABASE_ACCESS_TOKEN", "token")).databaseConfig();
     assertThat(config.authentication()).isEqualTo(Authentication.ActiveDirectoryAccessToken);
     assertThat(config.user()).isNull();
     assertThat(config.password()).isEqualTo("token");
-    assertThatThrownBy(() -> Config.forMigration(env("DATABASE_AUTHENTICATION", "ActiveDirectoryAccessToken")))
+    assertThatThrownBy(() -> Config.forServing(env("DATABASE_AUTHENTICATION", "ActiveDirectoryAccessToken")))
         .hasMessageContaining("DATABASE_ACCESS_TOKEN");
-    assertThatThrownBy(() -> Config.forMigration(env("DATABASE_AUTHENTICATION", "ActiveDirectoryAccessToken", "DATABASE_ACCESS_TOKEN", "token", "DATABASE_USER", "u")))
+    assertThatThrownBy(() -> Config.forServing(env("DATABASE_AUTHENTICATION", "ActiveDirectoryAccessToken", "DATABASE_ACCESS_TOKEN", "token", "DATABASE_USER", "u")))
         .hasMessageContaining("DATABASE_USER");
-    assertThatThrownBy(() -> Config.forMigration(env("DATABASE_AUTHENTICATION", "ActiveDirectoryAccessToken", "DATABASE_ACCESS_TOKEN", "token", "DATABASE_PASSWORD", "p")))
+    assertThatThrownBy(() -> Config.forServing(env("DATABASE_AUTHENTICATION", "ActiveDirectoryAccessToken", "DATABASE_ACCESS_TOKEN", "token", "DATABASE_PASSWORD", "p")))
         .hasMessageContaining("DATABASE_PASSWORD");
-    assertThatThrownBy(() -> Config.forMigration(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "DATABASE_ACCESS_TOKEN", "token")))
+    assertThatThrownBy(() -> Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "DATABASE_ACCESS_TOKEN", "token")))
         .hasMessageContaining("DATABASE_ACCESS_TOKEN");
   }
 
   @Test
   public void whenAuthenticationIsUnknownOrEntraIdOnPgsqlThenFails() {
-    assertThatThrownBy(() -> Config.forMigration(env("DATABASE_AUTHENTICATION", "Kerberos", "DATABASE_USER", "u", "DATABASE_PASSWORD", "p")))
+    assertThatThrownBy(() -> Config.forServing(env("DATABASE_AUTHENTICATION", "Kerberos", "DATABASE_USER", "u", "DATABASE_PASSWORD", "p")))
         .hasMessageContaining("DATABASE_AUTHENTICATION");
-    assertThatThrownBy(() -> Config.forMigration(env("DATABASE", "pgsql", "DATABASE_AUTHENTICATION", "ActiveDirectoryManagedIdentity")))
+    assertThatThrownBy(() -> Config.forServing(env("DATABASE", "pgsql", "DATABASE_AUTHENTICATION", "ActiveDirectoryManagedIdentity")))
         .hasMessageContaining("pgsql");
   }
 
@@ -190,7 +191,8 @@ public class ConfigTest {
     env.put("ISSUER", "https://idp.example.com");
     env.remove("SIGNING_KEYS");
     assertThatThrownBy(() -> Config.forServing(env)).hasMessageContaining("SIGNING_KEYS");
-    assertThat(Config.forMigration(env).schema()).isEqualTo("identity_provider");
+    assertThat(Migration.Config.fromEnvironment(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "DATABASE_ROLE", "idp"), Config.DefaultSchema).schema())
+        .isEqualTo("identity_provider");
   }
 
   @Test
@@ -202,11 +204,13 @@ public class ConfigTest {
         "BOOTSTRAP_CLIENT_ID", "admin",
         "CLIENTS_FILE", "/does/not/exist.json"
     );
-    var config = Config.forMigration(env);
+    env.remove("ISSUER");
+    env.remove("SIGNING_KEYS");
+    var config = Migration.Config.fromEnvironment(env, Config.DefaultSchema);
     assertThat(config.role()).isEqualTo("idp");
-    assertThat(config.upstream()).isNull();
-    assertThat(config.bootstrapClient()).isNull();
-    assertThat(config.clients()).isEmpty();
+    assertThat(config.schema()).isEqualTo("identity_provider");
+    env.put("ISSUER", "https://idp.example.com");
+    env.put("SIGNING_KEYS", "{\"keys\": []}");
     assertThatThrownBy(() -> Config.forServing(env)).hasMessageContaining("BOOTSTRAP_CLIENT_SECRET");
     env.remove("BOOTSTRAP_CLIENT_ID");
     assertThatThrownBy(() -> Config.forServing(env)).hasMessageContaining("CLIENTS_FILE");
@@ -216,14 +220,14 @@ public class ConfigTest {
 
   @Test
   public void whenEntraIdThenMssqlDataSourceUsesIt() {
-    var config = Config.forMigration(env("DATABASE_AUTHENTICATION", "ActiveDirectoryManagedIdentity", "DATABASE_USER", "client-id")).databaseConfig();
+    var config = Config.forServing(env("DATABASE_AUTHENTICATION", "ActiveDirectoryManagedIdentity", "DATABASE_USER", "client-id")).databaseConfig();
     var dataSource = (com.microsoft.sqlserver.jdbc.SQLServerDataSource) new com.github.thxmasj.backend.database.mssql.MssqlDatabase().dataSource(config);
     // The tokens are fetched by the application rather than by the driver, which would need azure-identity for that
     assertThat(dataSource.getAuthentication()).isEqualTo("NotSpecified");
     assertThat(dataSource.getUser()).isNull();
     assertThat(dataSource.getAccessTokenCallback()).isNotNull();
 
-    config = Config.forMigration(env("DATABASE_AUTHENTICATION", "ActiveDirectoryAccessToken", "DATABASE_ACCESS_TOKEN", "token")).databaseConfig();
+    config = Config.forServing(env("DATABASE_AUTHENTICATION", "ActiveDirectoryAccessToken", "DATABASE_ACCESS_TOKEN", "token")).databaseConfig();
     dataSource = (com.microsoft.sqlserver.jdbc.SQLServerDataSource) new com.github.thxmasj.backend.database.mssql.MssqlDatabase().dataSource(config);
     assertThat(dataSource.getAccessToken()).isEqualTo("token");
     assertThat(dataSource.getUser()).isNull();

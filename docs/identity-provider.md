@@ -601,6 +601,7 @@ The identity provider is configured by environment variables:
 | `DATABASE_AUTHENTICATION`, `DATABASE_USER`, `DATABASE_PASSWORD`, `DATABASE_ACCESS_TOKEN` | How to log in to the database, as for the [hello world demo](hello-world.md#configuration). Microsoft Entra ID is for `mssql` only. For `ActiveDirectoryServicePrincipal`, which works on the JVM only, build with the Maven profile `entra-id`. |
 | `DATABASE_SCHEMA` | Default `identity_provider`. |
 | `DATABASE_ROLE` | The role given access to the schema. Required by `migrate`. |
+| `MIGRATE_TIMEOUT_SECONDS` | How long `migrate` may take, waiting for the database included. Default 180. |
 | `DATABASE_TRUST_SERVER_CERTIFICATE`, `DATABASE_POOL_SIZE`, `DATABASE_QUERY_TIMEOUT_SECONDS` | As for the [hello world demo](hello-world.md#configuration). |
 
 Like the demo, the process serves HTTP by default, and has admin commands to run as one-off processes:
@@ -611,7 +612,9 @@ identity-provider migrate        # creates the schema, with credentials allowed 
 identity-provider                # serves
 ```
 
-`migrate` reads only the settings of the database, those starting with `DATABASE`, and requires `DATABASE_ROLE`.
+`migrate` reads only the settings of the database, those starting with `DATABASE`, and `MIGRATE_TIMEOUT_SECONDS`, and
+requires `DATABASE_ROLE`. It waits for a database that is not available yet, such as one resuming from auto-pause (see
+[The migrate admin process](schema-creation.md#the-migrate-admin-process)).
 The others, such as the signing keys, the bootstrap client and the upstream provider, are read and checked only to serve,
 so a migration can run in a process that has the app's settings but not its secrets. Serving fails at once on an
 incomplete or invalid setting.

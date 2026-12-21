@@ -13,8 +13,9 @@ import java.util.Map;
 /// All configuration is read from environment variables (12-factor III). Only settings with a sensible value in every
 /// deploy have defaults; credentials, keys and the location of the database never do.
 ///
-/// Serving reads all the settings, with [#forServing(Map)], and migrating only those of the database, with
-/// [#forMigration(Map)], so that a migration needs neither the secrets nor the other settings only serving uses.
+/// Serving reads all the settings, with [#forServing(Map)]. The migrate admin process reads only those of the database,
+/// with [com.github.thxmasj.backend.core.Migration], so that a migration needs neither the secrets nor the
+/// other settings only serving uses.
 ///
 /// @param database        the name of the database, `mssql` or `pgsql`
 /// @param issuer          the URL the identity provider is reached at, which is the `iss` of its tokens
@@ -30,7 +31,6 @@ public record Config(
     String database,
     DatabaseClient.Config databaseConfig,
     String schema,
-    String role,
     URI issuer,
     String signingKeys,
     Duration tokenLifetime,
@@ -39,6 +39,9 @@ public record Config(
     List<ImportedClient> clients,
     Upstream upstream
 ) {
+
+  /// The schema, unless `DATABASE_SCHEMA` gives another
+  public static final String DefaultSchema = "identity_provider";
 
   public record BootstrapClient(String id, String secret) {}
 
@@ -69,8 +72,7 @@ public record Config(
         Integer.parseInt(env.getOrDefault("PORT", "8080")),
         database,
         DatabaseClient.Config.fromEnvironment(env, database),
-        env.getOrDefault("DATABASE_SCHEMA", "identity_provider"),
-        env.get("DATABASE_ROLE"),
+        env.getOrDefault("DATABASE_SCHEMA", DefaultSchema),
         issuer(env.get("ISSUER")),
         signingKeys,
         Duration.ofSeconds(Long.parseLong(env.getOrDefault("TOKEN_LIFETIME_SECONDS", "300"))),
@@ -78,26 +80,6 @@ public record Config(
         bootstrapClient(env),
         importedClients(env),
         upstream(env)
-    );
-  }
-
-  /// The configuration migrating needs, which has only the settings of the database. The other settings are not read,
-  /// so the components that only serving uses are null, and the imported clients empty.
-  public static Config forMigration(Map<String, String> env) {
-    String database = env.getOrDefault("DATABASE", "mssql");
-    return new Config(
-        0,
-        database,
-        DatabaseClient.Config.fromEnvironment(env, database),
-        env.getOrDefault("DATABASE_SCHEMA", "identity_provider"),
-        env.get("DATABASE_ROLE"),
-        null,
-        null,
-        null,
-        null,
-        null,
-        List.of(),
-        null
     );
   }
 
