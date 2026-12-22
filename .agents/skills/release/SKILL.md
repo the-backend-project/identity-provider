@@ -1,6 +1,6 @@
 ---
 name: release
-description: Release the library of a repository of the-backend-project to GitHub Packages, by starting its workflow Release, and report the release, the package and the issues opened in the repositories that use it. Use when the user says "/release", "/release 0.6.0", "Release 0.6.0" or "Make a release".
+description: Release the library of a repository of the-backend-project to GitHub Packages, by starting its workflow Release, and report the release, the package and the pull requests opened in the repositories that use it. Use when the user says "/release", "/release 0.6.0", "Release 0.6.0" or "Make a release".
 argument-hint: <version>
 ---
 
@@ -15,8 +15,9 @@ commit of `main`, if a pull request other than a sync of the shared files was
 merged since the last release and the commit's build passed. It takes the next
 minor version below 1.0.0 if one of those pull requests has the label `breaking`,
 and the next patch version otherwise, or the version it is given. It creates the
-release, waits for `maven-deploy.yml` to publish the package, and opens an issue
-in each repository of the organization that uses the library. The skill starts
+release, waits for `maven-deploy.yml` to publish the package, and opens a pull
+request in each repository of the organization that uses the library, which
+raises the version and records the checksums. The skill starts
 it, first as a dry run that creates nothing, and reports what it did. It changes
 nothing in the checkout it runs in.
 
@@ -65,7 +66,8 @@ project's settings allow.
    Don't start the workflow before those the user asked for are merged.
 
 2. **Start a dry run.** It does the checks and shows the version, the notes and
-   the issues the release would make, but creates nothing:
+   the pull requests the release would open, with the change to their poms, but
+   creates nothing:
 
    ```sh
    gh workflow run release.yml --repo <repo> -f dry-run=true -f version=V
@@ -85,15 +87,20 @@ project's settings allow.
    `gh run view <id> --repo <repo> --json status,conclusion` until its status is
    `completed`. Read what it found with `gh run view <id> --repo <repo> --log`:
    the step Release prints the pull requests since the last release, the version,
-   the notes and each issue it would open, and ends with a report.
+   the notes and each pull request it would open or update, and ends with a
+   report.
 
-   If the run failed, tell the user why, from the log. If it found nothing to
+   If the run failed, tell the user why, from the log. If it didn't start because
+   the job asks for `packages: read`, which the repository's `release.yml` doesn't
+   grant, tell the user to add `packages: read` to its `permissions`, as "Releasing"
+   in the README shows. If it found nothing to
    release, tell the user and stop. If the user gave a version lower than the
    pull requests call for, the log warns: tell the user.
 
 3. **Confirm, then release.** Show the user the version, the commit with its
    title, the pull requests labelled `breaking`, or that there are none, the notes
-   and the issues that would be opened, and that releasing publishes V, which
+   and the pull requests that would be opened or updated, and that releasing
+   publishes V, which
    can't be replaced. Then stop and ask the user to confirm, and don't go on until
    they do. The label decides the version, so if the user thinks a pull request
    is labelled wrongly, they change its label, and you start over at step 2.
@@ -113,15 +120,19 @@ project's settings allow.
    merged in between, tell the user which pull requests that added.
 
 4. **Report.** From the log of the run, tell the user the URL of the release,
-   the run that published the package, and the issues opened or commented on,
-   each with its repository and URL. If the run failed, tell them why, with the
-   URL of the run. If publishing failed, the release stays: GitHub Packages
+   the run that published the package, and the pull requests opened or updated,
+   each with its repository and URL. Say which of them Maven failed in while
+   recording the checksums, as when a breaking change needs the repository's code
+   to change: those are adapted on their branch before they are merged. If the run
+   failed, tell them why, with the URL of the run. If it failed only for some of
+   the repositories that use the library, the release and the package stay: say
+   which repositories didn't get their pull request, and why. If publishing failed, the release stays: GitHub Packages
    refuses to replace what was published, so a rerun of the run of
    `maven-deploy.yml` (`gh run rerun <id> --repo <repo> --failed`), which the
    user has to agree to, helps only with a failure outside the code, such as a
    network error, and only if its log shows no artifact of V uploaded. Then no
-   issues were opened in the repositories that use the library: open them by
-   hand, or have the next release open them. Don't delete the release or its tag
+   pull requests were opened in the repositories that use the library: open them
+   by hand, or have the next release open them. Don't delete the release or its tag
    without asking.
 
    The workflow finds the repositories that use the library by their poms. Tell
