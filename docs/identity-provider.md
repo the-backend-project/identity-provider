@@ -1,12 +1,12 @@
 # Identity provider
 
-The identity provider, `modules/apps/identity-provider`, is an OAuth 2.0 authorization server for the
+The identity provider is an OAuth 2.0 authorization server for the
 [client credentials grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.4) and the
 [authorization code grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.1) (see [Clients](#clients)), built with the
-state machine, the HTTP [inbox](inbox.md), which receives its requests, and the HTTP [outbox](outbox.md), with which it
+state machine, the HTTP [inbox](https://the-backend-project.github.io/backend/inbox/), which receives its requests, and the HTTP [outbox](https://the-backend-project.github.io/backend/outbox/), with which it
 redeems codes at the upstream provider users sign in with. Clients get access tokens to call other services
 with, and the services verify the tokens with the identity provider's public keys, e.g. with the HTTP inbox's
-[`bearerToken` authorizer](http.md#access-tokens).
+[`bearerToken` authorizer](https://the-backend-project.github.io/backend/http/#access-tokens).
 
 It is also an [OpenID Connect](https://openid.net/specs/openid-connect-core-1_0.html) provider for the
 [authorization code flow](https://www.rfc-editor.org/rfc/rfc6749#section-4.1), so web apps can sign users in with it
@@ -21,7 +21,7 @@ fully audited, and its behaviour can be read as diagrams:
   which web apps, and every failed client authentication, with the reason. The log is a complete record, not a
   selection of log lines (see [Model](#model)). Requests that identify no client, e.g. without credentials, are
   answered at once and not stored, as anyone can send them (see [Credentials](#credentials)).
-- Each situation an operator needs to see has an event type of its own, with a [severity](monitoring.md#severity),
+- Each situation an operator needs to see has an event type of its own, with a [severity](https://the-backend-project.github.io/backend/monitoring/#severity),
   e.g. `Token refused`, `Client assertion reused` and `DPoP proof reused`, so the monitoring alerts on event types rather than parsing logs.
 - The event log never holds a secret, a code, a token, a client assertion or a DPoP proof, only their hashes or the claims of what
   was issued (see [Credentials](#credentials)).
@@ -29,7 +29,7 @@ fully audited, and its behaviour can be read as diagrams:
   the flows of registering clients, issuing tokens and signing users in can be reviewed as diagrams that can't drift
   from the code.
 
-It has the [modules of an app](apps.md#modules-of-an-app). `domain` holds the clients, the token requests, the
+It has the [modules of an app](https://the-backend-project.github.io/backend/apps/#modules-of-an-app). `domain` holds the clients, the token requests, the
 authorizations and the sign-ins with the upstream provider, which answer the requests with the replies of `Replies`,
 whatever the requests are. `api` holds the endpoints: the inbox requests routing to the entities, what they do with
 credentials and how their responses are made of the replies, the signing keys, the imported clients, the configuration
@@ -108,15 +108,15 @@ publishes at a `jwks_uri`. Imported clients authenticate with `client_secret_bas
 | `Token request` | A token request, of either grant: the tokens issued, or why they were refused. Its entity id is the `jti` of the access token. The UserInfo endpoint reads the claims of the user from the token request of the access token. A token request of a client authenticating with a client assertion claims the client id and `jti` of the assertion as an id event of `CredentialIds`, so that the assertion can be used once, and one with a [DPoP proof](#dpop) the thumbprint of its key and its `jti`, so that the proof can be used once. |
 | `Authorization` | An authorization request of a web app: the user who signed in and the code issued, or why it was refused or failed. Found by the hash of its code, which is an id event of `Codes`. |
 | `Upstream sign-in` | The user returning from the upstream provider, which redeems the code of the upstream provider and passes the user on to the authorization: the redemption requested, with the nonce of the sign-in, and the user signed in or the failure passed on. |
-| `UpstreamTokenRequest` | The request redeeming the code of the upstream provider, an at-most-once [outbox](outbox.md) request, as a code can be redeemed only once. Its code and PKCE verifier, the client secret of the identity provider and the tokens of its response are [masked](http.md#masking-in-an-outbox). |
+| `UpstreamTokenRequest` | The request redeeming the code of the upstream provider, an at-most-once [outbox](https://the-backend-project.github.io/backend/outbox/) request, as a code can be redeemed only once. Its code and PKCE verifier, the client secret of the identity provider and the tokens of its response are [masked](https://the-backend-project.github.io/backend/http/#masking-in-an-outbox). |
 | `Answers` | The answer to a request answered at once, e.g. the health check, the public keys, the metadata, or a request without the access token it needs. An entity of the session only, which is not stored. |
 
 Every registration, authorization and token request is an entity of its own, so the event log is a complete record of
 who registered which clients, which users signed in to which clients, and which tokens were issued to whom, without the
 event log of a client growing with its tokens. A token request reads its client with `Client looked up`, an event
-which is [not stored](entities.md#events-and-entities-not-stored).
+which is [not stored](https://the-backend-project.github.io/backend/entities/#events-and-entities-not-stored).
 
-A refused token request is an event of [severity](monitoring.md#severity) `Warning`, so attempts to guess a secret show
+A refused token request is an event of [severity](https://the-backend-project.github.io/backend/monitoring/#severity) `Warning`, so attempts to guess a secret show
 up in the monitoring. A failed client authentication is a `Token refused` with the reason in its data, e.g. an unknown
 client, a wrong secret or a client assertion signed with another key, which the client isn't told. A client assertion
 used again is a `Client assertion reused` of its own, as it may have been stolen, and a DPoP proof used again a
@@ -131,36 +131,36 @@ by anyone who knows the client id. It tells which client a request claimed to be
 its secret, not that the client sent it. Only a token issued, or a refusal after the client was authenticated, e.g.
 `invalid_scope`, is of the client itself.
 
-The [state diagrams](diagrams.md#state-diagrams-of-entity-types) are generated from the model. Hover over the name of an
-event for its details.
+The [state diagrams](https://the-backend-project.github.io/backend/diagrams/#state-diagrams-of-entity-types) are drawn from the model by `bin/draw-diagrams.sh`.
+Open a diagram in full size and hover over the name of an event for its details.
 
 `Client`:
 
-<object data="../images/com.github.thxmasj.backend.identityprovider.Client.svg" type="image/svg+xml"></object>
+![State diagram of a client: registered, and looked up](images/com.github.thxmasj.backend.identityprovider.Client.svg)
 
 [Open the diagram in full size](images/com.github.thxmasj.backend.identityprovider.Client.svg)
 
 `Client registration`:
 
-<object data="../images/com.github.thxmasj.backend.identityprovider.ClientRegistration.svg" type="image/svg+xml"></object>
+![State diagram of a client registration: accepted or rejected](images/com.github.thxmasj.backend.identityprovider.ClientRegistration.svg)
 
 [Open the diagram in full size](images/com.github.thxmasj.backend.identityprovider.ClientRegistration.svg)
 
 `Token request`:
 
-<object data="../images/com.github.thxmasj.backend.identityprovider.TokenRequest.svg" type="image/svg+xml"></object>
+![State diagram of a token request: asserted, proven and authenticated, then issued or refused](images/com.github.thxmasj.backend.identityprovider.TokenRequest.svg)
 
 [Open the diagram in full size](images/com.github.thxmasj.backend.identityprovider.TokenRequest.svg)
 
 `Authorization`:
 
-<object data="../images/com.github.thxmasj.backend.identityprovider.Authorization.svg" type="image/svg+xml"></object>
+![State diagram of an authorization: started, the user authenticated, the code issued and redeemed, or refused or failed](images/com.github.thxmasj.backend.identityprovider.Authorization.svg)
 
 [Open the diagram in full size](images/com.github.thxmasj.backend.identityprovider.Authorization.svg)
 
-The entity types, with those of the [HTTP inbox](inbox.md), and how they relate through triggers:
+The entity types, with those of the [HTTP inbox](https://the-backend-project.github.io/backend/inbox/), and how they relate through triggers:
 
-<object data="../images/com.github.thxmasj.backend.identityprovider.er.svg" type="image/svg+xml"></object>
+![ER diagram of the clients, token requests and authorizations, the requests of the inbox, and how they relate through triggers](images/com.github.thxmasj.backend.identityprovider.er.svg)
 
 [Open the diagram in full size](images/com.github.thxmasj.backend.identityprovider.er.svg)
 
@@ -207,7 +207,7 @@ responses of RFC 6749 section 5.2 (see [Clients](#clients)).
 
 Access tokens are JWTs as profiled by [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068): of type `at+jwt`, signed with
 RS256, and with the claims `iss`, `sub`, `client_id`, `scope`, `jti`, `iat`, `exp`, `aud` if configured, and the claims
-of the client (see [Claims of a client](#claims-of-a-client)). The [`AccessTokenSupplier`](http.md#access-tokens-of-a-client) of the http-outbox module
+of the client (see [Claims of a client](#claims-of-a-client)). The [`AccessTokenSupplier`](https://the-backend-project.github.io/backend/http/#access-tokens-of-a-client) of the http-outbox module
 gets tokens from the identity provider as from any other, with a secret or `private_key_jwt`, and bound by DPoP if it
 is built so.
 
@@ -347,7 +347,7 @@ The response has the `token_type` `DPoP`, and the access token has the thumbprin
 
 The client then sends the token as `Authorization: DPoP <token>`, with a new proof for each request. A service verifies
 the token and the proof with `HttpInbox.dpopToken`, which takes only bound tokens, or `HttpInbox.accessToken`, which
-takes either kind (see [DPoP-bound access tokens](http.md#dpop-bound-access-tokens)). The registration and UserInfo
+takes either kind (see [DPoP-bound access tokens](https://the-backend-project.github.io/backend/http/#dpop-bound-access-tokens)). The registration and UserInfo
 endpoints take either kind, but a bound token only with a proof.
 
 The identity provider verifies the proof of a token request as a service verifies the proof of a request with a token,
@@ -444,13 +444,13 @@ registered there (see `UPSTREAM_ISSUER` below). The upstream provider must suppo
 to the browser it was started in by a cookie, which holds the secret its PKCE verifier and nonce are derived from, and
 which is sent to `/callback` only, for 10 minutes.
 
-The client of the upstream provider is the [`OpenIdConnectClient`](http.md#signing-users-in-with-openid-connect)
+The client of the upstream provider is the [`OpenIdConnectClient`](https://the-backend-project.github.io/backend/http/#signing-users-in-with-openid-connect)
 of `http-inbox`, which fetches the keys of the upstream provider again when it signs an ID token with a new key, at most
 every 30 seconds.
 
 ## Backoffice
 
-The [backoffice](backoffice.md) of the identity provider, `modules/apps/identity-provider/backoffice`, is an application of
+The [backoffice](https://the-backend-project.github.io/backend/backoffice/) of the identity provider, the module `backoffice`, is an application of
 its own, in which users look up the clients, authorizations and token requests, with the inbox requests which made
 them. It reads the schema of the identity provider, `identity_provider`, with a role which may only read it, and keeps
 its sessions in a schema of its own, `identity_provider_backoffice`. As the identity provider is public, its backoffice
@@ -464,14 +464,14 @@ it with the grant type `authorization_code` and the redirect URI `<backoffice UR
 address of the user if the scope `email` is granted. The identity provider passes on the address the upstream provider
 gives, so permitting users by it relies on the upstream provider verifying the addresses and not letting users choose
 them, as with the work accounts of an organisation in Microsoft Entra ID. The identity provider passes on no roles or
-groups to permit users by instead (see [Which claim to permit users by](backoffice.md#which-claim-to-permit-users-by)).
+groups to permit users by instead (see [Which claim to permit users by](https://the-backend-project.github.io/backend/backoffice/#which-claim-to-permit-users-by)).
 
 ## Credentials
 
 Every request of the identity provider is an inbox request, with no filter in front of the inbox. The HTTP inbox stores
 the requests and responses in the event log, and keeps credentials out of it: the headers with credentials, e.g.
 `Authorization`, `Cookie` and `Set-Cookie`, are masked in every request and response stored, and each inbox request
-masks what else of its requests and responses has a credential (see [masking in an HTTP inbox](http.md#masking-in-an-inbox)). The credentials are
+masks what else of its requests and responses has a credential (see [masking in an HTTP inbox](https://the-backend-project.github.io/backend/http/#masking-in-an-inbox)). The credentials are
 only in the session of a request, where its content parser, the transitions and its response creator handle them:
 
 - The content parser of the token endpoint parses its form with its Basic credentials or client assertion, as the
@@ -513,7 +513,7 @@ The requests answered at once are not stored: the health check, the public keys 
 with the requests, a registration or a UserInfo request without an access token, or with several `Authorization`
 headers, which is answered with 400 `invalid_request` (RFC 6750 section 3.1), an authorization request which can't be
 redirected to its client, and the requests of unknown paths or methods, which are answered with 404 and 405.
-Following the [strategy of not storing requests which aren't authenticated](inbox.md#requests-which-arent-authenticated),
+Following the [strategy of not storing requests which aren't authenticated](https://the-backend-project.github.io/backend/inbox/#requests-which-arent-authenticated),
 a request to the token endpoint without client authentication by HTTP Basic or a client assertion of a client, with
 several `Authorization` headers, or whose body isn't a form, is answered at once with the error response of RFC 6749,
 401 `invalid_client`, 400 `invalid_client` for a client assertion of no client, or 400 `invalid_request`, and not
@@ -541,9 +541,11 @@ clients are registered by `(import)`, which is no client id.
 
 ## Running
 
-Requires Docker (or Podman) with Compose. From the `modules/apps/identity-provider` directory:
+Requires Docker (or Podman) with Compose. The images are built from the jars that Maven builds, which needs a token
+for GitHub Packages (see the [README](../README.md#building)). From the repository root:
 
 ```shell
+mvn package -DskipTests
 docker compose build migrate
 export SIGNING_KEYS=$(docker run --rm identity-provider-api generate-key)
 docker compose up
@@ -564,21 +566,21 @@ Without an upstream provider, the backoffice tells that the identity provider ca
 the network of the identity provider, so the identity provider is at `localhost:8080` for both the browser and the
 backoffice, which the issuer must be.
 
-Like the [demo](hello-world.md), the image holds a native executable built with GraalVM, in an image built from
+Like the [hello world demo](https://the-backend-project.github.io/backend/hello-world/), the image holds a native executable built with GraalVM, in an image built from
 `scratch`. It can also be built alone, from the repository root:
 
 ```shell
-docker build -f modules/apps/identity-provider/api/Dockerfile -t identity-provider-api .
+docker build -f api/Dockerfile -t identity-provider-api .
 ```
 
 To run the identity provider in Azure, see
 [deploy-azure](https://github.com/the-backend-project/deploy-azure#deploying-the-identity-provider), which deploys it as
-[Deploying the applications](deployment.md) describes, from the image a release publishes (see
-[The images of a release](deployment.md#the-images-of-a-release)) or one built locally.
+[Deploying the applications](https://the-backend-project.github.io/backend/deployment/) describes, from the image a release of this repository publishes, `ghcr.io/the-backend-project/identity-provider-api:<version>`
+(see [Releasing](../README.md#releasing)), or one built locally.
 
 The identity provider's own reachability metadata, in the module `identity-provider-api`, registers its records, which Jackson reads the components of, and
 the constructors the JSON parser of Nimbus JOSE + JWT creates collections with. Check it as described for the
-[demo](hello-world.md#reachability-metadata).
+[demo](https://the-backend-project.github.io/backend/hello-world/#reachability-metadata).
 
 ### Configuration
 
@@ -599,13 +601,13 @@ The identity provider is configured by environment variables:
 | `PORT` | Default 8080. |
 | `DATABASE` | `mssql` or `pgsql`. Default `mssql`. |
 | `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_NAME` | The database. The port defaults to that of the database. |
-| `DATABASE_AUTHENTICATION`, `DATABASE_USER`, `DATABASE_PASSWORD`, `DATABASE_ACCESS_TOKEN` | How to log in to the database, as for the [hello world demo](hello-world.md#configuration). Microsoft Entra ID is for `mssql` only. For `ActiveDirectoryServicePrincipal`, which works on the JVM only, build with the Maven profile `entra-id`. |
+| `DATABASE_AUTHENTICATION`, `DATABASE_USER`, `DATABASE_PASSWORD`, `DATABASE_ACCESS_TOKEN` | How to log in to the database, as for the [hello world demo](https://the-backend-project.github.io/backend/hello-world/#configuration). Microsoft Entra ID is for `mssql` only. For `ActiveDirectoryServicePrincipal`, which works on the JVM only, build with the Maven profile `entra-id`. |
 | `DATABASE_SCHEMA` | Default `identity_provider`. |
 | `DATABASE_ROLE` | The role given access to the schema. Required by `migrate`. |
 | `MIGRATE_TIMEOUT_SECONDS` | How long `migrate` may take, waiting for the database included. Default 180. |
-| `DATABASE_TRUST_SERVER_CERTIFICATE`, `DATABASE_POOL_SIZE`, `DATABASE_QUERY_TIMEOUT_SECONDS` | As for the [hello world demo](hello-world.md#configuration). |
+| `DATABASE_TRUST_SERVER_CERTIFICATE`, `DATABASE_POOL_SIZE`, `DATABASE_QUERY_TIMEOUT_SECONDS` | As for the [hello world demo](https://the-backend-project.github.io/backend/hello-world/#configuration). |
 
-Like the demo, the process serves HTTP by default, and has admin commands to run as one-off processes:
+Like the hello world demo, the process serves HTTP by default, and has admin commands to run as one-off processes:
 
 ```shell
 identity-provider generate-key   # prints a JWK set with a new key, for SIGNING_KEYS
@@ -615,7 +617,7 @@ identity-provider                # serves
 
 `migrate` reads only the settings of the database, those starting with `DATABASE`, and `MIGRATE_TIMEOUT_SECONDS`, and
 requires `DATABASE_ROLE`. It waits for a database that is not available yet, such as one resuming from auto-pause (see
-[The migrate admin process](schema-creation.md#the-migrate-admin-process)).
+[The migrate admin process](https://the-backend-project.github.io/backend/schema-creation/#the-migrate-admin-process)).
 The others, such as the signing keys, the bootstrap client and the upstream provider, are read and checked only to serve,
 so a migration can run in a process that has the app's settings but not its secrets. Serving fails at once on an
 incomplete or invalid setting.
