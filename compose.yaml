@@ -1,6 +1,7 @@
-# Runs the identity provider with its backing database. The signing keys are generated, not committed. From this
-# directory:
+# Runs the identity provider with its backing database. The signing keys are generated, not committed. The images are
+# built from the jars that Maven builds (see the README for the token it needs), so from the repository root:
 #
+#   mvn package -DskipTests
 #   docker compose build migrate
 #   export SIGNING_KEYS=$(docker run --rm identity-provider-api generate-key)
 #   docker compose up
@@ -55,8 +56,8 @@ services:
 
   migrate:
     build:
-      context: ../../..
-      dockerfile: modules/apps/identity-provider/api/Dockerfile
+      context: .
+      dockerfile: api/Dockerfile
     image: identity-provider-api
     command: migrate
     depends_on:
@@ -93,8 +94,8 @@ services:
 
   backoffice-migrate:
     build:
-      context: ../../..
-      dockerfile: modules/apps/identity-provider/backoffice/Dockerfile
+      context: .
+      dockerfile: backoffice/Dockerfile
     image: identity-provider-backoffice
     command: migrate
     depends_on:

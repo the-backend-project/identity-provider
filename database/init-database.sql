@@ -16,7 +16,7 @@ ALTER ROLE [IdentityProviderBackoffice] ADD MEMBER [idp_backoffice]
 GO
 -- The migrate admin processes, which create the schemas and their tables, and grant the roles access to them. They own
 -- what they create, which lets them grant it, and need no other rights. The deployment to Azure gives the migrate
--- admin process the same rights (see docs/azure-functions.md).
+-- admin process the same rights (see https://github.com/the-backend-project/deploy-azure).
 IF DATABASE_PRINCIPAL_ID('idp_admin') IS NULL
     CREATE USER [idp_admin] FOR LOGIN [idp_admin]
 GRANT CREATE SCHEMA, CREATE TABLE TO [idp_admin]

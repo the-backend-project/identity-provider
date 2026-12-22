@@ -1,0 +1,6 @@
+# The images are built from the jars that `mvn package` builds, and nothing else
+*
+!api/target/identity-provider-api.jar
+!api/target/lib
+!backoffice/target/identity-provider-backoffice.jar
+!backoffice/target/lib

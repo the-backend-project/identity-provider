@@ -4,8 +4,8 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
   <parent>
     <groupId>com.github.thxmasj.backend</groupId>
-    <artifactId>backend-identity-provider</artifactId>
-    <version>0-SNAPSHOT</version>
+    <artifactId>identity-provider-parent</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
   </parent>
   <modelVersion>4.0.0</modelVersion>
 
@@ -23,13 +23,11 @@
            requests are -->
       <groupId>com.github.thxmasj.backend</groupId>
       <artifactId>http-inbox</artifactId>
-      <version>${project.version}</version>
     </dependency>
     <dependency>
       <!-- The code of the upstream provider is redeemed by an outbox request -->
       <groupId>com.github.thxmasj.backend</groupId>
       <artifactId>http-outbox</artifactId>
-      <version>${project.version}</version>
     </dependency>
     <dependency>
       <groupId>com.nimbusds</groupId>
