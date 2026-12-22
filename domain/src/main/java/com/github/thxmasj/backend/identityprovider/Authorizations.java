@@ -33,8 +33,8 @@ import java.util.UUID;
 /// Sign-in with the OpenID Connect authorization code flow. Every authorization request is an entity of its own, which
 /// records the request of the client, the user who signed in, and the redemption of the code issued to the client.
 ///
-/// Users sign in with an upstream OpenID Connect provider, to which they are redirected when the request is started
-/// here. The entity id of the authorization is the `state` given the upstream provider, so the user returning from it
+/// Users sign in with one of the upstream OpenID Connect providers, see [Upstream], to which they are redirected when
+/// the request is started here. The provider is the one the request chose, or the only one. The entity id of the authorization is the `state` given the upstream provider, so the user returning from it
 /// is routed to the authorization. The user returns to the callback, where an [UpstreamSignIn] redeems the code of the
 /// upstream provider by an at-most-once outbox request, with its code and tokens masked in the event log, and passes
 /// the user it signed in on to the authorization. The code issued to the client is generated
@@ -63,6 +63,8 @@ public interface Authorizations {
   ///
   /// @param scope         the requested scope, or null
   /// @param codeChallenge the PKCE challenge of RFC 7636, with the method S256, or null
+  /// @param upstream      the id of the upstream provider the user signs in with, or null for the only one, see
+  ///                      [Upstream#id()]
   record Request(
       String clientId,
       String redirectUri,
@@ -71,13 +73,15 @@ public interface Authorizations {
       String nonce,
       String codeChallenge,
       String error,
-      String errorDescription
+      String errorDescription,
+      String upstream
   ) {}
 
   /// An authorization request with a valid client and redirect URI, for which the user is to sign in
   ///
-  /// @param scope the scope granted: the scopes of OpenID Connect requested
-  record Started(String clientId, String redirectUri, String scope, String state, String nonce, String codeChallenge) {}
+  /// @param scope    the scope granted: the scopes of OpenID Connect requested
+  /// @param upstream the id of the upstream provider the user signs in with, or null for the only one
+  record Started(String clientId, String redirectUri, String scope, String state, String nonce, String codeChallenge, String upstream) {}
 
   /// An authorization request refused or failed
   ///
@@ -86,9 +90,9 @@ public interface Authorizations {
   ///                    or the redirect URI is invalid
   record Refusal(String clientId, String error, String description, String redirectUri, String state) {}
 
-  /// A user signed in with the upstream provider
+  /// A user signed in with an upstream provider
   ///
-  /// @param subject  the `sub` of the user at the upstream provider
+  /// @param subject  the `sub` of the user, made from the `sub` at the upstream provider by [Upstream#subject(String)]
   /// @param authTime when the user signed in, in seconds since the epoch, or null if the upstream provider did not tell
   record User(String subject, String email, Boolean emailVerified, String name, Long authTime) {}
 
@@ -187,7 +191,7 @@ public interface Authorizations {
                     onEvent(AuthorizationStarted).to(States.Authenticating)
                         .assemble(c -> tuple(c.input(), c.log().entityId()))
                         // The response creator redirects the user to the upstream provider, with the authorization as state
-                        .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, Map.of("authorization", d.t2().toString()))).on(Request).identifiedBy(entityIdFromSession())
+                        .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, started(d.t2(), d.t1().upstream()))).on(Request).identifiedBy(entityIdFromSession())
                         .output(d -> d.t1().t1()),
                     d -> started(d.t1().t1())
                 )
@@ -244,7 +248,16 @@ public interface Authorizations {
   /// The request with the scope granted: the scopes of OpenID Connect requested, in the order requested
   private static Started started(Request request) {
     List<String> scopes = Scopes.parse(request.scope()).stream().filter(SupportedScopes::contains).toList();
-    return new Started(request.clientId(), request.redirectUri(), Scopes.format(scopes), request.state(), request.nonce(), request.codeChallenge());
+    return new Started(request.clientId(), request.redirectUri(), Scopes.format(scopes), request.state(), request.nonce(), request.codeChallenge(), request.upstream());
+  }
+
+  /// The reply to an authorization started, which the response creator redirects the user to the upstream provider by
+  private static Map<String, String> started(UUID authorization, String upstream) {
+    var reply = new LinkedHashMap<String, String>();
+    reply.put("authorization", authorization.toString());
+    if (upstream != null)
+      reply.put("upstream", upstream);
+    return reply;
   }
 
   private static Authenticated authenticated(SignIn signIn, long now) {
@@ -274,24 +287,26 @@ public interface Authorizations {
       "access_denied", "temporarily_unavailable", "interaction_required", "login_required", "account_selection_required", "consent_required"
   );
 
-  /// The user returning to the callback from the upstream provider
+  /// The user returning to the callback of an upstream provider
   ///
+  /// @param upstream      the id of the upstream provider of the callback, or null for the only one
   /// @param authorization the entity id of the authorization, the `state` of the upstream provider
   /// @param upstreamCode  the code of the upstream provider, or null if the user didn't sign in
   /// @param upstreamError the error of the upstream provider, or null
   /// @param secret        the secret of the sign-in, from the cookie of the browser it was started in
-  record Callback(UUID authorization, String upstreamCode, String upstreamError, String secret) {}
+  record Callback(String upstream, UUID authorization, String upstreamCode, String upstreamError, String secret) {}
 
   /// The code of the upstream provider dispatched to be redeemed, of which only the authorization and the nonce are
   /// stored
   ///
-  /// @param nonce the nonce the ID token must have, derived from the secret, which the response of the token request is
-  ///              verified against, as the secret isn't stored
-  record Redeeming(UUID authorization, String nonce, String upstreamCode, String secret) {
+  /// @param upstream the id of the upstream provider the code is redeemed at, or null for the only one
+  /// @param nonce    the nonce the ID token must have, derived from the secret, which the response of the token request
+  ///                 is verified against, as the secret isn't stored
+  record Redeeming(String upstream, UUID authorization, String nonce, String upstreamCode, String secret) {
 
     /// The redemption as stored, without the code and the secret
     Redeeming stored() {
-      return new Redeeming(authorization, nonce, null, null);
+      return new Redeeming(upstream, authorization, nonce, null, null);
     }
 
   }
@@ -345,13 +360,13 @@ public interface Authorizations {
   /// unknown or no longer waits for the user
   EventType<Void, Void> SignInUnanswerable = EventType.of("Sign-in unanswerable", UUID.fromString("2a7e4c1b-8f3d-4e95-b6a2-0d9c5f7e1b34"));
 
-  /// The user of the claims of the upstream ID token. The upstream provider's code and tokens never enter the event
-  /// log, only these claims. A claim of an unexpected type doesn't fail the sign-in: an `email` or `name` that isn't a
+  /// The user of the claims of the ID token of an upstream provider, with the subject the provider gives its users. The
+  /// upstream provider's code and tokens never enter the event log, only these claims. A claim of an unexpected type doesn't fail the sign-in: an `email` or `name` that isn't a
   /// string is left out, and `email_verified` is true only as the boolean `true` or the string `"true"`, which some
   /// providers, such as Apple, send.
-  static User user(JWTClaimsSet claims) {
+  static User user(Upstream upstream, JWTClaimsSet claims) {
     return new User(
-        claims.getSubject(),
+        claims.getSubject() != null ? upstream.subject(claims.getSubject()) : null,
         claims.getClaim("email") instanceof String email ? email : null,
         switch (claims.getClaim("email_verified")) {
           case null -> null;

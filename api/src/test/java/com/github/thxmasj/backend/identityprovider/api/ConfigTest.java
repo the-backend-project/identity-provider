@@ -7,6 +7,7 @@ import com.github.thxmasj.backend.core.Migration;
 import com.github.thxmasj.backend.core.database.DatabaseClient.Config.Authentication;
 import com.github.thxmasj.backend.identityprovider.Clients;
 import com.github.thxmasj.backend.identityprovider.api.ImportedClients.ImportedClient;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -160,20 +161,87 @@ public class ConfigTest {
 
   @Test
   public void whenUpstreamIsGivenThenItIsConfiguredWithDefaultScopeAndTimeout() {
-    var upstream = Config.forServing(env(
+    var config = Config.forServing(env(
         "DATABASE_USER", "u", "DATABASE_PASSWORD", "p",
         "UPSTREAM_ISSUER", "https://login.example.com/tenant/v2.0", "UPSTREAM_CLIENT_ID", "idp", "UPSTREAM_CLIENT_SECRET", "s"
-    )).upstream();
+    ));
+    assertThat(config.upstreams()).hasSize(1);
+    var upstream = config.upstreams().getFirst();
+    assertThat(upstream.id()).isNull();
     assertThat(upstream.issuer().toString()).isEqualTo("https://login.example.com/tenant/v2.0");
     assertThat(upstream.clientId()).isEqualTo("idp");
     assertThat(upstream.scope()).isEqualTo("openid email profile");
-    assertThat(upstream.timeout()).isEqualTo(Duration.ofSeconds(120));
+    // The only provider keeps the subjects of its users, and its callback
+    assertThat(upstream.keepsSubjects()).isTrue();
+    assertThat(upstream.client(URI.create("https://idp.example.com")).redirectUri().toString()).isEqualTo("https://idp.example.com/callback");
+    assertThat(config.upstreamTimeout()).isEqualTo(Duration.ofSeconds(120));
     assertThat(Config.forServing(env(
         "DATABASE_USER", "u", "DATABASE_PASSWORD", "p",
         "UPSTREAM_ISSUER", "https://login.example.com/tenant/v2.0", "UPSTREAM_CLIENT_ID", "idp", "UPSTREAM_CLIENT_SECRET", "s",
         "UPSTREAM_TIMEOUT_SECONDS", "30"
-    )).upstream().timeout()).isEqualTo(Duration.ofSeconds(30));
-    assertThat(Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p")).upstream()).isNull();
+    )).upstreamTimeout()).isEqualTo(Duration.ofSeconds(30));
+    assertThat(Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p")).upstreams()).isEmpty();
+  }
+
+  @Test
+  public void whenSeveralUpstreamsAreGivenThenEachIsConfiguredWithItsOwnVariables() {
+    var config = Config.forServing(env(
+        "DATABASE_USER", "u", "DATABASE_PASSWORD", "p",
+        "UPSTREAMS", "microsoft, google",
+        "UPSTREAM_MICROSOFT_ISSUER", "https://login.microsoftonline.com/tenant/v2.0", "UPSTREAM_MICROSOFT_CLIENT_ID", "idp-ms",
+        "UPSTREAM_MICROSOFT_CLIENT_SECRET", "s1", "UPSTREAM_MICROSOFT_NAME", "Microsoft", "UPSTREAM_MICROSOFT_KEEP_SUBJECTS", "true",
+        "UPSTREAM_GOOGLE_ISSUER", "https://accounts.google.com", "UPSTREAM_GOOGLE_CLIENT_ID", "idp-google",
+        "UPSTREAM_GOOGLE_CLIENT_SECRET", "s2", "UPSTREAM_GOOGLE_SCOPE", "openid email",
+        "UPSTREAM_TIMEOUT_SECONDS", "30"
+    ));
+    assertThat(config.upstreams()).extracting(Config.Upstream::id).containsExactly("microsoft", "google");
+    var microsoft = config.upstreams().get(0);
+    assertThat(microsoft.name()).isEqualTo("Microsoft");
+    assertThat(microsoft.clientId()).isEqualTo("idp-ms");
+    assertThat(microsoft.scope()).isEqualTo("openid email profile");
+    assertThat(microsoft.keepsSubjects()).isTrue();
+    var google = config.upstreams().get(1);
+    // The name defaults to the id
+    assertThat(google.name()).isEqualTo("google");
+    assertThat(google.issuer().toString()).isEqualTo("https://accounts.google.com");
+    assertThat(google.clientSecret()).isEqualTo("s2");
+    assertThat(google.scope()).isEqualTo("openid email");
+    assertThat(google.keepsSubjects()).isFalse();
+    assertThat(google.client(URI.create("https://idp.example.com")).redirectUri().toString()).isEqualTo("https://idp.example.com/callback/google");
+    assertThat(config.upstreamTimeout()).isEqualTo(Duration.ofSeconds(30));
+  }
+
+  @Test
+  public void whenSeveralUpstreamsAreIncompleteOrInvalidThenFails() {
+    String[] google = {"UPSTREAM_GOOGLE_ISSUER", "https://accounts.google.com", "UPSTREAM_GOOGLE_CLIENT_ID", "idp", "UPSTREAM_GOOGLE_CLIENT_SECRET", "s"};
+    String[] apple = {"UPSTREAM_APPLE_ISSUER", "https://appleid.apple.com", "UPSTREAM_APPLE_CLIENT_ID", "idp", "UPSTREAM_APPLE_CLIENT_SECRET", "s"};
+    assertThatThrownBy(() -> Config.forServing(env(concat(new String[] {"DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "UPSTREAMS", "google,apple"}, google))))
+        .hasMessageContaining("UPSTREAM_APPLE_ISSUER");
+    assertThatThrownBy(() -> Config.forServing(env(concat(new String[] {"DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "UPSTREAMS", "google", "UPSTREAM_GOOGLE_CLIENT_ID", "idp"}))))
+        .hasMessageContaining("UPSTREAM_GOOGLE_ISSUER");
+    for (String ids : new String[] {"Google", "google,", "entra-id", "google,google"})
+      assertThatThrownBy(() -> Config.forServing(env(concat(new String[] {"DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "UPSTREAMS", ids}, google))))
+          .as(ids)
+          .hasMessageContaining("UPSTREAMS");
+    // The only provider's variables can't be mixed with several
+    assertThatThrownBy(() -> Config.forServing(env(concat(
+        new String[] {"DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "UPSTREAMS", "google", "UPSTREAM_ISSUER", "https://login.example.com"}, google
+    )))).hasMessageContaining("UPSTREAMS");
+    assertThatThrownBy(() -> Config.forServing(env(concat(
+        new String[] {"DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "UPSTREAMS", "google", "UPSTREAM_GOOGLE_SCOPE", "email"}, google
+    )))).hasMessageContaining("UPSTREAM_GOOGLE_SCOPE");
+    assertThatThrownBy(() -> Config.forServing(env(concat(
+        new String[] {"DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "UPSTREAMS", "google", "UPSTREAM_GOOGLE_KEEP_SUBJECTS", "yes"}, google
+    )))).hasMessageContaining("UPSTREAM_GOOGLE_KEEP_SUBJECTS");
+    // Subjects kept by two providers could be the same for different users
+    assertThatThrownBy(() -> Config.forServing(env(concat(
+        new String[] {"DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "UPSTREAMS", "google,apple", "UPSTREAM_GOOGLE_KEEP_SUBJECTS", "true", "UPSTREAM_APPLE_KEEP_SUBJECTS", "true"},
+        concat(google, apple)
+    )))).hasMessageContaining("KEEP_SUBJECTS");
+  }
+
+  private static String[] concat(String[]... arrays) {
+    return java.util.Arrays.stream(arrays).flatMap(java.util.Arrays::stream).toArray(String[]::new);
   }
 
   @Test

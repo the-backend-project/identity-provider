@@ -137,11 +137,12 @@ public class IdentityProviderTest {
       port = socket.getLocalPort();
     }
     issuer = URI.create("http://localhost:" + port);
-    var upstreamConfig = new Config.Upstream(URI.create(upstream.issuer()), UpstreamStub.clientId, UpstreamStub.clientSecret, "openid email profile", Duration.ofSeconds(10));
+    // The only provider, of UPSTREAM_ISSUER, as configured before there could be several
+    var upstreamConfig = new Config.Upstream(null, null, URI.create(upstream.issuer()), UpstreamStub.clientId, UpstreamStub.clientSecret, "openid email profile", true);
     inbox = Inbox.inbox(
         tokenLifetime,
         new Keys(Keys.generate(), issuer, null, Clock.systemUTC()),
-        IdentityProvider.upstream(upstreamConfig, issuer),
+        List.of(IdentityProvider.upstream(upstreamConfig, issuer)),
         importedClients.stream().collect(java.util.stream.Collectors.toMap(ImportedClient::clientId, ImportedClient::secretHash)),
         new JdkHttpClient()
     );
@@ -1204,6 +1205,21 @@ public class IdentityProviderTest {
 
     assertThat(response.statusCode()).isEqualTo(400);
     assertThat(response.body()).contains("another browser");
+  }
+
+  /// The only provider, of `UPSTREAM_ISSUER`, has no id, so any `idp_hint` names none of the providers
+  @Test
+  public void whenTheOnlyUpstreamIsHintedThenClientIsRedirectedWithInvalidRequest() throws Exception {
+    registerWebApp("hinted");
+    URI request = URI.create(authorizeUri("hinted", appRedirectUri.toString(), "openid", "s", null) + "&idp_hint=google");
+
+    assertRedirectedWithError(request, "invalid_request", "s");
+  }
+
+  /// The only provider has its callback at `/callback`, as before there could be several
+  @Test
+  public void whenTheOnlyUpstreamIsConfiguredThenThereAreNoCallbacksOfSeveral() throws Exception {
+    assertThat(get("/callback/google?state=" + UUID.randomUUID()).statusCode()).isEqualTo(404);
   }
 
   @Test

@@ -4,14 +4,15 @@ The identity provider is an OAuth 2.0 authorization server for the
 [client credentials grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.4) and the
 [authorization code grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.1) (see [Clients](#clients)), built with the
 state machine, the HTTP [inbox](https://the-backend-project.github.io/backend/inbox/), which receives its requests, and the HTTP [outbox](https://the-backend-project.github.io/backend/outbox/), with which it
-redeems codes at the upstream provider users sign in with. Clients get access tokens to call other services
+redeems codes at the upstream providers users sign in with. Clients get access tokens to call other services
 with, and the services verify the tokens with the identity provider's public keys, e.g. with the HTTP inbox's
 [`bearerToken` authorizer](https://the-backend-project.github.io/backend/http/#access-tokens).
 
 It is also an [OpenID Connect](https://openid.net/specs/openid-connect-core-1_0.html) provider for the
 [authorization code flow](https://www.rfc-editor.org/rfc/rfc6749#section-4.1), so web apps can sign users in with it
 (see [Signing users in](#signing-users-in)). Users sign in with an upstream OpenID Connect provider, e.g. Microsoft
-Entra ID, so they keep their single sign-on and no passwords are kept here.
+Entra ID, or choose one of several, e.g. Microsoft or Google, so they keep their single sign-on and no passwords are
+kept here.
 
 An identity provider is security-critical: every service that trusts its tokens is only as safe as it is. This one is
 fully audited, and its behaviour can be read as diagrams:
@@ -107,7 +108,7 @@ publishes at a `jwks_uri`. Imported clients authenticate with `client_secret_bas
 | `Client registration` | A registration request: accepted, creating a client, or rejected because the client id is taken. |
 | `Token request` | A token request, of either grant: the tokens issued, or why they were refused. Its entity id is the `jti` of the access token. The UserInfo endpoint reads the claims of the user from the token request of the access token. A token request of a client authenticating with a client assertion claims the client id and `jti` of the assertion as an id event of `CredentialIds`, so that the assertion can be used once, and one with a [DPoP proof](#dpop) the thumbprint of its key and its `jti`, so that the proof can be used once. |
 | `Authorization` | An authorization request of a web app: the user who signed in and the code issued, or why it was refused or failed. Found by the hash of its code, which is an id event of `Codes`. |
-| `Upstream sign-in` | The user returning from the upstream provider, which redeems the code of the upstream provider and passes the user on to the authorization: the redemption requested, with the nonce of the sign-in, and the user signed in or the failure passed on. |
+| `Upstream sign-in` | The user returning from an upstream provider, which redeems the code at the provider of the callback and passes the user on to the authorization: the redemption requested, with the provider and the nonce of the sign-in, and the user signed in or the failure passed on. The `Authorization` records the provider chosen too. |
 | `UpstreamTokenRequest` | The request redeeming the code of the upstream provider, an at-most-once [outbox](https://the-backend-project.github.io/backend/outbox/) request, as a code can be redeemed only once. Its code and PKCE verifier, the client secret of the identity provider and the tokens of its response are [masked](https://the-backend-project.github.io/backend/http/#masking-in-an-outbox). |
 | `Answers` | The answer to a request answered at once, e.g. the health check, the public keys, the metadata, or a request without the access token it needs. An entity of the session only, which is not stored. |
 
@@ -170,8 +171,9 @@ The entity types, with those of the [HTTP inbox](https://the-backend-project.git
 |---|---|
 | `POST /token` | The [token endpoint](https://www.rfc-editor.org/rfc/rfc6749#section-3.2), where clients authenticated with HTTP Basic or a client assertion (see [Clients](#clients)) get tokens of the `client_credentials` and `authorization_code` grants. See the token requests below. |
 | `POST /clients` | Registers a client, e.g. `{"client_id": "orders", "scope": "orders:read orders:write"}`, with an optional `subject`, `grant_types`, `redirect_uris`, `token_endpoint_auth_method`, `jwks`, `claims` and `dpop_bound_access_tokens` (see below). A member which is `null` is taken as absent, as many clients send every member they know. Without a `scope` the client has no scopes. Requires an access token with the scope `client-registration`, as a bearer token or by [DPoP](#dpop). Responds with the client's generated `client_secret`, which is shown only this once, unless the client authenticates with `private_key_jwt`, and with its `subject`, `jwks`, `claims` and `dpop_bound_access_tokens` if it has them. |
-| `GET /authorize` | The [authorization endpoint](https://openid.net/specs/openid-connect-core-1_0.html#AuthorizationEndpoint), where users sign in to web apps. Only if an upstream provider is configured. |
-| `GET /callback` | Where the upstream provider redirects users to after they signed in. Only if an upstream provider is configured. |
+| `GET /authorize` | The [authorization endpoint](https://openid.net/specs/openid-connect-core-1_0.html#AuthorizationEndpoint), where users sign in to web apps, with an optional `idp_hint` naming the upstream provider (see [Several upstream providers](#several-upstream-providers)). Only if an upstream provider is configured. |
+| `GET /callback` | Where the upstream provider redirects users to after they signed in. Only if a single upstream provider is configured with `UPSTREAM_ISSUER`. |
+| `GET /callback/<id>` | Where the upstream provider `<id>` of `UPSTREAMS` redirects users to after they signed in. |
 | `GET /userinfo` | The [UserInfo endpoint](https://openid.net/specs/openid-connect-core-1_0.html#UserInfo), with the access token of a user, as a bearer token or by [DPoP](#dpop). Only if an upstream provider is configured. |
 | `GET /.well-known/jwks.json` | The public keys the tokens are signed with. |
 | `GET /.well-known/oauth-authorization-server` | The [authorization server metadata](https://www.rfc-editor.org/rfc/rfc8414). |
@@ -411,12 +413,15 @@ the web app as a confidential client:
 1. The web app redirects the user to `GET /authorize` with `response_type=code`, its `client_id` and `redirect_uri`,
    a `scope` with `openid`, and `state` and `nonce`. A PKCE challenge, `code_challenge` with
    `code_challenge_method=S256`, is allowed, and then required at the token endpoint.
-2. The identity provider checks the request, and redirects the user to the upstream provider to sign in. A request with
+2. The identity provider checks the request, and redirects the user to the upstream provider to sign in, the one
+   `idp_hint` names or the only one, or shows the user a page to choose one of several on (see
+   [Several upstream providers](#several-upstream-providers)). A request with
    an unknown client or a redirect URI the client has not registered is answered with an error page, as the web app
    can't be redirected to. Other errors are told the web app at its redirect URI, with `error` and `state`, e.g.
    `invalid_scope` for a scope without `openid`, or `login_required` for `prompt=none`, as the identity provider keeps
    no session to sign users in without asking.
-3. The upstream provider redirects the user back to `GET /callback`, where the identity provider redeems the upstream
+3. The upstream provider redirects the user back to its callback, `GET /callback`, or `GET /callback/<id>` of one of
+   several, where the identity provider redeems the upstream
    provider's code by an at-most-once outbox request, so it is never redeemed twice, also if the transition is
    calculated again, and verifies its ID token against the nonce of the sign-in. The user is redirected to the web app with a `code` and the `state`, or
    with `access_denied` if the user cancelled.
@@ -435,20 +440,48 @@ scope `profile`. The UserInfo endpoint responds with `sub` and the same `email`,
 token is that of the client credentials grant, with the scopes granted, and is valid at the UserInfo endpoint only.
 
 The claims of the user are those of the upstream provider's ID token: `sub`, `email`, `email_verified` and `name`.
-The `sub` of the user is the `sub` at the upstream provider, and `email_verified` is `false` unless the upstream
+The `sub` of the user is the `sub` at the upstream provider, or with several, `<id>|<sub>` (see
+[Several upstream providers](#several-upstream-providers)), and `email_verified` is `false` unless the upstream
 provider says otherwise, with the boolean `true` or the string `"true"`, as Apple, for example, may send it. A claim
 of an unexpected type doesn't fail the sign-in: an `email` or `name` that isn't a string is left out, and an
 `email_verified` that is neither is `false`. Microsoft Entra ID, for example, gives `email` only as an
 [optional claim](https://learn.microsoft.com/entra/identity-platform/optional-claims), and never `email_verified`.
 
 The identity provider is a confidential client of the upstream provider, with the redirect URI `<ISSUER>/callback`
-registered there (see `UPSTREAM_ISSUER` below). The upstream provider must support PKCE with S256. The sign-in is bound
-to the browser it was started in by a cookie, which holds the secret its PKCE verifier and nonce are derived from, and
-which is sent to `/callback` only, for 10 minutes.
+registered there, or `<ISSUER>/callback/<id>` for one of several (see [Configuration](#configuration)). The upstream
+provider must support PKCE with S256. The sign-in is bound to the browser it was started in by a cookie, which holds
+the secret its PKCE verifier and nonce are derived from, and which is sent to the callback of the provider chosen only,
+for 10 minutes.
 
 The client of the upstream provider is the [`OpenIdConnectClient`](https://the-backend-project.github.io/backend/http/#signing-users-in-with-openid-connect)
 of `http-inbox`, which fetches the keys of the upstream provider again when it signs an ID token with a new key, at most
 every 30 seconds.
+
+### Several upstream providers
+
+With `UPSTREAMS`, users choose one of several upstream providers to sign in with, e.g. *Sign in with Microsoft* or
+*Sign in with Google*. Each has an id, e.g. `google`, which is part of the names of its settings, the path of its
+callback and the subjects of its users, and a name shown to users (see [Configuration](#configuration)).
+
+A web app chooses the provider with `idp_hint`, e.g. `idp_hint=google`, so that it can show buttons of its own. An
+`idp_hint` which isn't the id of one of the providers is told the web app as `invalid_request`, also with a single
+provider of `UPSTREAM_ISSUER`, which has no id. Without `idp_hint`, a user of several providers is shown a page with a
+button for each, which sends the request again with the provider's `idp_hint`. The page is answered at once, and not
+stored, as the request isn't yet one of a provider, and other sites may not frame it. With a single provider, the user
+goes straight to it, as before.
+
+The `sub` of a user is the provider's id and the `sub` at the provider, `<id>|<sub>`, e.g. `google|1098…`, so that the
+subjects are unique across the providers, as two providers may give the same `sub` to different users. A user who signs
+in with another provider is another user, with another `sub` (see [Gaps](#gaps)). The ids are therefore permanent:
+the users of a provider whose id changes get new subjects. One provider may keep the `sub` at the provider as it is,
+with `UPSTREAM_<ID>_KEEP_SUBJECTS=true`, so that an identity provider of a single provider of `UPSTREAM_ISSUER` can add
+others and keep the subjects of its users. Its subjects must then not start with the id of another provider and `|`,
+as those of an Auth0 tenant, e.g. `auth0|…`, would beside a provider with the id `auth0`.
+
+Each provider redirects users to a callback of its own, `/callback/<id>`, and the cookie of a sign-in is sent to the
+callback of the provider chosen only. A user brought back to the callback of another provider, e.g. by an attacker
+mixing up the providers to get a code redeemed at the wrong one, is refused, as at the callback of a sign-in started in
+another browser.
 
 ## Backoffice
 
@@ -465,7 +498,9 @@ it with the grant type `authorization_code` and the redirect URI `<backoffice UR
 `BACKOFFICE_CLAIM_VALUES` to the email addresses of its users. The ID tokens of the identity provider have the email
 address of the user if the scope `email` is granted. The identity provider passes on the address the upstream provider
 gives, so permitting users by it relies on the upstream provider verifying the addresses and not letting users choose
-them, as with the work accounts of an organisation in Microsoft Entra ID. The identity provider passes on no roles or
+them, as with the work accounts of an organisation in Microsoft Entra ID. With
+[several upstream providers](#several-upstream-providers), it relies on every one of them, so permit users by their
+`sub` instead, which has the id of their provider. The identity provider passes on no roles or
 groups to permit users by instead (see [Which claim to permit users by](https://the-backend-project.github.io/backend/backoffice/#which-claim-to-permit-users-by)).
 
 ## Credentials
@@ -597,9 +632,14 @@ The identity provider is configured by environment variables:
 | `BOOTSTRAP_CLIENT_ID`, `BOOTSTRAP_CLIENT_SECRET` | A client registered at startup with the scope `client-registration`, so the first clients can be registered. The secret must have at least 32 characters. If the client id is taken, e.g. by an earlier start, the registered client is kept as is. |
 | `CLIENTS_FILE` | The path of a JSON file with clients to import at startup, see [Imported clients](#imported-clients) and below. |
 | `CLIENTS` | The JSON of `CLIENTS_FILE` itself, for when that is easier to provide. At most one of the two may be set. |
-| `UPSTREAM_ISSUER`, `UPSTREAM_CLIENT_ID`, `UPSTREAM_CLIENT_SECRET` | The upstream OpenID Connect provider users sign in with, e.g. `https://login.microsoftonline.com/<tenant>/v2.0`, and the client id and secret of the identity provider there, with the redirect URI `<ISSUER>/callback`. All three or none. The endpoints are found by discovery at startup, before the identity provider listens. While the upstream provider can't be reached, doesn't answer in time or answers with a server error, as when it is starting from zero instances itself, startup waits for it, for at most `UPSTREAM_TIMEOUT_SECONDS`, and fails after that. A misconfigured upstream provider, e.g. one without a discovery document or with another issuer, fails startup at once. Without them users can't sign in, and the endpoints of [Signing users in](#signing-users-in) are not served. |
+| `UPSTREAM_ISSUER`, `UPSTREAM_CLIENT_ID`, `UPSTREAM_CLIENT_SECRET` | A single upstream OpenID Connect provider users sign in with, e.g. `https://login.microsoftonline.com/<tenant>/v2.0`, and the client id and secret of the identity provider there, with the redirect URI `<ISSUER>/callback`. All three or none. The endpoints are found by discovery at startup, before the identity provider listens. While the upstream provider can't be reached, doesn't answer in time or answers with a server error, as when it is starting from zero instances itself, startup waits for it, for at most `UPSTREAM_TIMEOUT_SECONDS`, and fails after that. A misconfigured upstream provider, e.g. one without a discovery document or with another issuer, fails startup at once. Without them, or `UPSTREAMS`, users can't sign in, and the endpoints of [Signing users in](#signing-users-in) are not served. Its users get the `sub` at the provider as it is. |
 | `UPSTREAM_SCOPE` | The scope requested from the upstream provider, with `openid`. Default `openid email profile`. |
-| `UPSTREAM_TIMEOUT_SECONDS` | How long startup waits for the upstream provider to be discovered. Default 120. |
+| `UPSTREAMS` | Several upstream providers for users to choose from instead, by their ids, separated by commas, e.g. `microsoft,google`, in the order of the buttons of the page users choose on. An id is 1 to 30 lowercase letters and digits, and is permanent, as it is part of the subjects of its users (see [Several upstream providers](#several-upstream-providers)). Not with `UPSTREAM_ISSUER`, `UPSTREAM_CLIENT_ID`, `UPSTREAM_CLIENT_SECRET` and `UPSTREAM_SCOPE`. |
+| `UPSTREAM_<ID>_ISSUER`, `UPSTREAM_<ID>_CLIENT_ID`, `UPSTREAM_<ID>_CLIENT_SECRET` | Required for each id of `UPSTREAMS`, in upper case, e.g. `UPSTREAM_GOOGLE_ISSUER` for `google`: as `UPSTREAM_ISSUER`, `UPSTREAM_CLIENT_ID` and `UPSTREAM_CLIENT_SECRET`, with the redirect URI `<ISSUER>/callback/<id>`, e.g. `https://idp.example.com/callback/google`. |
+| `UPSTREAM_<ID>_SCOPE` | As `UPSTREAM_SCOPE`. Default `openid email profile`. |
+| `UPSTREAM_<ID>_NAME` | The name of the provider shown to users, e.g. `Google`. Default the id. |
+| `UPSTREAM_<ID>_KEEP_SUBJECTS` | `true` for the users of the provider to get the `sub` at the provider as it is, rather than `<id>\|<sub>`, as with `UPSTREAM_ISSUER`. For one provider at most. Default `false`. |
+| `UPSTREAM_TIMEOUT_SECONDS` | How long startup waits for each upstream provider to be discovered. Default 120. |
 | `PORT` | Default 8080. |
 | `DATABASE` | `mssql` or `pgsql`. Default `mssql`. |
 | `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_NAME` | The database. The port defaults to that of the database. |
@@ -696,6 +736,8 @@ and a stub upstream provider.
   for it, as [RFC 6749 section 4.1.2](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.2) suggests.
 - Signing users in has no refresh tokens, no session (so `prompt=none` always fails with `login_required`), and no
   logout. Clients are confidential: there are no public clients, which would need PKCE and no secret.
-- The claims of a user are only those the upstream provider gave when the user signed in. The `sub` is the upstream
-  provider's, so the users get new subjects if the upstream provider is changed.
+- The claims of a user are only those the upstream provider gave when the user signed in. The `sub` is made from the
+  upstream provider's, so the users get new subjects if the upstream provider is changed, or its id.
+- Accounts can't be linked: a person who signs in with two upstream providers is two users, with two subjects, even
+  with the same verified email address.
 - The image is only run on SQL Server. On PostgreSQL the identity provider is only tested on the JVM.

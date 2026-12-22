@@ -21,6 +21,7 @@ import static com.github.thxmasj.backend.identityprovider.Authorizations.Upstrea
 import static com.github.thxmasj.backend.identityprovider.Authorizations.UserAuthenticated;
 import static com.github.thxmasj.backend.identityprovider.Authorizations.UserAuthenticationFailed;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.stream.Collectors.toMap;
 
 import com.github.thxmasj.backend.core.DataType;
 import com.github.thxmasj.backend.core.EntityType;
@@ -50,8 +51,9 @@ import java.util.UUID;
 import java.util.function.Function;
 import reactor.core.publisher.Mono;
 
-/// The sign-ins with the upstream provider at the callback, an entity type of their own, `Upstream sign-in`, with an
-/// entity for each return of a user from the upstream provider.
+/// The sign-ins with the upstream providers at their callbacks, an entity type of their own, `Upstream sign-in`, with an
+/// entity for each return of a user from an upstream provider. The code is redeemed at the provider of the callback,
+/// and the user gets the subject that provider gives its users, see [Upstream#subject(String)].
 ///
 /// A code can be redeemed only once, so it is redeemed by an at-most-once outbox request, which is sent once the
 /// redemption is stored, and whose response the outbox tells the sign-in, in the session of the callback. A transition
@@ -68,17 +70,18 @@ public final class UpstreamSignIn {
 
   /// The code of the upstream provider and the secret its PKCE verifier is derived from, which the token request is
   /// created from, and which are not stored
-  record Redemption(String code, String secret) {}
+  record Redemption(Upstream upstream, String code, String secret) {}
 
-  private final OpenIdConnectClient upstream;
+  /// The upstream providers, by id, with the only one by the empty string
+  private final Map<String, Upstream> upstreams;
   private final AtMostOnceDispatcher<Redemption, HttpRequest<String>> tokenRequests;
   private final EntityType entityType;
 
-  /// @param upstream  the client of the upstream provider, which creates the token request and verifies the ID token,
-  ///                  or null for the entity type only, whose transitions are not taken
+  /// @param upstreams the upstream providers, whose clients create the token requests and verify the ID tokens, or none
+  ///                  for the entity type only, whose transitions are not taken
   /// @param forwarder the HTTP client the token requests are sent with
-  public UpstreamSignIn(OpenIdConnectClient upstream, HttpClient forwarder) {
-    this.upstream = upstream;
+  public UpstreamSignIn(List<Upstream> upstreams, HttpClient forwarder) {
+    this.upstreams = upstreams.stream().collect(toMap(UpstreamSignIn::key, u -> u));
     this.entityType = EntityType.of("Upstream sign-in", Id, this::transitions);
     AtMostOnce<HttpRequest<String>, Void> tokenRequest = HttpOutbox.atMostOnce()
         .requestPayloadType(DataType.string())
@@ -103,7 +106,7 @@ public final class UpstreamSignIn {
         // identity provider at the upstream provider is in the Authorization header, which is always masked.
         .masking(Masking.formFields("code", "code_verifier").andResponseBody())
         .build("UpstreamTokenRequest", UUID.fromString("5a9d3f7b-2e1c-4c86-b0f4-6e2a8d4c1f93"));
-    this.tokenRequests = AtMostOnceDispatcher.reactive(tokenRequest, (_, r) -> upstream.tokenRequest(r.code(), r.secret()));
+    this.tokenRequests = AtMostOnceDispatcher.reactive(tokenRequest, (_, r) -> r.upstream().client().tokenRequest(r.code(), r.secret()));
   }
 
   public EntityType entityType() {
@@ -125,7 +128,7 @@ public final class UpstreamSignIn {
                 )
                 .otherwise(
                     onEvent(UpstreamCodeRedemptionRequested).to(States.Redeeming)
-                        .assemble(c -> tuple(new Redemption(c.input().upstreamCode(), c.input().secret()), DispatchContext.of(c), c.input()))
+                        .assemble(c -> tuple(new Redemption(upstream(c.input().upstream()), c.input().upstreamCode(), c.input().secret()), DispatchContext.of(c), c.input()))
                         .trigger(tokenRequests.requestDispatched()).withReactive(d -> tokenRequests.input(d.t2(), d.t1())).on(tokenRequests.outbox()).identifiedBy(newEntityId())
                         .output(d -> d.t1().t3()).masked(Redeeming::stored),
                     UpstreamSignIn::redeeming
@@ -150,7 +153,16 @@ public final class UpstreamSignIn {
   }
 
   private static Redeeming redeeming(Callback callback) {
-    return new Redeeming(callback.authorization(), OpenIdConnectClient.nonce(callback.secret()), callback.upstreamCode(), callback.secret());
+    return new Redeeming(callback.upstream(), callback.authorization(), OpenIdConnectClient.nonce(callback.secret()), callback.upstreamCode(), callback.secret());
+  }
+
+  /// The upstream provider of the id, null for the only one, or null if there is none of it
+  private Upstream upstream(String id) {
+    return upstreams.get(id != null ? id : "");
+  }
+
+  private static String key(Upstream upstream) {
+    return upstream.id() != null ? upstream.id() : "";
   }
 
   /// The failure of a user returning without a code. The error of the upstream provider is passed on only if it is one
@@ -160,12 +172,16 @@ public final class UpstreamSignIn {
     return new Failure(error, "The sign-in failed at the identity provider: " + error);
   }
 
-  /// The user of the ID token of the response of the token request, verified against the nonce of the redemption, with
-  /// the code generated for the client, or the failure if the ID token is invalid
+  /// The user of the ID token of the response of the token request, verified by the provider of the redemption against
+  /// its nonce, with the code generated for the client, or the failure if the ID token is invalid
   private Mono<Outcome> outcome(String tokenResponse, Redeeming redeeming) {
     UUID authorization = redeeming.authorization();
-    return upstream.verifyWithNonce(tokenResponse, redeeming.nonce())
-        .map(Authorizations::user)
+    Upstream upstream = upstream(redeeming.upstream());
+    // A provider removed from the configuration while the code was redeemed
+    if (upstream == null)
+      return Mono.just(new Outcome(authorization, null, new Failure("server_error", "The identity provider is unknown")));
+    return upstream.client().verifyWithNonce(tokenResponse, redeeming.nonce())
+        .map(claims -> Authorizations.user(upstream, claims))
         .map(user -> {
           if (user.subject() == null)
             return new Outcome(authorization, null, null);

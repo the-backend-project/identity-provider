@@ -27,6 +27,7 @@ import com.github.thxmasj.backend.identityprovider.Replies.Redirect;
 import com.github.thxmasj.backend.identityprovider.Replies.Reply;
 import com.github.thxmasj.backend.identityprovider.Scopes;
 import com.github.thxmasj.backend.identityprovider.Tokens;
+import com.github.thxmasj.backend.identityprovider.Upstream;
 import java.net.URI;
 import tools.jackson.databind.JsonNode;
 import java.time.Duration;
@@ -34,6 +35,7 @@ import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -49,8 +51,10 @@ import java.util.function.Supplier;
 /// before they reach the entities of the identity provider, e.g. without client authentication, are not stored.
 final class Endpoints {
 
-  /// The cookie holding the secret of a sign-in with the upstream provider, by the authorization it is for
+  /// The cookie holding the secret of a sign-in with an upstream provider, by the authorization it is for
   static final String cookiePrefix = "idp_authorization_";
+  /// The path of the callback of the only upstream provider, and the start of those of several
+  private static final String callbackPath = "/callback";
   /// How long a user has to sign in with the upstream provider
   private static final Duration signInLifetime = Duration.ofMinutes(10);
   /// The headers keeping a response out of caches, RFC 6749 section 5.1
@@ -64,32 +68,52 @@ final class Endpoints {
   /// The DPoP proofs of the token requests and of the requests with access tokens bound by DPoP, made for URLs of the
   /// issuer
   private final DPoPProofs proofs;
-  private final OpenIdConnectClient upstream;
+  private final List<Upstream> upstreams;
   private final String metadata;
   /// The BCrypt hashes of the secrets of the imported clients, by client id
   private final Map<String, String> importedSecretHashes;
 
-  /// @param keys     the signing keys, or null for an inbox only giving its entity types
-  /// @param upstream the client of the provider users sign in with, or null if users can't sign in. It is discovered
-  ///                 here, if it isn't already, as the response to an authorization request is created at once with the
-  ///                 URL of the provider, so it blocks until the provider has answered, or fails if it can't be used.
-  ///                 Serving discovers it before, waiting for a provider that is starting, see
-  ///                 [OpenIdConnectClient#discover(Duration)].
-  Endpoints(Keys keys, OpenIdConnectClient upstream, Map<String, String> importedSecretHashes) {
+  /// @param keys      the signing keys, or null for an inbox only giving its entity types
+  /// @param upstreams the providers users sign in with, none if users can't sign in. They are discovered here, if they
+  ///                  aren't already, as the response to an authorization request is created at once with the URL of
+  ///                  the provider, so this blocks until each provider has answered, or fails if one can't be used.
+  ///                  Serving discovers them before, waiting for a provider that is starting, see
+  ///                  [OpenIdConnectClient#discover(Duration)].
+  Endpoints(Keys keys, List<Upstream> upstreams, Map<String, String> importedSecretHashes) {
     this.keys = keys;
     this.assertions = keys != null ? new ClientAssertions(keys.issuer(), keys.clock()) : null;
     this.proofs = keys != null ? new DPoPProofs(keys.issuer(), keys.clock()) : null;
-    this.upstream = upstream;
-    if (upstream != null && keys != null)
-      upstream.discover()
-          .onErrorMap(e -> new IllegalStateException("The upstream provider of UPSTREAM_ISSUER can't be used: " + e.getMessage(), e))
-          .block();
-    this.metadata = keys != null ? metadata(keys, upstream != null) : null;
+    this.upstreams = List.copyOf(upstreams);
+    if (keys != null)
+      for (Upstream upstream : upstreams)
+        upstream.client().discover()
+            .onErrorMap(e -> new IllegalStateException("The upstream provider " + (upstream.id() != null ? upstream.id() + " " : "") + "can't be used: " + e.getMessage(), e))
+            .block();
+    this.metadata = keys != null ? metadata(keys, !upstreams.isEmpty()) : null;
     this.importedSecretHashes = Map.copyOf(importedSecretHashes);
   }
 
-  OpenIdConnectClient upstream() {
-    return upstream;
+  List<Upstream> upstreams() {
+    return upstreams;
+  }
+
+  /// The path of the callback of an upstream provider, where it redirects users back to: `/callback/<id>`, or
+  /// `/callback` for the only one, whose id is null
+  static String callbackPath(String upstream) {
+    return upstream != null ? callbackPath + "/" + upstream : callbackPath;
+  }
+
+  /// The upstream provider whose callback the path is, if it is one
+  Optional<Upstream> callbackUpstream(String path) {
+    return upstreams.stream().filter(upstream -> callbackPath(upstream.id()).equals(path)).findFirst();
+  }
+
+  /// The upstream provider of the id, null for the only one
+  private Upstream upstream(String id) {
+    return upstreams.stream()
+        .filter(upstream -> Objects.equals(upstream.id(), id))
+        .findFirst()
+        .orElseThrow(() -> new IllegalStateException("No upstream provider " + id));
   }
 
   /// The response of a request answered at once, or null for a request for the entities of the identity provider. It
@@ -99,7 +123,9 @@ final class Endpoints {
   /// endpoint.
   HttpResponse<byte[]> immediate(HttpRequest<byte[]> request) {
     String path = request.uri().getPath();
-    if (upstream != null) {
+    if (!upstreams.isEmpty()) {
+      if (callbackUpstream(path).isPresent())
+        return request.method() == Method.GET ? callbackRefusal(request) : methodNotAllowed("GET");
       switch (path) {
         case "/.well-known/openid-configuration" -> {
           return get(request, () -> response(200, "OK", "application/json", metadata));
@@ -108,10 +134,14 @@ final class Endpoints {
           if (request.method() != Method.GET)
             return methodNotAllowed("GET");
           // A request without a valid client id and redirect URI can't be redirected to the client
-          return Inbox.authorizationRequest(request).isInvalid() ? errorPage("The sign-in request is invalid or has already been used") : null;
-        }
-        case "/callback" -> {
-          return request.method() == Method.GET ? callbackRefusal(request) : methodNotAllowed("GET");
+          Validated<Authorizations.Request> parsed = Inbox.authorizationRequest(request, upstreams);
+          if (parsed.isInvalid())
+            return errorPage("The sign-in request is invalid or has already been used");
+          // A request which hasn't chosen one of several providers, and has no error to tell the client, is answered
+          // with the page to choose one on, which sends it again with the provider chosen
+          if (parsed.validValue().error() == null && parsed.validValue().upstream() == null && upstreams.size() > 1)
+            return chooser(request);
+          return null;
         }
         case "/userinfo" -> {
           return request.method() == Method.GET ? withoutToken(request) : methodNotAllowed("GET");
@@ -431,24 +461,28 @@ final class Endpoints {
   // Signing users in
 
   /// The authorization endpoint of RFC 6749 section 3.1. The state machine checks the request, and the user is
-  /// redirected to the upstream provider to sign in, or back to the client with an error. The secret of the sign-in
-  /// with the upstream provider is generated here and kept in a cookie, which binds it to the browser the user started
-  /// it in, and which the event log masks.
+  /// redirected to the upstream provider chosen to sign in, or back to the client with an error. The secret of the
+  /// sign-in with the upstream provider is generated here and kept in a cookie, which binds it to the browser the user
+  /// started it in, and which the event log masks. The cookie is sent to the callback of the provider chosen only, so a
+  /// user returning to the callback of another provider, e.g. by an attacker mixing up the providers, has no secret and
+  /// is refused.
   HttpResponse<byte[]> authorizationResponse(TransitionContext<Reply> c) {
     HttpResponse<byte[]> response = Inbox.reply(c);
     return switch (response.statusCode()) {
       case 200 -> {
-        String authorization = DataType.objectMapper.readTree(response.body()).get("authorization").asString();
+        JsonNode started = DataType.objectMapper.readTree(response.body());
+        String authorization = started.get("authorization").asString();
+        Upstream upstream = upstream(started.has("upstream") ? started.get("upstream").asString() : null);
         String secret = Secrets.generate();
         // The upstream provider is discovered by the constructor, before any request, and its discovery is kept, so the
         // URL is there at once, on this thread, whatever the timing
-        URI url = upstream.authorizationUrl(authorization, secret).toFuture().getNow(null);
+        URI url = upstream.client().authorizationUrl(authorization, secret).toFuture().getNow(null);
         if (url == null)
           throw new IllegalStateException("The upstream provider is not discovered");
         var headers = Headers.builder()
             .add(noCache)
             .add("Location", url.toString())
-            .add("Set-Cookie", cookie(authorization, secret, signInLifetime))
+            .add("Set-Cookie", cookie(authorization, secret, signInLifetime, callbackPath(upstream.id())))
             .build();
         yield new HttpResponse<>(302, "Found", headers, null);
       }
@@ -477,11 +511,12 @@ final class Endpoints {
     return null;
   }
 
-  /// The return of the user from the upstream provider
-  static Validated<Authorizations.Callback> callback(HttpRequest<byte[]> request) {
+  /// The return of the user from the upstream provider of the callback
+  Validated<Authorizations.Callback> callback(HttpRequest<byte[]> request) {
     Map<String, String> query = query(request);
     String authorization = query.get("state");
     return valid(new Authorizations.Callback(
+        callbackUpstream(request.uri().getPath()).orElseThrow().id(),
         UUID.fromString(authorization),
         query.get("code"),
         query.get("error"),
@@ -493,10 +528,10 @@ final class Endpoints {
   HttpResponse<byte[]> callbackResponse(TransitionContext<Reply> c) {
     HttpResponse<byte[]> response = Inbox.reply(c);
     HttpResponse<byte[]> answer = response.statusCode() == 302 ? redirect(response) : errorPage(response);
-    String authorization = c.log().oneIfExists(HttpInbox.RequestAccepted)
-        .map(accepted -> query(accepted.t1()).get("state"))
+    HttpRequest<byte[]> callback = c.log().oneIfExists(HttpInbox.RequestAccepted)
+        .map(accepted -> accepted.t1())
         .orElseThrow(() -> new IllegalStateException("The callback of the response is not in the session"));
-    return withHeader(answer, "Set-Cookie", cookie(authorization, "", Duration.ZERO));
+    return withHeader(answer, "Set-Cookie", cookie(query(callback).get("state"), "", Duration.ZERO, callback.uri().getPath()));
   }
 
   private static Map<String, String> query(HttpRequest<byte[]> request) {
@@ -598,12 +633,54 @@ final class Endpoints {
     return new HttpResponse<>(400, "Bad Request", headers, ("Sign-in failed: " + description + "\n").getBytes(UTF_8));
   }
 
-  /// The cookie with the secret of a sign-in, only sent to the callback. It is sent with the redirect from the
-  /// upstream provider, which is a top-level navigation, with SameSite=Lax.
-  private String cookie(String authorization, String secret, Duration maxAge) {
+  /// The cookie with the secret of a sign-in, only sent to the callback of the upstream provider chosen. It is sent
+  /// with the redirect from the upstream provider, which is a top-level navigation, with SameSite=Lax.
+  private String cookie(String authorization, String secret, Duration maxAge, String path) {
     return cookiePrefix + authorization + "=" + secret
-        + "; Path=/callback; Max-Age=" + maxAge.toSeconds() + "; HttpOnly; SameSite=Lax"
+        + "; Path=" + path + "; Max-Age=" + maxAge.toSeconds() + "; HttpOnly; SameSite=Lax"
         + ("https".equals(keys.issuer().getScheme()) ? "; Secure" : "");
+  }
+
+  /// The page on which a user chooses one of several upstream providers to sign in with, with a button for each, which
+  /// sends the authorization request again with the provider as `idp_hint`. It is not stored, as the request is not
+  /// yet one of a provider, and it may not be framed by other sites, so that a user can't be tricked into choosing.
+  private HttpResponse<byte[]> chooser(HttpRequest<byte[]> request) {
+    String query = request.uri().getRawQuery();
+    var buttons = new StringBuilder();
+    for (Upstream upstream : upstreams) {
+      String href = keys.issuer() + "/authorize?" + query + "&idp_hint=" + upstream.id();
+      buttons.append("<li><a href=\"").append(html(href)).append("\">").append(html(upstream.name())).append("</a></li>\n");
+    }
+    String page = """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Sign in</title>
+        <style>
+        body { font-family: system-ui, sans-serif; max-width: 24rem; margin: 4rem auto; padding: 0 1rem; }
+        ul { list-style: none; padding: 0; }
+        a { display: block; margin: 0.5rem 0; padding: 0.75rem 1rem; border: 1px solid #888; border-radius: 0.5rem; color: inherit; text-decoration: none; text-align: center; }
+        a:hover, a:focus { background: #eee; }
+        </style>
+        </head>
+        <body>
+        <h1>Sign in with</h1>
+        <ul>
+        %s</ul>
+        </body>
+        </html>
+        """.formatted(buttons);
+    var headers = noCache.plus("Content-Type", "text/html;charset=UTF-8")
+        .with("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+        .with("X-Frame-Options", "DENY");
+    return new HttpResponse<>(200, "OK", headers, page.getBytes(UTF_8));
+  }
+
+  /// The text escaped for HTML, in an element or a quoted attribute
+  private static String html(String text) {
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;");
   }
 
   private static HttpResponse<byte[]> methodNotAllowed(String allowed) {

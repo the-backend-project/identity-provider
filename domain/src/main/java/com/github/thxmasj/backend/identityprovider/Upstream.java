@@ -1,0 +1,49 @@
+package com.github.thxmasj.backend.identityprovider;
+
+import com.github.thxmasj.backend.http.inbox.OpenIdConnectClient;
+import java.util.regex.Pattern;
+
+/// An upstream OpenID Connect provider users sign in with.
+///
+/// The `sub` of a user is the provider's id and the `sub` at the provider, `<id>|<sub>`, so that the subjects are
+/// unique across the providers, as two providers may give the same `sub` to different users. A provider which keeps
+/// the subjects gives its users the `sub` at the provider as it is, as the only provider of an identity provider did
+/// before it had several, so that its users keep their subjects. At most one provider may keep them.
+///
+/// @param id            the id of the provider, which users choose it by and which is part of the subjects of its users,
+///                      or null for the only provider of an identity provider configured with a single one, which keeps
+///                      the subjects
+/// @param name          the name of the provider shown to users, e.g. on the buttons they choose it with
+/// @param client        the client of the provider, which creates the authorization URL and the token request and
+///                      verifies the ID token
+/// @param keepsSubjects whether the users of the provider get the `sub` at the provider as it is
+public record Upstream(String id, String name, OpenIdConnectClient client, boolean keepsSubjects) {
+
+  private static final Pattern idPattern = Pattern.compile("[a-z0-9]{1,30}");
+
+  public Upstream {
+    if (id != null && !isValidId(id))
+      throw new IllegalArgumentException("An upstream provider's id must be 1 to 30 lowercase letters and digits");
+    if (id == null && !keepsSubjects)
+      throw new IllegalArgumentException("An upstream provider without an id keeps the subjects");
+  }
+
+  /// The upstream provider of an identity provider configured with a single one, which keeps the subjects
+  public static Upstream only(OpenIdConnectClient client) {
+    return new Upstream(null, null, client, true);
+  }
+
+  /// Whether the id is one an upstream provider can have: 1 to 30 lowercase letters and digits, so that it can be part
+  /// of the names of environment variables and of the path of its callback as it is
+  public static boolean isValidId(String id) {
+    return id != null && idPattern.matcher(id).matches();
+  }
+
+  /// The `sub` of a user of the provider
+  ///
+  /// @param upstreamSubject the `sub` of the user at the provider
+  public String subject(String upstreamSubject) {
+    return keepsSubjects ? upstreamSubject : id + "|" + upstreamSubject;
+  }
+
+}

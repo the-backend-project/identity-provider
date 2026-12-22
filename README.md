@@ -4,9 +4,9 @@ An OAuth 2.0 authorization server for the
 [client credentials grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.4) and the
 [authorization code grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.1), and an
 [OpenID Connect](https://openid.net/specs/openid-connect-core-1_0.html) provider for web apps to sign users in with.
-Users sign in with an upstream OpenID Connect provider, e.g. Microsoft Entra ID, so they keep their single sign-on and
-no passwords are kept here. Clients get access tokens to call other services with, and the services verify the tokens
-with the identity provider's public keys, e.g. with the
+Users sign in with an upstream OpenID Connect provider, e.g. Microsoft Entra ID, or choose one of several, e.g.
+Microsoft or Google, so they keep their single sign-on and no passwords are kept here. Clients get access tokens to
+call other services with, and the services verify the tokens with the identity provider's public keys, e.g. with the
 [`bearerToken` authorizer](https://the-backend-project.github.io/backend/http/#access-tokens) of the HTTP inbox.
 
 It is built on the libraries of [the backend project](https://the-backend-project.github.io/backend/): the state
