@@ -23,7 +23,6 @@ import com.github.thxmasj.backend.identityprovider.Clients.Registration;
 import com.github.thxmasj.backend.identityprovider.Replies.Redirect;
 import com.github.thxmasj.backend.identityprovider.Replies.Reply;
 import com.nimbusds.jwt.JWTClaimsSet;
-import java.text.ParseException;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -347,19 +346,21 @@ public interface Authorizations {
   EventType<Void, Void> SignInUnanswerable = EventType.of("Sign-in unanswerable", UUID.fromString("2a7e4c1b-8f3d-4e95-b6a2-0d9c5f7e1b34"));
 
   /// The user of the claims of the upstream ID token. The upstream provider's code and tokens never enter the event
-  /// log, only these claims.
+  /// log, only these claims. A claim of an unexpected type doesn't fail the sign-in: an `email` or `name` that isn't a
+  /// string is left out, and `email_verified` is true only as the boolean `true` or the string `"true"`, which some
+  /// providers, such as Apple, send.
   static User user(JWTClaimsSet claims) {
-    try {
-      return new User(
-          claims.getSubject(),
-          claims.getStringClaim("email"),
-          claims.getBooleanClaim("email_verified"),
-          claims.getStringClaim("name"),
-          claims.getClaim("auth_time") instanceof Number authTime ? authTime.longValue() : null
-      );
-    } catch (ParseException e) {
-      throw new IllegalStateException("The upstream ID token has an invalid claim: " + e.getMessage(), e);
-    }
+    return new User(
+        claims.getSubject(),
+        claims.getClaim("email") instanceof String email ? email : null,
+        switch (claims.getClaim("email_verified")) {
+          case null -> null;
+          case Boolean verified -> verified;
+          case Object verified -> verified.equals("true");
+        },
+        claims.getClaim("name") instanceof String name ? name : null,
+        claims.getClaim("auth_time") instanceof Number authTime ? authTime.longValue() : null
+    );
   }
 
 }
