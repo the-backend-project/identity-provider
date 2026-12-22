@@ -1007,6 +1007,34 @@ public class IdentityProviderTest {
     assertThat(SignedJWT.parse(tokens.getAccessToken().getValue()).getJWTClaimsSet().getStringClaim("scope")).isEqualTo("openid email profile");
   }
 
+  /// Some upstream providers, such as Apple, send `email_verified` as a string. It is `true` only as `"true"`, and any
+  /// other value is `false` rather than failing the sign-in.
+  @Test
+  public void whenUpstreamSendsEmailVerifiedAsStringThenUserSignsIn() throws Exception {
+    String secret = registerWebApp("string-verified");
+    Map<Object, Boolean> expected = new LinkedHashMap<>();
+    expected.put("true", true);
+    expected.put("false", false);
+    expected.put("yes", false);
+    expected.put(1, false);
+    try {
+      for (var entry : expected.entrySet()) {
+        upstream.signInAs(new UpstreamStub.User("upstream-apple", "ada@example.com", "Ada Lovelace", entry.getKey()));
+
+        JsonNode tokens = json(redeem("string-verified", secret, signIn("string-verified", "openid email", null), null));
+
+        JWTClaimsSet idToken = SignedJWT.parse(tokens.get("id_token").asString()).getJWTClaimsSet();
+        assertThat(idToken.getBooleanClaim("email_verified")).as(entry.getKey().toString()).isEqualTo(entry.getValue());
+        assertThat(idToken.getStringClaim("email")).isEqualTo("ada@example.com");
+        JsonNode userInfo = json(userInfo(tokens.get("access_token").asString()));
+        assertThat(userInfo.get("email_verified").isBoolean()).isTrue();
+        assertThat(userInfo.get("email_verified").asBoolean()).as(entry.getKey().toString()).isEqualTo(entry.getValue());
+      }
+    } finally {
+      upstream.signInAs(new UpstreamStub.User("upstream-user-1", "ada@example.com", "Ada Lovelace"));
+    }
+  }
+
   @Test
   public void whenOnlyOpenidIsRequestedThenUserHasOnlySubject() throws Exception {
     String secret = registerWebApp("subject-only");

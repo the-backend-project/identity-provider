@@ -436,7 +436,9 @@ token is that of the client credentials grant, with the scopes granted, and is v
 
 The claims of the user are those of the upstream provider's ID token: `sub`, `email`, `email_verified` and `name`.
 The `sub` of the user is the `sub` at the upstream provider, and `email_verified` is `false` unless the upstream
-provider says otherwise. Microsoft Entra ID, for example, gives `email` only as an
+provider says otherwise, with the boolean `true` or the string `"true"`, as Apple, for example, may send it. A claim
+of an unexpected type doesn't fail the sign-in: an `email` or `name` that isn't a string is left out, and an
+`email_verified` that is neither is `false`. Microsoft Entra ID, for example, gives `email` only as an
 [optional claim](https://learn.microsoft.com/entra/identity-platform/optional-claims), and never `email_verified`.
 
 The identity provider is a confidential client of the upstream provider, with the redirect URI `<ISSUER>/callback`
