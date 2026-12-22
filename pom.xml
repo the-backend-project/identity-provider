@@ -20,11 +20,13 @@
   <version>0.1.0-SNAPSHOT</version>
   <packaging>pom</packaging>
 
-  <!-- The identity provider: its domain, and its processes, the API and the backoffice -->
+  <!-- The identity provider: its domain, and its processes, the API and the backoffice, and the drawing of the diagrams
+       of the docs -->
   <modules>
     <module>domain</module>
     <module>api</module>
     <module>backoffice</module>
+    <module>diagrams</module>
   </modules>
 
   <properties>
@@ -103,6 +105,11 @@
       <dependency>
         <groupId>com.github.thxmasj.backend</groupId>
         <artifactId>database-pgsql-vertx</artifactId>
+        <version>${backend.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.github.thxmasj.backend</groupId>
+        <artifactId>diagram</artifactId>
         <version>${backend.version}</version>
       </dependency>
       <dependency>
