@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  release:
+    types: [created]
+
+jobs:
+  # Publishes the image of each process to ghcr.io, as ghcr.io/the-backend-project/<artifact id>:<tag>, built from the
+  # release's version, so that a deployment, such as deploy-azure's, takes an image built here rather than building one.
+  # The images are built natively for linux/amd64 and without quick build mode (-Ob), one per job, as each takes 5 to 6½
+  # minutes. If one fails, re-run the failed jobs of the run, which build and push only their images.
+  images:
+    runs-on: ubuntu-latest
+    # Fails a hanging build rather than waiting for GitHub's limit of 6 hours
+    timeout-minutes: 30
+    # GITHUB_TOKEN reads the backend libraries from GitHub Packages, and pushes the images to ghcr.io
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ identity-provider-api, identity-provider-backoffice ]
+    env:
+      VERSION: ${{ github.event.release.tag_name }}
+      IMAGE: ${{ matrix.image }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      # Restores the Maven repository of the build on SQL Server of build.yml, which resolves most of what packaging the
+      # jars needs, and doesn't save one of its own
+      - name: Set up Maven
+        uses: the-backend-project/agents/.github/actions/set-up-maven@main
+        with:
+          build: mssql
+      # The modules depending on each other at the release version have no recorded checksums, so missing checksums are
+      # allowed, while mismatches still fail the build
+      - name: Build the jars
+        run: |
+          mvn -B versions:set -DnewVersion=$VERSION -DgenerateBackupPoms=false
+          mvn -B package -DskipTests -pl :$IMAGE -am \
+            -Daether.artifactResolver.postProcessor.trustedChecksums.failIfMissing=false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to ghcr.io
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # The labels link the package to this repository and show its version
+      - name: Build and push the image
+        run: |
+          image=ghcr.io/the-backend-project/$IMAGE:$VERSION
+          docker build --platform linux/amd64 -f ${IMAGE#identity-provider-}/Dockerfile -t "$image" \
+            --label org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY \
+            --label org.opencontainers.image.version=$VERSION .
+          docker push "$image"
+          # A deployment pins the image by its digest
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
+          echo "Published \`$image\` as \`$digest\`" | tee -a "$GITHUB_STEP_SUMMARY"

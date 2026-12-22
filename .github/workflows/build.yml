@@ -1,0 +1,118 @@
+# Builds and verifies a pull request, and main again once it is merged.
+#
+# Each build keeps the Maven repository it needs in a cache of its own, named after its database, which only a build that
+# succeeded on main saves, with the actions set-up-maven and save-maven-repository of the-backend-project/agents (see
+# "Maven in CI" in its README). The other jobs only restore the cache of the build on SQL Server.
+
+name: Build
+
+on:
+  pull_request:
+    branches: [ "main" ]
+  push:
+    branches: [ "main" ]
+
+# GITHUB_TOKEN reads the backend libraries from GitHub Packages
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  # Builds and runs the tests on each database, started as locally, with a random password for the administrator, and the
+  # tests logging in as roles that can't run commands
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [ mssql, pgsql-jdbc, pgsql-r2dbc, pgsql-vertx ]
+    env:
+      CONTAINER: ${{ matrix.database == 'mssql' && 'mssql' || 'postgres' }}
+    runs-on: ubuntu-latest
+    # Fails a hanging build, e.g. a database that doesn't start, rather than waiting for GitHub's limit of 6 hours
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Start test database
+        run: bin/start-$CONTAINER.sh
+      # Restores the Maven repository of the build, which a step after the build saves, and writes a settings.xml with
+      # the repository of GitHub Packages in pom.xml, whose credentials are the token of the job
+      - name: Set up Maven
+        uses: the-backend-project/agents/.github/actions/set-up-maven@main
+        with:
+          build: ${{ matrix.database }}
+      - name: Build and test
+        run: >-
+          mvn -B verify -Ddatabase=${{ matrix.database }}
+          -Daether.artifactResolver.postProcessor.trustedChecksums.failIfMissing=true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Only on main and after the build succeeded, and only when the poms changed, as a cache is never overwritten
+      - name: Save the Maven repository
+        uses: the-backend-project/agents/.github/actions/save-maven-repository@main
+      # The log of the database, e.g. of a failure of the tests that use it. It is shown while the container runs, as
+      # PostgreSQL's is removed when it stops.
+      - name: Show the database's log
+        if: failure()
+        run: docker logs $CONTAINER
+
+  # The native images of the identity provider and its backoffice, run with their database as in compose.yaml. They are
+  # built in quick build mode (-Ob), as this job only checks that they run, and for pull requests only. The native images
+  # take 5 to 6½ minutes to build.
+  images:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    # Fails a hanging run, e.g. a database that is never set up, rather than waiting for GitHub's limit of 6 hours
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      # Restores the Maven repository of the build on SQL Server, which resolves all that packaging the jars needs, and
+      # doesn't save one of its own
+      - name: Set up Maven
+        uses: the-backend-project/agents/.github/actions/set-up-maven@main
+        with:
+          build: mssql
+      - name: Build the jars
+        run: |
+          mvn -B package -DskipTests -pl :identity-provider-api,:identity-provider-backoffice -am \
+            -Daether.artifactResolver.postProcessor.trustedChecksums.failIfMissing=true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build the native images of the identity provider and its backoffice
+        run: docker compose build --build-arg NATIVE_IMAGE_OPTS="-Ob -H:+ReportExceptionStackTraces" migrate backoffice-migrate
+      - name: Run it with its database
+        run: |
+          export SIGNING_KEYS="$(docker run --rm identity-provider-api generate-key)"
+          docker compose up --detach --no-build
+      - name: Check that it issues tokens and registers clients
+        run: |
+          for i in $(seq 1 120); do curl -sf localhost:8080/health && break; sleep 1; done
+          token=$(curl -sf -u admin:A_local_bootstrap_secret_of_32_characters -d grant_type=client_credentials \
+            localhost:8080/token | jq -er .access_token)
+          secret=$(curl -sf -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+            -d '{"client_id": "ci", "scope": "a b"}' localhost:8080/clients | jq -er .client_secret)
+          curl -sf -u "ci:$secret" -d grant_type=client_credentials -d scope=a localhost:8080/token | jq -e '.scope == "a"'
+          curl -sf localhost:8080/.well-known/jwks.json | jq -e '.keys | length == 1'
+      # Without an upstream provider no user can sign in, and the identity provider publishes no OpenID Connect metadata
+      # for the backoffice to discover, which the session tells the user, and the files of the backoffice are served,
+      # which checks the reachability metadata of the backoffice
+      - name: Check that the backoffice starts signing in
+        run: |
+          for i in $(seq 1 120); do curl -sf localhost:8081/health && break; sleep 1; done
+          curl -sf localhost:8081/backoffice/static/htmx.min.js | grep -q htmx
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8081/backoffice/)" = 502
+          # A cookie of no session starts a sign-in in a new session, as no cookie does
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b backoffice_session=none localhost:8081/backoffice/)" = 502
+          docker compose logs --no-log-prefix backoffice > backoffice.log
+          grep -q 'Listening on port' backoffice.log
+          ! jq -Rce 'fromjson? | objects | select(.severity == "ERROR")' backoffice.log
+      # jq fails if no line is the event
+      - name: Check that it warns of a refused token request
+        run: |
+          curl -s -u ci:wrong -d grant_type=client_credentials localhost:8080/token | jq -e '.error == "invalid_client"'
+          docker compose logs --no-log-prefix api \
+            | jq -Rce 'fromjson? | objects | select(.eventType == "Token refused" and .severity == "WARNING")'
+      - name: Show the logs
+        if: always()
+        run: docker compose logs
