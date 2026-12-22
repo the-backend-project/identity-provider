@@ -1,0 +1,14 @@
+# Checks that the copies of the files shared by the repositories of the organization, the skills and the shared
+# conventions in AGENTS.md, are the same as in the-backend-project/agents, where they are changed.
+name: Check the shared files
+
+on:
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+jobs:
+  shared-files:
+    uses: the-backend-project/agents/.github/workflows/check-shared-files.yml@main
