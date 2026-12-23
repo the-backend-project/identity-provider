@@ -190,7 +190,8 @@ public final class UpstreamSignIn {
 
   /// The user of the ID token of the response of the token request, verified by the provider of the redemption against
   /// its nonce, with the code generated for the client, or the failure if the ID token is invalid, or its subject is
-  /// one of another provider, see [Upstream#isSubjectOfAnother(String, java.util.Collection)]
+  /// too long or one of another provider, see [Upstream#isSubjectTooLong(String)] and
+  /// [Upstream#isSubjectOfAnother(String, java.util.Collection)]
   private Mono<Outcome> outcome(String tokenResponse, Redeeming redeeming) {
     UUID authorization = redeeming.authorization();
     Upstream upstream = upstream(redeeming.upstream());
@@ -202,6 +203,10 @@ public final class UpstreamSignIn {
         .map(user -> {
           if (user.subject() == null)
             return new Outcome(authorization, null, null);
+          if (Upstream.isSubjectTooLong(user.subject())) {
+            System.err.println("Sign-in with the upstream provider refused for authorization " + authorization + ", as the subject is longer than " + Upstream.MaxSubjectLength + " characters");
+            return new Outcome(authorization, null, new Failure("server_error", "The user's subject at the identity provider is too long"));
+          }
           if (upstream.isSubjectOfAnother(user.subject(), upstreams.values())) {
             System.err.println("Sign-in with the upstream provider refused for authorization " + authorization + ", as the subject is one of another provider");
             return new Outcome(authorization, null, new Failure("access_denied", "The user's subject at the identity provider is one another identity provider gives its users"));

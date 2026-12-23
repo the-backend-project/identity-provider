@@ -120,6 +120,22 @@ public class SeveralUpstreamsTest {
     assertThat(parameters).containsEntry("error", "access_denied").containsEntry("state", "a-state").doesNotContainKey("code");
   }
 
+  /// A `sub` is 255 characters at most, which `<id>|` before the `sub` at the provider may make it longer than
+  @Test
+  public void whenTheSubjectIsTooLongThenTheUserIsNotSignedIn() throws Exception {
+    String secret = registerWebApp("long-sub-webapp");
+    alpha.signInAs(new UpstreamStub.User("s".repeat(249), "long@alpha.example.com", "Long"));
+    assertThat(signInAndRedeem("long-sub-webapp", secret, "alpha").getSubject()).hasSize(255);
+
+    alpha.signInAs(new UpstreamStub.User("s".repeat(250), "longer@alpha.example.com", "Longer"));
+    Landing landing = browse(authorizeUri("long-sub-webapp", "alpha"));
+
+    assertThat(landing.location()).as(() -> landing.page().body()).isNotNull();
+    Map<String, String> parameters = Form.parse(landing.location().getRawQuery().getBytes(UTF_8));
+    assertThat(parameters).containsEntry("error", "server_error").containsEntry("state", "a-state").doesNotContainKey("code");
+    assertThat(parameters.get("error_description")).contains("too long");
+  }
+
   /// Without `idp_hint`, the user chooses the provider on a page, whose buttons send the request again with the provider
   @Test
   public void whenNoUpstreamIsHintedThenTheUserChoosesOneOnAPage() throws Exception {

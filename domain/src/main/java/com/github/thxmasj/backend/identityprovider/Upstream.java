@@ -20,6 +20,9 @@ import java.util.regex.Pattern;
 /// @param keepsSubjects whether the users of the provider get the `sub` at the provider as it is
 public record Upstream(String id, String name, OpenIdConnectClient client, boolean keepsSubjects) {
 
+  /// The longest `sub`, OpenID Connect Core section 2
+  static final int MaxSubjectLength = 255;
+
   private static final Pattern idPattern = Pattern.compile("[a-z0-9]{1,30}");
 
   public Upstream {
@@ -40,11 +43,19 @@ public record Upstream(String id, String name, OpenIdConnectClient client, boole
     return id != null && idPattern.matcher(id).matches();
   }
 
-  /// The `sub` of a user of the provider
+  /// The `sub` of a user of the provider, which may be longer than a `sub` may be, see [#isSubjectTooLong(String)]
   ///
   /// @param upstreamSubject the `sub` of the user at the provider
   public String subject(String upstreamSubject) {
     return keepsSubjects ? upstreamSubject : id + "|" + upstreamSubject;
+  }
+
+  /// Whether the `sub` the provider gives a user is longer than the 255 characters a `sub` may be, OpenID Connect Core
+  /// section 2, as `<id>|` before the `sub` at the provider may make it. Such a user isn't signed in.
+  ///
+  /// @param subject the `sub` the provider gives the user, see [#subject(String)]
+  static boolean isSubjectTooLong(String subject) {
+    return subject.length() > MaxSubjectLength;
   }
 
   /// Whether the `sub` the provider gives a user is one another of the providers gives its users, `<id>|<sub>`, which

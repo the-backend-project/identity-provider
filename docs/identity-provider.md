@@ -473,7 +473,9 @@ goes straight to it, as before.
 The `sub` of a user is the provider's id and the `sub` at the provider, `<id>|<sub>`, e.g. `google|1098…`, so that the
 subjects are unique across the providers, as two providers may give the same `sub` to different users. A user who signs
 in with another provider is another user, with another `sub` (see [Gaps](#gaps)). The ids are therefore permanent:
-the users of a provider whose id changes get new subjects. One provider may keep the `sub` at the provider as it is,
+the users of a provider whose id changes get new subjects. A `sub` may be 255 characters at most (OpenID Connect Core
+section 2), so a user whose `<id>|<sub>` is longer isn't signed in, and the web app is told `server_error`: with an
+upstream provider whose subjects are long, choose a short id. One provider may keep the `sub` at the provider as it is,
 with `UPSTREAM_<ID>_KEEP_SUBJECTS=true`, so that an identity provider of a single provider of `UPSTREAM_ISSUER` can add
 others and keep the subjects of its users. A user to whom it gives a `sub` starting with the id of another provider and
 `|`, the subject of a user of that provider, isn't signed in, and the web app is told `access_denied`: an Auth0 tenant,
