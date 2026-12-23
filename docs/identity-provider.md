@@ -464,8 +464,8 @@ With `UPSTREAMS`, users choose one of several upstream providers to sign in with
 callback and the subjects of its users, and a name shown to users (see [Configuration](#configuration)).
 
 A web app chooses the provider with `idp_hint`, e.g. `idp_hint=google`, so that it can show buttons of its own. An
-`idp_hint` which isn't the id of one of the providers is told the web app as `invalid_request`, also with a single
-provider of `UPSTREAM_ISSUER`, which has no id. Without `idp_hint`, a user of several providers is shown a page with a
+`idp_hint` which isn't the id of one of the providers is told the web app as `invalid_request`. A single provider of
+`UPSTREAM_ISSUER` has no id, and ignores `idp_hint`, as before there could be several. Without `idp_hint`, a user of several providers is shown a page with a
 button for each, which sends the request again with the provider's `idp_hint`. The page is answered at once, and not
 stored, as the request isn't yet one of a provider, and other sites may not frame it. With a single provider, the user
 goes straight to it, as before.
@@ -475,11 +475,15 @@ subjects are unique across the providers, as two providers may give the same `su
 in with another provider is another user, with another `sub` (see [Gaps](#gaps)). The ids are therefore permanent:
 the users of a provider whose id changes get new subjects. One provider may keep the `sub` at the provider as it is,
 with `UPSTREAM_<ID>_KEEP_SUBJECTS=true`, so that an identity provider of a single provider of `UPSTREAM_ISSUER` can add
-others and keep the subjects of its users. Its subjects must then not start with the id of another provider and `|`,
-as those of an Auth0 tenant, e.g. `auth0|…`, would beside a provider with the id `auth0`.
+others and keep the subjects of its users. A user to whom it gives a `sub` starting with the id of another provider and
+`|`, the subject of a user of that provider, isn't signed in, and the web app is told `access_denied`: an Auth0 tenant,
+for one, gives its users subjects such as `apple|…` and `auth0|…`, which beside providers with the ids `apple` or
+`auth0` would be two users with the same `sub`. Choose ids which aren't the start of its subjects.
 
-Each provider redirects users to a callback of its own, `/callback/<id>`, and the cookie of a sign-in is sent to the
-callback of the provider chosen only. A user brought back to the callback of another provider, e.g. by an attacker
+Each provider redirects users to a callback of its own, `/callback/<id>`, and the cookie of a sign-in is named after
+the provider chosen, `idp_authorization_<id>_<authorization>`, and sent to its callback only. The callback of a
+provider reads only the cookie named after it, so a sign-in started with one provider can't be completed at the
+callback of another, even with a cookie the browser sends to both. A user brought back to the callback of another provider, e.g. by an attacker
 mixing up the providers to get a code redeemed at the wrong one, is refused, as at the callback of a sign-in started in
 another browser.
 
@@ -638,7 +642,7 @@ The identity provider is configured by environment variables:
 | `UPSTREAM_<ID>_ISSUER`, `UPSTREAM_<ID>_CLIENT_ID`, `UPSTREAM_<ID>_CLIENT_SECRET` | Required for each id of `UPSTREAMS`, in upper case, e.g. `UPSTREAM_GOOGLE_ISSUER` for `google`: as `UPSTREAM_ISSUER`, `UPSTREAM_CLIENT_ID` and `UPSTREAM_CLIENT_SECRET`, with the redirect URI `<ISSUER>/callback/<id>`, e.g. `https://idp.example.com/callback/google`. |
 | `UPSTREAM_<ID>_SCOPE` | As `UPSTREAM_SCOPE`. Default `openid email profile`. |
 | `UPSTREAM_<ID>_NAME` | The name of the provider shown to users, e.g. `Google`. Default the id. |
-| `UPSTREAM_<ID>_KEEP_SUBJECTS` | `true` for the users of the provider to get the `sub` at the provider as it is, rather than `<id>\|<sub>`, as with `UPSTREAM_ISSUER`. For one provider at most. Default `false`. |
+| `UPSTREAM_<ID>_KEEP_SUBJECTS` | `true` for the users of the provider to get the `sub` at the provider as it is, rather than `<id>\|<sub>`, as with `UPSTREAM_ISSUER`, except a `sub` starting with the id of another provider and `\|`, whose user isn't signed in. For one provider at most. Default `false`. |
 | `UPSTREAM_TIMEOUT_SECONDS` | How long startup waits for each upstream provider to be discovered. Default 120. |
 | `PORT` | Default 8080. |
 | `DATABASE` | `mssql` or `pgsql`. Default `mssql`. |

@@ -51,7 +51,8 @@ import java.util.function.Supplier;
 /// before they reach the entities of the identity provider, e.g. without client authentication, are not stored.
 final class Endpoints {
 
-  /// The cookie holding the secret of a sign-in with an upstream provider, by the authorization it is for
+  /// The start of the name of the cookie holding the secret of a sign-in with an upstream provider, see
+  /// [#cookieName(String, String)]
   static final String cookiePrefix = "idp_authorization_";
   /// The path of the callback of the only upstream provider, and the start of those of several
   private static final String callbackPath = "/callback";
@@ -125,7 +126,7 @@ final class Endpoints {
     String path = request.uri().getPath();
     if (!upstreams.isEmpty()) {
       if (callbackUpstream(path).isPresent())
-        return request.method() == Method.GET ? callbackRefusal(request) : methodNotAllowed("GET");
+        return request.method() == Method.GET ? callbackRefusal(request, callbackUpstream(path).get().id()) : methodNotAllowed("GET");
       switch (path) {
         case "/.well-known/openid-configuration" -> {
           return get(request, () -> response(200, "OK", "application/json", metadata));
@@ -463,9 +464,9 @@ final class Endpoints {
   /// The authorization endpoint of RFC 6749 section 3.1. The state machine checks the request, and the user is
   /// redirected to the upstream provider chosen to sign in, or back to the client with an error. The secret of the
   /// sign-in with the upstream provider is generated here and kept in a cookie, which binds it to the browser the user
-  /// started it in, and which the event log masks. The cookie is sent to the callback of the provider chosen only, so a
-  /// user returning to the callback of another provider, e.g. by an attacker mixing up the providers, has no secret and
-  /// is refused.
+  /// started it in, and which the event log masks. The cookie is named after the provider chosen, and is sent to its
+  /// callback only, so a user returning to the callback of another provider, e.g. by an attacker mixing up the
+  /// providers, has no secret there and is refused, whatever cookies the browser sends.
   HttpResponse<byte[]> authorizationResponse(TransitionContext<Reply> c) {
     HttpResponse<byte[]> response = Inbox.reply(c);
     return switch (response.statusCode()) {
@@ -482,7 +483,7 @@ final class Endpoints {
         var headers = Headers.builder()
             .add(noCache)
             .add("Location", url.toString())
-            .add("Set-Cookie", cookie(authorization, secret, signInLifetime, callbackPath(upstream.id())))
+            .add("Set-Cookie", cookie(cookieName(upstream.id(), authorization), secret, signInLifetime, callbackPath(upstream.id())))
             .build();
         yield new HttpResponse<>(302, "Found", headers, null);
       }
@@ -492,8 +493,10 @@ final class Endpoints {
   }
 
   /// The refusal of a return from the upstream provider which isn't to an authorization, or is in another browser than
-  /// the sign-in was started in, or null
-  private static HttpResponse<byte[]> callbackRefusal(HttpRequest<byte[]> request) {
+  /// the sign-in was started in, or to the callback of another provider than the sign-in was started with, or null
+  ///
+  /// @param upstream the id of the upstream provider of the callback, or null for the only one
+  private static HttpResponse<byte[]> callbackRefusal(HttpRequest<byte[]> request, String upstream) {
     Map<String, String> query;
     try {
       query = query(request);
@@ -506,7 +509,7 @@ final class Endpoints {
     } catch (IllegalArgumentException e) {
       return errorPage("The response of the identity provider is invalid");
     }
-    if (Cookies.value(request, cookiePrefix + authorization) == null)
+    if (Cookies.value(request, cookieName(upstream, authorization)) == null)
       return errorPage("The sign-in has expired, or was started in another browser. Please sign in again.");
     return null;
   }
@@ -515,12 +518,13 @@ final class Endpoints {
   Validated<Authorizations.Callback> callback(HttpRequest<byte[]> request) {
     Map<String, String> query = query(request);
     String authorization = query.get("state");
+    String upstream = callbackUpstream(request.uri().getPath()).orElseThrow().id();
     return valid(new Authorizations.Callback(
-        callbackUpstream(request.uri().getPath()).orElseThrow().id(),
+        upstream,
         UUID.fromString(authorization),
         query.get("code"),
         query.get("error"),
-        Cookies.value(request, cookiePrefix + authorization)
+        Cookies.value(request, cookieName(upstream, authorization))
     ));
   }
 
@@ -531,7 +535,8 @@ final class Endpoints {
     HttpRequest<byte[]> callback = c.log().oneIfExists(HttpInbox.RequestAccepted)
         .map(accepted -> accepted.t1())
         .orElseThrow(() -> new IllegalStateException("The callback of the response is not in the session"));
-    return withHeader(answer, "Set-Cookie", cookie(query(callback).get("state"), "", Duration.ZERO, callback.uri().getPath()));
+    String upstream = callbackUpstream(callback.uri().getPath()).orElseThrow().id();
+    return withHeader(answer, "Set-Cookie", cookie(cookieName(upstream, query(callback).get("state")), "", Duration.ZERO, callback.uri().getPath()));
   }
 
   private static Map<String, String> query(HttpRequest<byte[]> request) {
@@ -633,10 +638,18 @@ final class Endpoints {
     return new HttpResponse<>(400, "Bad Request", headers, ("Sign-in failed: " + description + "\n").getBytes(UTF_8));
   }
 
+  /// The name of the cookie with the secret of a sign-in with an upstream provider: `idp_authorization_<id>_<authorization>`,
+  /// or `idp_authorization_<authorization>` for the only provider, whose id is null, as before there could be several.
+  /// The callback of a provider reads only the cookie named after it, so a sign-in started with one provider can't be
+  /// completed at the callback of another, even by a cookie the browser sends to both, such as one of `Path=/callback`.
+  static String cookieName(String upstream, String authorization) {
+    return cookiePrefix + (upstream != null ? upstream + "_" : "") + authorization;
+  }
+
   /// The cookie with the secret of a sign-in, only sent to the callback of the upstream provider chosen. It is sent
   /// with the redirect from the upstream provider, which is a top-level navigation, with SameSite=Lax.
-  private String cookie(String authorization, String secret, Duration maxAge, String path) {
-    return cookiePrefix + authorization + "=" + secret
+  private String cookie(String name, String secret, Duration maxAge, String path) {
+    return name + "=" + secret
         + "; Path=" + path + "; Max-Age=" + maxAge.toSeconds() + "; HttpOnly; SameSite=Lax"
         + ("https".equals(keys.issuer().getScheme()) ? "; Secure" : "");
   }

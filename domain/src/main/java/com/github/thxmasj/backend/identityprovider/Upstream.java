@@ -1,6 +1,7 @@
 package com.github.thxmasj.backend.identityprovider;
 
 import com.github.thxmasj.backend.http.inbox.OpenIdConnectClient;
+import java.util.Collection;
 import java.util.regex.Pattern;
 
 /// An upstream OpenID Connect provider users sign in with.
@@ -44,6 +45,17 @@ public record Upstream(String id, String name, OpenIdConnectClient client, boole
   /// @param upstreamSubject the `sub` of the user at the provider
   public String subject(String upstreamSubject) {
     return keepsSubjects ? upstreamSubject : id + "|" + upstreamSubject;
+  }
+
+  /// Whether the `sub` the provider gives a user is one another of the providers gives its users, `<id>|<sub>`, which
+  /// only a provider keeping the subjects can give, e.g. an Auth0 tenant's `apple|…` beside a provider with the id
+  /// `apple`. Such a user isn't signed in, so that two users never get the same subject.
+  ///
+  /// @param subject   the `sub` the provider gives the user, see [#subject(String)]
+  /// @param upstreams all the upstream providers
+  boolean isSubjectOfAnother(String subject, Collection<Upstream> upstreams) {
+    return keepsSubjects && upstreams.stream()
+        .anyMatch(other -> other.id() != null && !other.id().equals(id) && subject.startsWith(other.id() + "|"));
   }
 
 }

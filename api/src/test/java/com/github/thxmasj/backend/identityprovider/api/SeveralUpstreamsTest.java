@@ -107,6 +107,19 @@ public class SeveralUpstreamsTest {
     assertThat(atBeta.getStringClaim("name")).isEqualTo("Ada at Beta");
   }
 
+  /// A provider which keeps the subjects can't give a user the subject of a user of another provider, `<id>|<sub>`
+  @Test
+  public void whenAKeptSubjectIsOneOfAnotherUpstreamThenTheUserIsNotSignedIn() throws Exception {
+    registerWebApp("colliding-webapp");
+    beta.signInAs(new UpstreamStub.User("alpha|same-sub", "mallory@beta.example.com", "Mallory"));
+
+    Landing landing = browse(authorizeUri("colliding-webapp", "beta"));
+
+    assertThat(landing.location()).as(() -> landing.page().body()).isNotNull();
+    Map<String, String> parameters = Form.parse(landing.location().getRawQuery().getBytes(UTF_8));
+    assertThat(parameters).containsEntry("error", "access_denied").containsEntry("state", "a-state").doesNotContainKey("code");
+  }
+
   /// Without `idp_hint`, the user chooses the provider on a page, whose buttons send the request again with the provider
   @Test
   public void whenNoUpstreamIsHintedThenTheUserChoosesOneOnAPage() throws Exception {
@@ -162,7 +175,7 @@ public class SeveralUpstreamsTest {
     var cookies = new CookieJar();
     var first = cookies.send(authorizeUri("mixed-up-webapp", "alpha"));
     assertThat(first.statusCode()).isEqualTo(302);
-    assertThat(first.headers().firstValue("Set-Cookie")).hasValueSatisfying(c -> assertThat(c).contains("Path=/callback/alpha;"));
+    assertThat(first.headers().firstValue("Set-Cookie")).hasValueSatisfying(c -> assertThat(c).startsWith(Endpoints.cookiePrefix + "alpha_").contains("Path=/callback/alpha;"));
     var atAlpha = send(HttpRequest.newBuilder(URI.create(first.headers().firstValue("Location").orElseThrow())).GET().build());
     URI callback = URI.create(atAlpha.headers().firstValue("Location").orElseThrow());
     assertThat(callback.getPath()).isEqualTo("/callback/alpha");
@@ -170,6 +183,33 @@ public class SeveralUpstreamsTest {
     int betaRedemptions = beta.tokenRequests.get();
 
     var response = cookies.send(URI.create(issuer + "/callback/beta?" + callback.getRawQuery()));
+
+    assertThat(response.statusCode()).isEqualTo(400);
+    assertThat(response.body()).contains("another browser");
+    assertThat(alpha.tokenRequests.get()).isEqualTo(alphaRedemptions);
+    assertThat(beta.tokenRequests.get()).isEqualTo(betaRedemptions);
+  }
+
+  /// The callback of a provider reads only the cookie named after it, so a sign-in started with another provider is
+  /// refused there even if the browser sends its cookie, as it does one set with `Path=/callback` before there were
+  /// several providers
+  @Test
+  public void whenTheCookieOfAnotherUpstreamIsSentToACallbackThenRefused() throws Exception {
+    registerWebApp("cookie-webapp");
+    var first = send(HttpRequest.newBuilder(authorizeUri("cookie-webapp", "alpha")).GET().build());
+    assertThat(first.statusCode()).isEqualTo(302);
+    String cookie = first.headers().firstValue("Set-Cookie").orElseThrow().split(";")[0];
+    String secret = cookie.substring(cookie.indexOf('=') + 1);
+    var atAlpha = send(HttpRequest.newBuilder(URI.create(first.headers().firstValue("Location").orElseThrow())).GET().build());
+    URI callback = URI.create(atAlpha.headers().firstValue("Location").orElseThrow());
+    String state = Form.parse(callback.getRawQuery().getBytes(UTF_8)).get("state");
+    int alphaRedemptions = alpha.tokenRequests.get();
+    int betaRedemptions = beta.tokenRequests.get();
+
+    var response = send(HttpRequest.newBuilder(URI.create(issuer + "/callback/beta?" + callback.getRawQuery()))
+        .header("Cookie", cookie + "; " + Endpoints.cookiePrefix + state + "=" + secret)
+        .GET()
+        .build());
 
     assertThat(response.statusCode()).isEqualTo(400);
     assertThat(response.body()).contains("another browser");

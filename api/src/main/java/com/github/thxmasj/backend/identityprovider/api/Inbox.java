@@ -249,7 +249,8 @@ public interface Inbox {
   /// told the client by a redirect with the error, once the client and the redirect URI are found valid.
   ///
   /// The upstream provider is the one `idp_hint` names, or the only one. A request naming none of the providers is told
-  /// the client as `invalid_request`. One naming none of several has no upstream provider, and is answered at once with
+  /// the client as `invalid_request`, except with the only provider of `UPSTREAM_ISSUER`, which has no id and ignores
+  /// `idp_hint`, as before there could be several. One naming none of several has no upstream provider, and is answered at once with
   /// a page to choose one on.
   static Validated<Authorizations.Request> authorizationRequest(HttpRequest<byte[]> request, List<Upstream> upstreams) {
     Map<String, String> query;
@@ -273,7 +274,10 @@ public interface Inbox {
     String method = query.get("code_challenge_method");
     String responseType = query.get("response_type");
     String prompt = query.get("prompt");
-    String hint = query.get("idp_hint");
+    // The only provider of UPSTREAM_ISSUER has no id, and there is nothing to choose, so idp_hint is ignored, as it was
+    // before there could be several providers
+    boolean ofIds = !(upstreams.size() == 1 && upstreams.getFirst().id() == null);
+    String hint = ofIds ? query.get("idp_hint") : null;
     String upstream = hint == null && upstreams.size() == 1 ? upstreams.getFirst().id() : null;
     boolean knownHint = hint != null && upstreams.stream().anyMatch(u -> hint.equals(u.id()));
     if (knownHint)

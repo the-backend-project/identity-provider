@@ -1207,13 +1207,17 @@ public class IdentityProviderTest {
     assertThat(response.body()).contains("another browser");
   }
 
-  /// The only provider, of `UPSTREAM_ISSUER`, has no id, so any `idp_hint` names none of the providers
+  /// The only provider, of `UPSTREAM_ISSUER`, has no id and ignores `idp_hint`, as before there could be several
   @Test
-  public void whenTheOnlyUpstreamIsHintedThenClientIsRedirectedWithInvalidRequest() throws Exception {
+  public void whenTheOnlyUpstreamIsHintedThenTheHintIsIgnored() throws Exception {
     registerWebApp("hinted");
     URI request = URI.create(authorizeUri("hinted", appRedirectUri.toString(), "openid", "s", null) + "&idp_hint=google");
 
-    assertRedirectedWithError(request, "invalid_request", "s");
+    var response = send(HttpRequest.newBuilder(request).GET().build());
+
+    assertThat(response.statusCode()).isEqualTo(302);
+    assertThat(response.headers().firstValue("Location")).hasValueSatisfying(l -> assertThat(l).startsWith(upstream.issuer()));
+    assertThat(response.headers().firstValue("Set-Cookie")).hasValueSatisfying(c -> assertThat(c).matches(Endpoints.cookiePrefix + "[0-9a-f-]{36}=.*").contains("Path=/callback;"));
   }
 
   /// The only provider has its callback at `/callback`, as before there could be several
