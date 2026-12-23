@@ -51,15 +51,22 @@ worktree doesn't have:
 ```sh
 git fetch <base>
 git log --oneline HEAD..<base>/main -- .agents/skills/release
+git diff --quiet HEAD <base>/main -- .agents/skills/release
 ```
 
-If it prints nothing, go on. Otherwise read the skill from `main`, with
+The skill is out of date only if the `git log` prints commits and the
+`git diff` exits with 1, as the skill on `main` differs from the worktree's.
+Otherwise go on. If it is, read the skill from `main`, with
 `git show <base>/main:.agents/skills/release/SKILL.md`, and follow that instead
 of this one from here on. Tell the user that the worktree is behind `main` and
 that you follow the skill from `main`. The release itself doesn't depend on the
-worktree: the workflow releases `main`. Compare with `HEAD..`, not with a
-diff, so that a branch that changes the skill itself isn't taken for one that is
-behind.
+worktree: the workflow releases `main`.
+
+Both are needed. The `git log` alone would take a branch whose own change to the
+skill was squash-merged for one that is behind, since the commit that landed on
+`main` isn't in the branch's history, although the skill is the same. The
+`git diff` alone would take a branch that changes the skill itself for one that
+is behind.
 
 Write the repository's name, the version and the other values into each command,
 as in `gh workflow run release.yml --repo the-backend-project/backend ...`, rather

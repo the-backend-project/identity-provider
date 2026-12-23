@@ -48,15 +48,22 @@ worktree doesn't have:
 ```sh
 git fetch <base>
 git log --oneline HEAD..<base>/main -- .agents/skills/fix
+git diff --quiet HEAD <base>/main -- .agents/skills/fix
 ```
 
-If it prints nothing, go on. Otherwise read the skill from `main`, with
+The skill is out of date only if the `git log` prints commits and the
+`git diff` exits with 1, as the skill on `main` differs from the worktree's.
+Otherwise go on. If it is, read the skill from `main`, with
 `git show <base>/main:.agents/skills/fix/SKILL.md`, and follow that instead
 of this one from here on. Tell the user that the worktree is behind `main` and
 that you follow the skill from `main`. Step 5 brings the branch onto `main`, unless
-it continues earlier work. Compare with `HEAD..`, not with a
-diff, so that a branch that changes the skill itself isn't taken for one that is
-behind.
+it continues earlier work.
+
+Both are needed. The `git log` alone would take a branch whose own change to the
+skill was squash-merged for one that is behind, since the commit that landed on
+`main` isn't in the branch's history, although the skill is the same. The
+`git diff` alone would take a branch that changes the skill itself for one that
+is behind.
 
 The user names the issue as GitHub writes references: `N` or `#N` for an issue
 of `<repo>`, `<other>#N` for one of the repository `the-backend-project/<other>`,
