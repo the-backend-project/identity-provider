@@ -39,6 +39,32 @@ variable (see step 4).
 - With less, the user works from a fork: skip steps 3 and 4 and say so. Branches
   are pushed to the fork (usually `origin`).
 
+**Follow the skill as it is on `main`.** The worktree the skill runs in may have
+been made on an older commit than `main`, as JetBrains Air makes it from whatever
+the main checkout had, so the skill loaded from it may be out of date. Before
+anything else, fetch `<base>` and look for changes to the skill on `main` that the
+worktree doesn't have:
+
+```sh
+git fetch <base>
+git log --oneline HEAD..<base>/main -- .agents/skills/fix
+git diff --quiet HEAD <base>/main -- .agents/skills/fix
+```
+
+The skill is out of date only if the `git log` prints commits and the
+`git diff` exits with 1, as the skill on `main` differs from the worktree's.
+Otherwise go on. If it is, read the skill from `main`, with
+`git show <base>/main:.agents/skills/fix/SKILL.md`, and follow that instead
+of this one from here on. Tell the user that the worktree is behind `main` and
+that you follow the skill from `main`. Step 5 brings the branch onto `main`, unless
+it continues earlier work.
+
+Both are needed. The `git log` alone would take a branch whose own change to the
+skill was squash-merged for one that is behind, since the commit that landed on
+`main` isn't in the branch's history, although the skill is the same. The
+`git diff` alone would take a branch that changes the skill itself for one that
+is behind.
+
 The user names the issue as GitHub writes references: `N` or `#N` for an issue
 of `<repo>`, `<other>#N` for one of the repository `the-backend-project/<other>`,
 `the-backend-project/<other>#N`, or the issue's URL. The repository it names,
@@ -418,8 +444,10 @@ repository has what they name, and skip them where it doesn't. The repository's
     with `.github/workflows/maven-deploy.yml`, decide before opening the pull
     request whether the change is breaking: whether a repository that uses the
     library has to change to take the release that brings it. It is if a public
-    type, method, module or artifact is renamed, changed or removed, a default or
-    a behaviour that callers rely on changed, or a convention that another
+    type, method, module or artifact is renamed, changed or removed, a type is
+    sealed or made final, a pom stops managing a version or a plugin that the
+    repositories that use it may rely on, a default or a behaviour that callers
+    rely on changed, or a convention that another
     repository relies on changed, where the repository documents such
     conventions, as `backend`'s `docs/deployment.md` does. The workflow that
     releases the library chooses the version by the label `breaking`, and
