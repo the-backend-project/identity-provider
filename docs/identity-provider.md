@@ -845,6 +845,4 @@ and a stub upstream provider.
   (delegation, with `act`). Actor tokens, impersonation without `act`, `may_act`, and other token types, e.g. ID tokens,
   refresh tokens or the tokens of other issuers, are not supported. Only the client in the `aud` of a token may
   exchange it, and only for the targets registered with it, which can't be changed, as clients can't.
-- A registration racing another with the same resource, and losing, is refused, but leaves its client id taken, as the
-  client id is claimed before the resource.
 - The image is only run on SQL Server. On PostgreSQL the identity provider is only tested on the JVM.

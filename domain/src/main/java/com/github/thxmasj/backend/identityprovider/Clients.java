@@ -403,7 +403,7 @@ public interface Clients {
 
   /// Claims the resource of a registration, in the id entity of its client id. The resource was free when it was
   /// checked, so it is only taken here by a registration of the same resource at the same time, which leaves the client
-  /// id taken.
+  /// id taken (see the-backend-project/identity-provider#27).
   private static TransitionModel<Tuple2<RegistrationRequest, EntityId>, Void> resourceClaimed() {
     return onEvent(ResourceClaimRequested).to(States.Accepted)
         .assembleInput()
