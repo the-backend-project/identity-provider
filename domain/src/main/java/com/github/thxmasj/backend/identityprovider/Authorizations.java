@@ -148,6 +148,14 @@ public interface Authorizations {
       UUID.fromString("89b7566c-0f9b-4133-8560-7a34508e55ee"),
       DataType.json(Failure.class)
   );
+  /// The request started, looked up by the sign-in of the user returning to the callback of an upstream provider, which
+  /// is completed only at the callback of the provider the request chose
+  EventType.NotStored<Void, Started> AuthorizationLookedUp = EventType.notStored(
+      "Authorization looked up",
+      UUID.fromString("7ad9635c-3c2a-48c5-b783-e0cc4d664adb"),
+      DataType.none(),
+      DataType.json(Started.class)
+  );
   EventType<Redemption, Granted> CodeRedeemed = EventType.of(
       "Code redeemed",
       UUID.fromString("f1566478-42a9-4a09-8f10-3e4319826bad"),
@@ -197,6 +205,7 @@ public interface Authorizations {
                 )
         ),
         States.Authenticating, List.of(
+            onEvent(AuthorizationLookedUp).toSelf().assemble((_, log) -> log.one(AuthorizationStarted)).output(d -> d),
             onEvent(UserAuthenticated).to(States.CodeIssued)
                 .assemble(c -> tuple(authenticated(c.input(), c.timestamp().toEpochSecond()), c.log().one(AuthorizationStarted), c.entityId(), c.input().code()))
                 .trigger(CodeClaimed).with(d -> d.t1().codeHash()).on(Codes).identifiedBy(d -> newEntityId(d.t3()))

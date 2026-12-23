@@ -108,7 +108,7 @@ publishes at a `jwks_uri`. Imported clients authenticate with `client_secret_bas
 | `Client registration` | A registration request: accepted, creating a client, or rejected because the client id is taken. |
 | `Token request` | A token request, of either grant: the tokens issued, or why they were refused. Its entity id is the `jti` of the access token. The UserInfo endpoint reads the claims of the user from the token request of the access token. A token request of a client authenticating with a client assertion claims the client id and `jti` of the assertion as an id event of `CredentialIds`, so that the assertion can be used once, and one with a [DPoP proof](#dpop) the thumbprint of its key and its `jti`, so that the proof can be used once. |
 | `Authorization` | An authorization request of a web app: the user who signed in and the code issued, or why it was refused or failed. Found by the hash of its code, which is an id event of `Codes`. |
-| `Upstream sign-in` | The user returning from an upstream provider, which redeems the code at the provider of the callback and passes the user on to the authorization: the redemption requested, with the provider and the nonce of the sign-in, and the user signed in or the failure passed on. The `Authorization` records the provider chosen too. |
+| `Upstream sign-in` | The user returning from an upstream provider, which looks up the authorization, refusing a callback of another provider than it chose, redeems the code at the provider of the callback and passes the user on to the authorization: the redemption requested, with the provider and the nonce of the sign-in, and the user signed in or the failure passed on. The `Authorization` records the provider chosen too. |
 | `UpstreamTokenRequest` | The request redeeming the code of the upstream provider, an at-most-once [outbox](https://the-backend-project.github.io/backend/outbox/) request, as a code can be redeemed only once. Its code and PKCE verifier, the client secret of the identity provider and the tokens of its response are [masked](https://the-backend-project.github.io/backend/http/#masking-in-an-outbox). |
 | `Answers` | The answer to a request answered at once, e.g. the health check, the public keys, the metadata, or a request without the access token it needs. An entity of the session only, which is not stored. |
 
@@ -478,14 +478,20 @@ with `UPSTREAM_<ID>_KEEP_SUBJECTS=true`, so that an identity provider of a singl
 others and keep the subjects of its users. A user to whom it gives a `sub` starting with the id of another provider and
 `|`, the subject of a user of that provider, isn't signed in, and the web app is told `access_denied`: an Auth0 tenant,
 for one, gives its users subjects such as `apple|…` and `auth0|…`, which beside providers with the ids `apple` or
-`auth0` would be two users with the same `sub`. Choose ids which aren't the start of its subjects.
+`auth0` would be two users with the same `sub`. That refuses the sign-ins from when the other provider is added, but a
+user who signed in as `apple|abc` before still has that subject in the web apps, which the user `abc` of `apple` would
+then get too, as the identity provider keeps no list of its users. So choose ids which have never been the start of
+the subjects it gave. The identity provider warns about this when it starts with a provider keeping the subjects beside
+others.
 
-Each provider redirects users to a callback of its own, `/callback/<id>`, and the cookie of a sign-in is named after
-the provider chosen, `idp_authorization_<id>_<authorization>`, and sent to its callback only. The callback of a
-provider reads only the cookie named after it, so a sign-in started with one provider can't be completed at the
-callback of another, even with a cookie the browser sends to both. A user brought back to the callback of another provider, e.g. by an attacker
-mixing up the providers to get a code redeemed at the wrong one, is refused, as at the callback of a sign-in started in
-another browser.
+Each provider redirects users to a callback of its own, `/callback/<id>`. A user brought back to the callback of
+another provider than the sign-in was started with, e.g. by an attacker mixing up the providers to get a code redeemed
+at the wrong one, is refused, and the code isn't redeemed. The cookie of a sign-in is named after the provider chosen,
+`idp_authorization_<id>_<authorization>`, and sent to its callback only, and the callback of a provider reads only the
+cookie named after it, so such a user is refused as at the callback of a sign-in started in another browser, even if
+the browser sends the cookie there. And the `Upstream sign-in` of a callback looks up the provider the authorization
+chose, before it redeems the code, and refuses one of another provider, even with a cookie planted in the browser
+under the name of the other provider's.
 
 ## Backoffice
 

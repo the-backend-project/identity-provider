@@ -26,6 +26,7 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /// An OAuth 2.0 authorization server for the client credentials grant, and an OpenID Connect provider for the
 /// authorization code flow, built with the HTTP inbox and the state machine. Clients are registered by other clients,
@@ -68,6 +69,7 @@ public final class IdentityProvider {
         HttpServer.Listening server;
         try {
           List<Upstream> upstreams = upstreams(config);
+          keptSubjectsWarning(config.upstreams()).ifPresent(System.err::println);
           for (int i = 0; i < upstreams.size(); i++)
             discover(upstreams.get(i), config.upstreams().get(i), config.upstreamTimeout());
           inbox = inbox(config, keys, upstreams);
@@ -147,6 +149,20 @@ public final class IdentityProvider {
   /// [#discover(Upstream, Config.Upstream, Duration)]
   static List<Upstream> upstreams(Config config) {
     return config.upstreams().stream().map(upstream -> upstream(upstream, config.issuer())).toList();
+  }
+
+  /// The warning, if a provider keeps the subjects beside others, that the ids of the others must never have started
+  /// the subjects it gave. A user who signed in as `apple|abc` before the provider `apple` was added keeps that subject,
+  /// which the user `abc` of `apple` now gets too: the provider keeping the subjects refuses only the sign-ins from then
+  /// on with such a subject, as the identity provider keeps no list of its users.
+  static Optional<String> keptSubjectsWarning(List<Config.Upstream> upstreams) {
+    Optional<Config.Upstream> keeping = upstreams.stream().filter(Config.Upstream::keepsSubjects).findFirst();
+    List<String> others = upstreams.stream().filter(u -> !u.keepsSubjects()).map(u -> u.id() + "|").toList();
+    if (keeping.isEmpty() || others.isEmpty())
+      return Optional.empty();
+    return Optional.of("Warning: the upstream provider " + keeping.get().id() + " keeps the subjects of its users, which must never"
+        + " have started with " + String.join(", ", others) + " or a user who signed in with it before shares the subject"
+        + " of a user of the other provider. See " + keeping.get().variable("KEEP_SUBJECTS") + " in the docs.");
   }
 
   /// The upstream provider of the configuration, with its client

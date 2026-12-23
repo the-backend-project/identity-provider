@@ -263,6 +263,20 @@ public class ConfigTest {
       ))).hasMessageContaining("UPSTREAM_TIMEOUT_SECONDS");
   }
 
+  /// A provider keeping the subjects beside others is warned about, as subjects it gave before may start with their ids
+  @Test
+  public void whenAnUpstreamKeepsTheSubjectsBesideOthersThenItIsWarnedAbout() {
+    URI issuer = URI.create("https://login.example.com");
+    var auth0 = new Config.Upstream("auth0", "Auth0", issuer, "c", "s", "openid", true);
+    var apple = new Config.Upstream("apple", "Apple", issuer, "c", "s", "openid", false);
+    var google = new Config.Upstream("google", "Google", issuer, "c", "s", "openid", false);
+
+    assertThat(IdentityProvider.keptSubjectsWarning(List.of(auth0, apple, google))).hasValueSatisfying(warning -> assertThat(warning)
+        .contains("auth0").contains("apple|, google|").contains("UPSTREAM_AUTH0_KEEP_SUBJECTS"));
+    assertThat(IdentityProvider.keptSubjectsWarning(List.of(apple, google))).isEmpty();
+    assertThat(IdentityProvider.keptSubjectsWarning(List.of(new Config.Upstream(null, null, issuer, "c", "s", "openid", true)))).isEmpty();
+  }
+
   @Test
   public void whenServingThenIssuerAndSigningKeysAreRequired() {
     var env = env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p");

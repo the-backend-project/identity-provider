@@ -1062,7 +1062,8 @@ public class IdentityProviderTest {
   }
 
   /// The code of the upstream provider is redeemed once by a sign-in. A callback sent again, with the same code and the
-  /// same cookie, redeems it again, which the upstream provider refuses, and gets no second code.
+  /// same cookie, is refused without redeeming it again, as the authorization no longer waits for the user, and gets no
+  /// second code.
   @Test
   public void whenCallbackIsSentAgainThenItIsRefused() throws Exception {
     registerWebApp("replayed");
@@ -1072,7 +1073,7 @@ public class IdentityProviderTest {
     HttpResponse<String> again = send(lastCallback);
     assertThat(again.statusCode()).as(again.body()).isEqualTo(400);
     assertThat(again.headers().firstValue("Location")).isEmpty();
-    assertThat(upstream.tokenRequests.get()).isEqualTo(before + 2);
+    assertThat(upstream.tokenRequests.get()).isEqualTo(before + 1);
   }
 
   @Test

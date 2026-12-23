@@ -10,6 +10,7 @@ import static com.github.thxmasj.backend.core.TransitionModelBuilder.WithEvent.o
 import static com.github.thxmasj.backend.core.Tuples.tuple;
 import static com.github.thxmasj.backend.http.inbox.HttpInbox.Request;
 import static com.github.thxmasj.backend.identityprovider.Authorizations.Authorization;
+import static com.github.thxmasj.backend.identityprovider.Authorizations.AuthorizationLookedUp;
 import static com.github.thxmasj.backend.identityprovider.Authorizations.CallbackReceived;
 import static com.github.thxmasj.backend.identityprovider.Authorizations.SignInPassedOn;
 import static com.github.thxmasj.backend.identityprovider.Authorizations.SignInUnanswerable;
@@ -47,13 +48,16 @@ import com.github.thxmasj.backend.identityprovider.Replies.Reply;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Function;
 import reactor.core.publisher.Mono;
 
 /// The sign-ins with the upstream providers at their callbacks, an entity type of their own, `Upstream sign-in`, with an
 /// entity for each return of a user from an upstream provider. The code is redeemed at the provider of the callback,
-/// and the user gets the subject that provider gives its users, see [Upstream#subject(String)].
+/// and the user gets the subject that provider gives its users, see [Upstream#subject(String)]. The authorization is
+/// looked up first, and a user returning to the callback of another provider than it chose, or to an authorization
+/// which no longer waits for the user, is refused without redeeming the code.
 ///
 /// A code can be redeemed only once, so it is redeemed by an at-most-once outbox request, which is sent once the
 /// redemption is stored, and whose response the outbox tells the sign-in, in the session of the callback. A transition
@@ -118,20 +122,32 @@ public final class UpstreamSignIn {
         Begin, List.of(
             onEvent(CallbackReceived).to(States.Redeeming)
                 .assembleInput()
-                .when(callback -> callback.upstreamError() != null || callback.upstreamCode() == null).then(
-                    passOn(UpstreamSignInFailed, UserAuthenticationFailed, Outcome::failure),
-                    callback -> new Outcome(callback.authorization(), null, upstreamFailure(callback.upstreamError()))
+                // The authorization, which only the provider it chose signs the user in for, whatever cookies reach the
+                // callback of another. isRejected() marks a rejected lookup, of an authorization which is unknown or no
+                // longer waits for the user, as handled.
+                .trigger(AuthorizationLookedUp).on(Authorization).identifiedBy(callback -> entityId(callback.authorization()))
+                .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(unanswerable(), _ -> null)
+                .when(d -> !Objects.equals(d.t1().upstream(), d.t2().accepted().event().getUnmarshalledData().upstream())).then(
+                    unanswerable(),
+                    d -> {
+                      System.err.println("Sign-in refused for authorization " + d.t1().authorization() + ", as the user returned to the callback of another upstream provider than it chose");
+                      return null;
+                    }
                 )
-                .when(callback -> !OpenIdConnectClient.isSecret(callback.secret())).then(
+                .when(d -> d.t1().upstreamError() != null || d.t1().upstreamCode() == null).then(
                     passOn(UpstreamSignInFailed, UserAuthenticationFailed, Outcome::failure),
-                    callback -> new Outcome(callback.authorization(), null, new Failure("server_error", "The sign-in has expired, or was started in another browser"))
+                    d -> new Outcome(d.t1().authorization(), null, upstreamFailure(d.t1().upstreamError()))
+                )
+                .when(d -> !OpenIdConnectClient.isSecret(d.t1().secret())).then(
+                    passOn(UpstreamSignInFailed, UserAuthenticationFailed, Outcome::failure),
+                    d -> new Outcome(d.t1().authorization(), null, new Failure("server_error", "The sign-in has expired, or was started in another browser"))
                 )
                 .otherwise(
                     onEvent(UpstreamCodeRedemptionRequested).to(States.Redeeming)
                         .assemble(c -> tuple(new Redemption(upstream(c.input().upstream()), c.input().upstreamCode(), c.input().secret()), DispatchContext.of(c), c.input()))
                         .trigger(tokenRequests.requestDispatched()).withReactive(d -> tokenRequests.input(d.t2(), d.t1())).on(tokenRequests.outbox()).identifiedBy(newEntityId())
                         .output(d -> d.t1().t3()).masked(Redeeming::stored),
-                    UpstreamSignIn::redeeming
+                    d -> redeeming(d.t1())
                 )
         ),
         States.Redeeming, List.of(

@@ -217,6 +217,33 @@ public class SeveralUpstreamsTest {
     assertThat(beta.tokenRequests.get()).isEqualTo(betaRedemptions);
   }
 
+  /// The authorization is signed in only by the provider it chose: one started with `alpha` isn't signed in by a user of
+  /// `beta`, even if the cookie of `beta`'s callback for it was planted in the browser, e.g. by a sibling site, and the
+  /// code is redeemed at no provider
+  @Test
+  public void whenASignInOfAnotherUpstreamReachesTheAuthorizationThenTheUserIsNotSignedIn() throws Exception {
+    registerWebApp("planted-webapp");
+    beta.signInAs(new UpstreamStub.User("planted", "eve@beta.example.com", "Eve"));
+    var startedWithAlpha = send(HttpRequest.newBuilder(authorizeUri("planted-webapp", "alpha")).GET().build());
+    String authorization = Form.parse(URI.create(startedWithAlpha.headers().firstValue("Location").orElseThrow()).getRawQuery().getBytes(UTF_8)).get("state");
+    // A sign-in of the attacker's own with beta, whose code and secret are brought to the authorization
+    var startedWithBeta = send(HttpRequest.newBuilder(authorizeUri("planted-webapp", "beta")).GET().build());
+    String cookie = startedWithBeta.headers().firstValue("Set-Cookie").orElseThrow().split(";")[0];
+    String secret = cookie.substring(cookie.indexOf('=') + 1);
+    var atBeta = send(HttpRequest.newBuilder(URI.create(startedWithBeta.headers().firstValue("Location").orElseThrow())).GET().build());
+    String code = Form.parse(URI.create(atBeta.headers().firstValue("Location").orElseThrow()).getRawQuery().getBytes(UTF_8)).get("code");
+    int betaRedemptions = beta.tokenRequests.get();
+
+    var response = send(HttpRequest.newBuilder(URI.create(issuer + "/callback/beta?state=" + authorization + "&code=" + URLEncoder.encode(code, UTF_8)))
+        .header("Cookie", Endpoints.cookieName("beta", authorization) + "=" + secret)
+        .GET()
+        .build());
+
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
+    assertThat(response.body()).startsWith("Sign-in failed");
+    assertThat(beta.tokenRequests.get()).isEqualTo(betaRedemptions);
+  }
+
   /// With several providers, each has its callback at `/callback/<id>`, and there is no `/callback` of the only one
   @Test
   public void whenSeveralUpstreamsAreConfiguredThenOnlyTheirCallbacksAreServed() throws Exception {
