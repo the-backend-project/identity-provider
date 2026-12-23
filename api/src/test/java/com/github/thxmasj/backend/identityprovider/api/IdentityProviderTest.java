@@ -137,11 +137,12 @@ public class IdentityProviderTest {
       port = socket.getLocalPort();
     }
     issuer = URI.create("http://localhost:" + port);
-    var upstreamConfig = new Config.Upstream(URI.create(upstream.issuer()), UpstreamStub.clientId, UpstreamStub.clientSecret, "openid email profile", Duration.ofSeconds(10));
+    // The only provider, of UPSTREAM_ISSUER, as configured before there could be several
+    var upstreamConfig = new Config.Upstream(null, null, URI.create(upstream.issuer()), UpstreamStub.clientId, UpstreamStub.clientSecret, "openid email profile", true);
     inbox = Inbox.inbox(
         tokenLifetime,
         new Keys(Keys.generate(), issuer, null, Clock.systemUTC()),
-        IdentityProvider.upstream(upstreamConfig, issuer),
+        List.of(IdentityProvider.upstream(upstreamConfig, issuer)),
         importedClients.stream().collect(java.util.stream.Collectors.toMap(ImportedClient::clientId, ImportedClient::secretHash)),
         new JdkHttpClient()
     );
@@ -1061,7 +1062,8 @@ public class IdentityProviderTest {
   }
 
   /// The code of the upstream provider is redeemed once by a sign-in. A callback sent again, with the same code and the
-  /// same cookie, redeems it again, which the upstream provider refuses, and gets no second code.
+  /// same cookie, is refused without redeeming it again, as the authorization no longer waits for the user, and gets no
+  /// second code.
   @Test
   public void whenCallbackIsSentAgainThenItIsRefused() throws Exception {
     registerWebApp("replayed");
@@ -1071,7 +1073,7 @@ public class IdentityProviderTest {
     HttpResponse<String> again = send(lastCallback);
     assertThat(again.statusCode()).as(again.body()).isEqualTo(400);
     assertThat(again.headers().firstValue("Location")).isEmpty();
-    assertThat(upstream.tokenRequests.get()).isEqualTo(before + 2);
+    assertThat(upstream.tokenRequests.get()).isEqualTo(before + 1);
   }
 
   @Test
@@ -1204,6 +1206,25 @@ public class IdentityProviderTest {
 
     assertThat(response.statusCode()).isEqualTo(400);
     assertThat(response.body()).contains("another browser");
+  }
+
+  /// The only provider, of `UPSTREAM_ISSUER`, has no id and ignores `idp_hint`, as before there could be several
+  @Test
+  public void whenTheOnlyUpstreamIsHintedThenTheHintIsIgnored() throws Exception {
+    registerWebApp("hinted");
+    URI request = URI.create(authorizeUri("hinted", appRedirectUri.toString(), "openid", "s", null) + "&idp_hint=google");
+
+    var response = send(HttpRequest.newBuilder(request).GET().build());
+
+    assertThat(response.statusCode()).isEqualTo(302);
+    assertThat(response.headers().firstValue("Location")).hasValueSatisfying(l -> assertThat(l).startsWith(upstream.issuer()));
+    assertThat(response.headers().firstValue("Set-Cookie")).hasValueSatisfying(c -> assertThat(c).matches(Endpoints.cookiePrefix + "[0-9a-f-]{36}=.*").contains("Path=/callback;"));
+  }
+
+  /// The only provider has its callback at `/callback`, as before there could be several
+  @Test
+  public void whenTheOnlyUpstreamIsConfiguredThenThereAreNoCallbacksOfSeveral() throws Exception {
+    assertThat(get("/callback/google?state=" + UUID.randomUUID()).statusCode()).isEqualTo(404);
   }
 
   @Test

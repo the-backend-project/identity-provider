@@ -17,6 +17,7 @@ import com.github.thxmasj.backend.http.inbox.OpenIdConnectClient;
 import com.github.thxmasj.backend.http.inbox.Secrets;
 import com.github.thxmasj.backend.http.outbox.JdkHttpClient;
 import com.github.thxmasj.backend.identityprovider.Clients;
+import com.github.thxmasj.backend.identityprovider.Upstream;
 import com.github.thxmasj.backend.identityprovider.api.Config.BootstrapClient;
 import com.github.thxmasj.backend.identityprovider.api.ImportedClients.ImportedClient;
 import java.net.URI;
@@ -25,10 +26,12 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /// An OAuth 2.0 authorization server for the client credentials grant, and an OpenID Connect provider for the
 /// authorization code flow, built with the HTTP inbox and the state machine. Clients are registered by other clients,
-/// and the first one is bootstrapped from the configuration. Users sign in with an upstream OpenID Connect provider.
+/// and the first one is bootstrapped from the configuration. Users sign in with one of the upstream OpenID Connect
+/// providers.
 ///
 /// Usage:
 ///
@@ -65,10 +68,11 @@ public final class IdentityProvider {
         HttpInbox inbox;
         HttpServer.Listening server;
         try {
-          OpenIdConnectClient upstream = config.upstream() != null ? upstream(config.upstream(), config.issuer()) : null;
-          if (upstream != null)
-            discover(upstream, config.upstream());
-          inbox = inbox(config, keys, upstream);
+          List<Upstream> upstreams = upstreams(config);
+          keptSubjectsWarning(config.upstreams()).ifPresent(System.err::println);
+          for (int i = 0; i < upstreams.size(); i++)
+            discover(upstreams.get(i), config.upstreams().get(i), config.upstreamTimeout());
+          inbox = inbox(config, keys, upstreams);
           stateMachine = stateMachine(config, inbox);
         } catch (RuntimeException e) {
           e.printStackTrace();
@@ -115,13 +119,13 @@ public final class IdentityProvider {
 
   /// The inbox of the identity provider, with the keys tokens are signed and verified with
   ///
-  /// @param upstream the client of the provider users sign in with, or null if users can't sign in
-  static HttpInbox inbox(Config config, Keys keys, OpenIdConnectClient upstream) {
+  /// @param upstreams the providers users sign in with, none if users can't sign in
+  static HttpInbox inbox(Config config, Keys keys, List<Upstream> upstreams) {
     var importedSecretHashes = config.clients().stream().collect(toMap(ImportedClient::clientId, ImportedClient::secretHash));
-    return Inbox.inbox(config.tokenLifetime(), keys, upstream, importedSecretHashes, new JdkHttpClient());
+    return Inbox.inbox(config.tokenLifetime(), keys, upstreams, importedSecretHashes, new JdkHttpClient());
   }
 
-  /// @param inbox the inbox of the identity provider, see [#inbox(Config, Keys, OpenIdConnectClient)]
+  /// @param inbox the inbox of the identity provider, see [#inbox(Config, Keys, List)]
   public static StateMachine stateMachine(Config config, HttpInbox inbox) {
     Database database = Database.named(config.database());
     return new StateMachine(
@@ -141,21 +145,40 @@ public final class IdentityProvider {
     return new Keys(config.signingKeys(), config.issuer(), config.audience(), clock);
   }
 
-  /// The client of the upstream provider, which is discovered before serving, see
-  /// [#discover(OpenIdConnectClient, Config.Upstream)]
-  static OpenIdConnectClient upstream(Config.Upstream upstream, URI issuer) {
-    return new OpenIdConnectClient(upstream.client(issuer));
+  /// The upstream providers of the configuration, with their clients, which are discovered before serving, see
+  /// [#discover(Upstream, Config.Upstream, Duration)]
+  static List<Upstream> upstreams(Config config) {
+    return config.upstreams().stream().map(upstream -> upstream(upstream, config.issuer())).toList();
   }
 
-  /// Discovers the upstream provider before serving, as the response to an authorization request is created at once
+  /// The warning, if a provider keeps the subjects beside others, that the ids of the others must never have started
+  /// the subjects it gave. A user who signed in as `apple|abc` before the provider `apple` was added keeps that subject,
+  /// which the user `abc` of `apple` now gets too: the provider keeping the subjects refuses only the sign-ins from then
+  /// on with such a subject, as the identity provider keeps no list of its users.
+  static Optional<String> keptSubjectsWarning(List<Config.Upstream> upstreams) {
+    Optional<Config.Upstream> keeping = upstreams.stream().filter(Config.Upstream::keepsSubjects).findFirst();
+    List<String> others = upstreams.stream().filter(u -> !u.keepsSubjects()).map(u -> u.id() + "|").toList();
+    if (keeping.isEmpty() || others.isEmpty())
+      return Optional.empty();
+    return Optional.of("Warning: the upstream provider " + keeping.get().id() + " keeps the subjects of its users, which must never"
+        + " have started with " + String.join(", ", others) + " or a user who signed in with it before shares the subject"
+        + " of a user of the other provider. See " + keeping.get().variable("KEEP_SUBJECTS") + " in the docs.");
+  }
+
+  /// The upstream provider of the configuration, with its client
+  static Upstream upstream(Config.Upstream upstream, URI issuer) {
+    return new Upstream(upstream.id(), upstream.name(), new OpenIdConnectClient(upstream.client(issuer)), upstream.keepsSubjects());
+  }
+
+  /// Discovers an upstream provider before serving, as the response to an authorization request is created at once
   /// with its URL. Waits for an upstream provider that is unavailable, as it may be starting itself, e.g. from zero
-  /// instances, until the timeout of the configuration, and fails at once if it is misconfigured.
-  private static void discover(OpenIdConnectClient client, Config.Upstream upstream) {
+  /// instances, until the timeout, and fails at once if it is misconfigured.
+  private static void discover(Upstream upstream, Config.Upstream config, Duration timeout) {
     long t0 = System.nanoTime();
-    client.discover(upstream.timeout())
-        .onErrorMap(e -> new IllegalStateException("The upstream provider of UPSTREAM_ISSUER can't be used: " + e.getMessage(), e))
+    upstream.client().discover(timeout)
+        .onErrorMap(e -> new IllegalStateException("The upstream provider of " + config.variable("ISSUER") + " can't be used: " + e.getMessage(), e))
         .block();
-    System.out.println("Discovered the upstream provider " + upstream.issuer() + " after " + Duration.ofNanos(System.nanoTime() - t0).toMillis() + " ms");
+    System.out.println("Discovered the upstream provider " + (config.id() != null ? config.id() + " " : "") + config.issuer() + " after " + Duration.ofNanos(System.nanoTime() - t0).toMillis() + " ms");
   }
 
   /// Serves the inbox, whose requests handle the credentials themselves, so it has no filter in front of it
