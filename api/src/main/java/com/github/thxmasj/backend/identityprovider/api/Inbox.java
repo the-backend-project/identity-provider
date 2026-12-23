@@ -26,7 +26,6 @@ import com.github.thxmasj.backend.transport.inbox.Authorizer;
 import com.github.thxmasj.backend.transport.inbox.RoutedRequest;
 import com.github.thxmasj.backend.http.inbox.HttpInbox;
 import com.github.thxmasj.backend.http.inbox.HttpInboxRequest;
-import com.github.thxmasj.backend.http.inbox.OpenIdConnectClient;
 import com.github.thxmasj.backend.http.inbox.ResponseEventType;
 import com.github.thxmasj.backend.http.outbox.HttpClient;
 import com.github.thxmasj.backend.http.outbox.JdkHttpClient;
@@ -36,6 +35,7 @@ import com.github.thxmasj.backend.identityprovider.Clients;
 import com.github.thxmasj.backend.identityprovider.Replies.Reply;
 import com.github.thxmasj.backend.identityprovider.Scopes;
 import com.github.thxmasj.backend.identityprovider.Tokens;
+import com.github.thxmasj.backend.identityprovider.Upstream;
 import com.github.thxmasj.backend.identityprovider.UpstreamSignIn;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -158,24 +158,25 @@ public interface Inbox {
         .build("RegistrationHttpRequest", UUID.fromString("f7a2c6e9-4d15-4b83-9e0a-1c5d8b3f6e24"));
   }
 
-  /// An authorization request of a user, `GET /authorize`, which redirects the user to the upstream provider with the
-  /// secret of the sign-in in a cookie, which the event log masks
+  /// An authorization request of a user, `GET /authorize`, which redirects the user to the upstream provider chosen
+  /// with the secret of the sign-in in a cookie, which the event log masks. One which hasn't chosen one of several
+  /// providers is answered at once with a page to choose one on, see [Endpoints#immediate(HttpRequest)].
   static HttpInboxRequest<Authorizations.Request> authorizationHttpRequest(Endpoints endpoints) {
     return HttpInboxRequest
         .matching(m -> m.method() == Method.GET && m.uri().getPath().equals("/authorize"))
-        .contentParser(Inbox::authorizationRequest)
+        .contentParser(m -> authorizationRequest(m, endpoints.upstreams()))
         .process(Authorizations.AuthorizationRequested, Authorizations.Authorization, r -> r.body(), newEntity())
         .response(ReplyCreated, endpoints::authorizationResponse)
         .build("AuthorizationHttpRequest", UUID.fromString("709a9c55-28ab-4aaf-83b6-b5755fc4c50b"));
   }
 
-  /// The user returning from the upstream provider, `GET /callback`, whose code is redeemed by an [UpstreamSignIn]. The
-  /// code of the upstream provider, the cookie and the redirect to the client with the code generated for it are
-  /// masked in the event log.
+  /// The user returning from an upstream provider to its callback, `GET /callback/<id>`, or `GET /callback` from the
+  /// only one, whose code is redeemed by an [UpstreamSignIn]. The code of the upstream provider, the cookie and the
+  /// redirect to the client with the code generated for it are masked in the event log.
   static HttpInboxRequest<Authorizations.Callback> callbackHttpRequest(Endpoints endpoints, EntityType upstreamSignIn) {
     return HttpInboxRequest
-        .matching(m -> m.method() == Method.GET && m.uri().getPath().equals("/callback"))
-        .contentParser(Endpoints::callback)
+        .matching(m -> m.method() == Method.GET && endpoints.callbackUpstream(m.uri().getPath()).isPresent())
+        .contentParser(endpoints::callback)
         .masking(Masking.queryParameters("code").andResponseHeaders("Location"))
         .process(Authorizations.CallbackReceived, upstreamSignIn, r -> r.body(), newEntity())
         .response(ReplyCreated, endpoints::callbackResponse)
@@ -211,18 +212,18 @@ public interface Inbox {
   /// The inbox of the identity provider for its entity types only, e.g. for a backoffice or a diagram. Its requests
   /// can't be served, as it has no keys.
   static HttpInbox inbox(Duration tokenLifetime) {
-    return inbox(tokenLifetime, new Endpoints(null, null, Map.of()), new JdkHttpClient(), true);
+    return inbox(tokenLifetime, new Endpoints(null, List.of(), Map.of()), new JdkHttpClient(), true);
   }
 
   /// The inbox of the identity provider, whose requests trigger events on the clients, the token requests, whose tokens
   /// live as long as the token lifetime, and the authorizations
   ///
   /// @param keys                 the keys tokens are signed and verified with
-  /// @param upstream             the client of the provider users sign in with, or null if users can't sign in
+  /// @param upstreams            the providers users sign in with, none if users can't sign in
   /// @param importedSecretHashes the BCrypt hashes of the secrets of the imported clients, by client id
-  /// @param forwarder            the HTTP client the token requests to the upstream provider are sent with
-  static HttpInbox inbox(Duration tokenLifetime, Keys keys, OpenIdConnectClient upstream, Map<String, String> importedSecretHashes, HttpClient forwarder) {
-    return inbox(tokenLifetime, new Endpoints(keys, upstream, importedSecretHashes), forwarder, upstream != null);
+  /// @param forwarder            the HTTP client the token requests to the upstream providers are sent with
+  static HttpInbox inbox(Duration tokenLifetime, Keys keys, List<Upstream> upstreams, Map<String, String> importedSecretHashes, HttpClient forwarder) {
+    return inbox(tokenLifetime, new Endpoints(keys, upstreams, importedSecretHashes), forwarder, !upstreams.isEmpty());
   }
 
   private static HttpInbox inbox(Duration tokenLifetime, Endpoints endpoints, HttpClient forwarder, boolean signIn) {
@@ -237,7 +238,7 @@ public interface Inbox {
     if (signIn)
       requests.addAll(List.of(
           authorizationHttpRequest(endpoints),
-          callbackHttpRequest(endpoints, new UpstreamSignIn(endpoints.upstream(), forwarder).entityType()),
+          callbackHttpRequest(endpoints, new UpstreamSignIn(endpoints.upstreams(), forwarder).entityType()),
           userInfoHttpRequest(tokenRequest, endpoints)
       ));
     return HttpInbox.of(requests);
@@ -246,7 +247,12 @@ public interface Inbox {
   /// An authorization request of RFC 6749 section 4.1.1 and OpenID Connect Core section 3.1.2.1. A request without a
   /// valid client id and redirect URI is invalid, as the client can't be told by a redirect. Other problems are
   /// told the client by a redirect with the error, once the client and the redirect URI are found valid.
-  static Validated<Authorizations.Request> authorizationRequest(HttpRequest<byte[]> request) {
+  ///
+  /// The upstream provider is the one `idp_hint` names, or the only one. A request naming none of the providers is told
+  /// the client as `invalid_request`, except with the only provider of `UPSTREAM_ISSUER`, which has no id and ignores
+  /// `idp_hint`, as before there could be several. One naming none of several has no upstream provider, and is answered at once with
+  /// a page to choose one on.
+  static Validated<Authorizations.Request> authorizationRequest(HttpRequest<byte[]> request, List<Upstream> upstreams) {
     Map<String, String> query;
     try {
       query = Form.parse(request.uri().getRawQuery());
@@ -268,6 +274,14 @@ public interface Inbox {
     String method = query.get("code_challenge_method");
     String responseType = query.get("response_type");
     String prompt = query.get("prompt");
+    // The only provider of UPSTREAM_ISSUER has no id, and there is nothing to choose, so idp_hint is ignored, as it was
+    // before there could be several providers
+    boolean ofIds = !(upstreams.size() == 1 && upstreams.getFirst().id() == null);
+    String hint = ofIds ? query.get("idp_hint") : null;
+    String upstream = hint == null && upstreams.size() == 1 ? upstreams.getFirst().id() : null;
+    boolean knownHint = hint != null && upstreams.stream().anyMatch(u -> hint.equals(u.id()));
+    if (knownHint)
+      upstream = hint;
     String[] error = null;
     if (query.get("state") != null && state == null)
       error = new String[] {"invalid_request", "state is too long"};
@@ -291,6 +305,8 @@ public interface Inbox {
       error = new String[] {"invalid_request", "code_challenge_method must be S256"};
     else if (challenge != null && !codeChallengePattern.matcher(challenge).matches())
       error = new String[] {"invalid_request", "code_challenge is invalid"};
+    else if (hint != null && !knownHint)
+      error = new String[] {"invalid_request", "idp_hint is not one of the identity providers"};
     // Without a session the user can't be signed in without interaction
     else if (prompt != null && List.of(prompt.split(" ")).contains("none"))
       error = new String[] {"login_required", "The user must sign in"};
@@ -302,7 +318,8 @@ public interface Inbox {
         error == null ? nonce : null,
         error == null ? challenge : null,
         error != null ? error[0] : null,
-        error != null ? error[1] : null
+        error != null ? error[1] : null,
+        error == null ? upstream : null
     ));
   }
 

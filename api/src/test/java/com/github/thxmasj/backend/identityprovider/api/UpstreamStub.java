@@ -38,7 +38,14 @@ final class UpstreamStub implements AutoCloseable {
   static final String clientId = "identity-provider";
   static final String clientSecret = "the-secret-of-the-identity-provider-upstream";
 
-  record User(String subject, String email, String name) {}
+  /// The user, with the `email_verified` of its ID token as the provider sends it, e.g. `true` or the string `"true"`
+  record User(String subject, String email, String name, Object emailVerified) {
+
+    User(String subject, String email, String name) {
+      this(subject, email, name, true);
+    }
+
+  }
 
   private record Pending(String redirectUri, String nonce, String challenge, User user) {}
 
@@ -168,7 +175,7 @@ final class UpstreamStub implements AutoCloseable {
         .claim("nonce", pending.nonce())
         .claim("auth_time", now.getEpochSecond())
         .claim("email", pending.user().email())
-        .claim("email_verified", true)
+        .claim("email_verified", pending.user().emailVerified())
         .claim("name", pending.user().name())
         .build();
     var jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(key.getKeyID()).build(), claims);

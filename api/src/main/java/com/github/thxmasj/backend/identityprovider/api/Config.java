@@ -7,8 +7,11 @@ import com.github.thxmasj.backend.identityprovider.Scopes;
 import com.github.thxmasj.backend.identityprovider.api.ImportedClients.ImportedClient;
 import java.net.URI;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.stream.Stream;
 
 /// All configuration is read from environment variables (12-factor III). Only settings with a sensible value in every
 /// deploy have defaults; credentials, keys and the location of the database never do.
@@ -25,7 +28,9 @@ import java.util.Map;
 /// @param audience        the `aud` of the access tokens, if any
 /// @param bootstrapClient a client registered at startup, which can register other clients
 /// @param clients         the clients imported at startup, with the BCrypt hashes of their secrets
-/// @param upstream        the OpenID Connect provider users sign in with, or null if users can't sign in
+/// @param upstreams       the OpenID Connect providers users sign in with, none if users can't sign in
+/// @param upstreamTimeout how long serving waits at startup for each upstream provider to be discovered, as it may be
+///                        starting itself, e.g. from zero instances
 public record Config(
     int port,
     String database,
@@ -37,7 +42,8 @@ public record Config(
     String audience,
     BootstrapClient bootstrapClient,
     List<ImportedClient> clients,
-    Upstream upstream
+    List<Upstream> upstreams,
+    Duration upstreamTimeout
 ) {
 
   /// The schema, unless `DATABASE_SCHEMA` gives another
@@ -45,21 +51,31 @@ public record Config(
 
   public record BootstrapClient(String id, String secret) {}
 
-  /// The upstream OpenID Connect provider users sign in with
+  /// How long serving waits for each upstream provider, unless `UPSTREAM_TIMEOUT_SECONDS` gives another
+  static final Duration DefaultUpstreamTimeout = Duration.ofSeconds(120);
+
+  /// An upstream OpenID Connect provider users sign in with: the only one, of `UPSTREAM_ISSUER` and the other
+  /// variables starting with `UPSTREAM_`, or one of those `UPSTREAMS` lists, of `UPSTREAM_<ID>_ISSUER` and the other
+  /// variables starting with `UPSTREAM_<ID>_`
   ///
-  /// @param issuer   the issuer of the upstream provider, at which its discovery document is found
-  /// @param clientId the client id of the identity provider at the upstream provider
-  /// @param scope    the scope requested from the upstream provider
-  /// @param timeout  how long serving waits at startup for the upstream provider to be discovered, as it may be
-  ///                 starting itself, e.g. from zero instances
-  public record Upstream(URI issuer, String clientId, String clientSecret, String scope, Duration timeout) {
+  /// @param id            the id of the provider, see [com.github.thxmasj.backend.identityprovider.Upstream#id()], or
+  ///                      null for the only one
+  /// @param name          the name of the provider shown to users, or null for the only one, which isn't shown
+  /// @param issuer        the issuer of the upstream provider, at which its discovery document is found
+  /// @param clientId      the client id of the identity provider at the upstream provider
+  /// @param scope         the scope requested from the upstream provider
+  /// @param keepsSubjects whether the users of the provider get its `sub` as it is, see
+  ///                      [com.github.thxmasj.backend.identityprovider.Upstream]
+  public record Upstream(String id, String name, URI issuer, String clientId, String clientSecret, String scope, boolean keepsSubjects) {
 
-    /// How long serving waits for the upstream provider, unless `UPSTREAM_TIMEOUT_SECONDS` gives another
-    static final Duration DefaultTimeout = Duration.ofSeconds(120);
-
-    /// The client of the upstream provider, whose redirect URI is the `/callback` of the identity provider
+    /// The client of the upstream provider, whose redirect URI is the callback of the provider at the identity provider
     OpenIdConnectClient.Config client(URI identityProviderIssuer) {
-      return new OpenIdConnectClient.Config(issuer, clientId, clientSecret, scope, URI.create(identityProviderIssuer + "/callback"));
+      return new OpenIdConnectClient.Config(issuer, clientId, clientSecret, scope, URI.create(identityProviderIssuer + Endpoints.callbackPath(id)));
+    }
+
+    /// The name of the environment variable of the provider of the suffix, e.g. `UPSTREAM_GOOGLE_ISSUER`
+    String variable(String suffix) {
+      return Config.variable(id, suffix);
     }
 
   }
@@ -84,36 +100,85 @@ public record Config(
         env.get("TOKEN_AUDIENCE"),
         bootstrapClient(env),
         importedClients(env),
-        upstream(env)
+        upstreams(env),
+        upstreamTimeout(env)
     );
   }
 
-  private static Upstream upstream(Map<String, String> env) {
-    String issuer = env.get("UPSTREAM_ISSUER");
-    String clientId = env.get("UPSTREAM_CLIENT_ID");
-    String secret = env.get("UPSTREAM_CLIENT_SECRET");
+  /// The upstream providers: those `UPSTREAMS` lists, the only one of `UPSTREAM_ISSUER`, or none
+  private static List<Upstream> upstreams(Map<String, String> env) {
+    String ids = env.get("UPSTREAMS");
+    boolean only = Stream.of("ISSUER", "CLIENT_ID", "CLIENT_SECRET", "SCOPE").anyMatch(suffix -> env.containsKey(variable(null, suffix)));
+    if (ids == null) {
+      Upstream upstream = upstream(env, null);
+      return upstream != null ? List.of(upstream) : List.of();
+    }
+    if (only)
+      throw new IllegalArgumentException("Environment variable UPSTREAMS can't be given with UPSTREAM_ISSUER, UPSTREAM_CLIENT_ID, UPSTREAM_CLIENT_SECRET or UPSTREAM_SCOPE: give each provider's as UPSTREAM_<ID>_ISSUER and so on");
+    var upstreams = new ArrayList<Upstream>();
+    for (String id : ids.split(",", -1)) {
+      id = id.strip();
+      if (!com.github.thxmasj.backend.identityprovider.Upstream.isValidId(id))
+        throw new IllegalArgumentException("Environment variable UPSTREAMS must be a comma separated list of ids of 1 to 30 lowercase letters and digits");
+      String duplicate = id;
+      if (upstreams.stream().anyMatch(u -> u.id().equals(duplicate)))
+        throw new IllegalArgumentException("Environment variable UPSTREAMS has " + id + " more than once");
+      Upstream upstream = upstream(env, id);
+      if (upstream == null)
+        throw new IllegalArgumentException("Environment variables " + variable(id, "ISSUER") + ", " + variable(id, "CLIENT_ID") + " and " + variable(id, "CLIENT_SECRET") + " are required for " + id + " of UPSTREAMS");
+      upstreams.add(upstream);
+    }
+    if (upstreams.stream().filter(Upstream::keepsSubjects).count() > 1)
+      throw new IllegalArgumentException("At most one upstream provider may have UPSTREAM_<ID>_KEEP_SUBJECTS true, as its subjects are not unique across the providers");
+    return List.copyOf(upstreams);
+  }
+
+  /// The upstream provider of the id, or of `UPSTREAM_ISSUER` for null, or null if none of its variables are given
+  private static Upstream upstream(Map<String, String> env, String id) {
+    String issuerVariable = variable(id, "ISSUER");
+    String issuer = env.get(issuerVariable);
+    String clientId = env.get(variable(id, "CLIENT_ID"));
+    String secret = env.get(variable(id, "CLIENT_SECRET"));
     if (issuer == null && clientId == null && secret == null)
       return null;
     if (issuer == null || clientId == null || secret == null)
-      throw new IllegalArgumentException("Environment variables UPSTREAM_ISSUER, UPSTREAM_CLIENT_ID and UPSTREAM_CLIENT_SECRET must be given together");
+      throw new IllegalArgumentException("Environment variables " + issuerVariable + ", " + variable(id, "CLIENT_ID") + " and " + variable(id, "CLIENT_SECRET") + " must be given together");
     URI uri = URI.create(issuer);
     if (!"https".equals(uri.getScheme()) && !"http".equals(uri.getScheme()) || uri.getHost() == null || uri.getQuery() != null || uri.getFragment() != null)
-      throw new IllegalArgumentException("Environment variable UPSTREAM_ISSUER must be an http(s) URL without query and fragment");
-    String scope = env.getOrDefault("UPSTREAM_SCOPE", "openid email profile");
+      throw new IllegalArgumentException("Environment variable " + issuerVariable + " must be an http(s) URL without query and fragment");
+    String scope = env.getOrDefault(variable(id, "SCOPE"), "openid email profile");
     if (!Scopes.isValid(scope) || !Scopes.parse(scope).contains("openid"))
-      throw new IllegalArgumentException("Environment variable UPSTREAM_SCOPE must be a space separated list of scopes with openid");
-    Duration timeout = Upstream.DefaultTimeout;
+      throw new IllegalArgumentException("Environment variable " + variable(id, "SCOPE") + " must be a space separated list of scopes with openid");
+    if (id == null)
+      return new Upstream(null, null, uri, clientId, secret, scope, true);
+    String name = env.getOrDefault(variable(id, "NAME"), id);
+    if (name.isBlank() || name.length() > 100 || name.chars().anyMatch(Character::isISOControl))
+      throw new IllegalArgumentException("Environment variable " + variable(id, "NAME") + " must be 1 to 100 characters, not blank and without control characters");
+    String keepSubjects = env.getOrDefault(variable(id, "KEEP_SUBJECTS"), "false");
+    if (!keepSubjects.equals("true") && !keepSubjects.equals("false"))
+      throw new IllegalArgumentException("Environment variable " + variable(id, "KEEP_SUBJECTS") + " must be true or false");
+    return new Upstream(id, name, uri, clientId, secret, scope, keepSubjects.equals("true"));
+  }
+
+  /// The environment variable of an upstream provider: `UPSTREAM_<SUFFIX>` for the only one, and
+  /// `UPSTREAM_<ID>_<SUFFIX>` for one of `UPSTREAMS`
+  private static String variable(String id, String suffix) {
+    return "UPSTREAM_" + (id != null ? id.toUpperCase(Locale.ROOT) + "_" : "") + suffix;
+  }
+
+  private static Duration upstreamTimeout(Map<String, String> env) {
     String timeoutSeconds = env.get("UPSTREAM_TIMEOUT_SECONDS");
-    if (timeoutSeconds != null) {
-      try {
-        timeout = Duration.ofSeconds(Long.parseLong(timeoutSeconds));
-      } catch (NumberFormatException e) {
-        throw new IllegalArgumentException("Environment variable UPSTREAM_TIMEOUT_SECONDS must be a number of seconds");
-      }
-      if (!timeout.isPositive())
-        throw new IllegalArgumentException("Environment variable UPSTREAM_TIMEOUT_SECONDS must be positive");
+    if (timeoutSeconds == null)
+      return DefaultUpstreamTimeout;
+    Duration timeout;
+    try {
+      timeout = Duration.ofSeconds(Long.parseLong(timeoutSeconds));
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException("Environment variable UPSTREAM_TIMEOUT_SECONDS must be a number of seconds");
     }
-    return new Upstream(uri, clientId, secret, scope, timeout);
+    if (!timeout.isPositive())
+      throw new IllegalArgumentException("Environment variable UPSTREAM_TIMEOUT_SECONDS must be positive");
+    return timeout;
   }
 
   private static List<ImportedClient> importedClients(Map<String, String> env) {
