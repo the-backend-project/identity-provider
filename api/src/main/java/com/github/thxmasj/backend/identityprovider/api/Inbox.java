@@ -105,21 +105,21 @@ public interface Inbox {
         .build("ImmediateHttpRequest", UUID.fromString("8a4c2e6f-1d9b-4f73-a5e0-3c7b9d1f2e84"));
   }
 
-  /// The masking of a token request: its credentials in the form, the code, the code verifier, a client secret and a
-  /// client assertion, also in a body which isn't a form and in the query, where a client may put them by mistake, and
-  /// the tokens of its response
+  /// The masking of a token request: its credentials in the form, the code, the code verifier, a client secret, a
+  /// client assertion and the tokens of a token exchange, also in a body which isn't a form and in the query, where a
+  /// client may put them by mistake, and the tokens of its response
   private static Masking tokenMasking() {
-    String[] credentials = {"code", "code_verifier", "client_secret", "client_assertion"};
+    String[] credentials = {"code", "code_verifier", "client_secret", "client_assertion", "subject_token", "actor_token"};
     return Masking.formFields(credentials).andQueryParameters(credentials).andResponseBody();
   }
 
   /// A request to the token endpoint, `POST /token`, with client authentication by HTTP Basic or by a client assertion
   /// of `private_key_jwt`, processed on the token requests: one refused at the endpoint, e.g. with a secret in its form
-  /// as well as in HTTP Basic, a code redemption of the grant type `authorization_code`, or a token request of the grant
-  /// type `client_credentials`. One without client authentication is answered at once, by the
-  /// [#immediateHttpRequest(Endpoints)]. Its form and credentials are parsed by its content parser, whose result
-  /// chooses the process. The code, the code verifier, the client assertion and a client secret wrongly in the form
-  /// are masked in the event log, and the response, with the tokens signed.
+  /// as well as in HTTP Basic, a code redemption of the grant type `authorization_code`, a token exchange of RFC 8693,
+  /// or a token request of the grant type `client_credentials`. One without client authentication is answered at once,
+  /// by the [#immediateHttpRequest(Endpoints)]. Its form and credentials are parsed by its content parser, whose result
+  /// chooses the process. The code, the code verifier, the client assertion, the subject token and a client secret
+  /// wrongly in the form are masked in the event log, and the response, with the tokens signed.
   static HttpInboxRequest<Endpoints.TokenEndpointRequest> tokenHttpRequest(EntityType tokenRequest, Endpoints endpoints) {
     return HttpInboxRequest
         .matching(m -> m.method() == Method.POST && m.uri().getPath().equals("/token"))
@@ -127,6 +127,7 @@ public interface Inbox {
         .masking(tokenMasking())
         .process(when("refused", r -> r.refusal() != null), Tokens.TokenRefused, tokenRequest, r -> r.body().refusal(), newEntity())
         .process(when("grant_type == authorization_code", r -> r.codeRedemption() != null), Tokens.CodeRedemptionRequested, tokenRequest, r -> r.body().codeRedemption(), newEntity())
+        .process(when("grant_type == token-exchange", r -> r.tokenExchange() != null), Tokens.TokenExchangeRequested, tokenRequest, r -> r.body().tokenExchange(), newEntity())
         .process(Tokens.TokenRequested, tokenRequest, r -> r.body().clientCredentials(), newEntity())
         .response(ReplyCreated, endpoints::tokenEndpointResponse)
         .build("TokenHttpRequest", UUID.fromString("d1c8f5a2-3e97-4b06-a4d1-5f2b8e7c9a63"));
@@ -274,6 +275,9 @@ public interface Inbox {
     String method = query.get("code_challenge_method");
     String responseType = query.get("response_type");
     String prompt = query.get("prompt");
+    // One resource at most, RFC 8707 section 2, as a token has one audience. A query with several is invalid, as a
+    // repeated parameter.
+    String resource = query.get("resource");
     // The only provider of UPSTREAM_ISSUER has no id, and there is nothing to choose, so idp_hint is ignored, as it was
     // before there could be several providers
     boolean ofIds = !(upstreams.size() == 1 && upstreams.getFirst().id() == null);
@@ -307,6 +311,8 @@ public interface Inbox {
       error = new String[] {"invalid_request", "code_challenge is invalid"};
     else if (hint != null && !knownHint)
       error = new String[] {"invalid_request", "idp_hint is not one of the identity providers"};
+    else if (resource != null && !Clients.isValidResource(resource))
+      error = new String[] {"invalid_target", "resource must be an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters"};
     // Without a session the user can't be signed in without interaction
     else if (prompt != null && List.of(prompt.split(" ")).contains("none"))
       error = new String[] {"login_required", "The user must sign in"};
@@ -319,14 +325,17 @@ public interface Inbox {
         error == null ? challenge : null,
         error != null ? error[0] : null,
         error != null ? error[1] : null,
-        error == null ? upstream : null
+        error == null ? upstream : null,
+        error == null ? resource : null
     ));
   }
 
   /// A registration request, e.g. `{"client_id": "orders", "scope": "orders:read orders:write"}`, with an optional
   /// `subject` for the `sub` of the client's tokens. A client without `scope` has no scopes. A client of
   /// `private_key_jwt` registers its public keys, `jwks`, and gets no secret. A client with `dpop_bound_access_tokens`
-  /// `true`, RFC 9449 section 5.2, gets only access tokens bound by DPoP.
+  /// `true`, RFC 9449 section 5.2, gets only access tokens bound by DPoP. A client which is a service may have a
+  /// `resource`, the `aud` of the tokens for it, and a client of the token exchange grant has the
+  /// `token_exchange_targets` it may exchange tokens for.
   ///
   /// @param registeredBy the client id of the client registering the client
   /// @param secretHash   the hash of the secret of the client
@@ -360,15 +369,22 @@ public interface Inbox {
     JsonNode subject = optional(body, "subject");
     if (subject != null && (!subject.isString() || !Clients.isValidSubject(subject.asString())))
       return invalid("subject must be a string of 1 to " + Clients.maxSubjectLength + " characters, not blank and without control characters");
+    JsonNode resource = optional(body, "resource");
+    if (resource != null && (!resource.isString() || !Clients.isValidResource(resource.asString())))
+      return invalid("resource must be an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters");
     List<String> grantTypes = strings(optional(body, "grant_types"));
     List<String> redirectUris = strings(optional(body, "redirect_uris"));
+    List<String> targets = strings(optional(body, "token_exchange_targets"));
     if (optional(body, "grant_types") != null && grantTypes == null)
       return invalid("grant_types must be an array of strings");
     if (optional(body, "redirect_uris") != null && redirectUris == null)
       return invalid("redirect_uris must be an array of strings");
+    if (optional(body, "token_exchange_targets") != null && targets == null)
+      return invalid("token_exchange_targets must be an array of strings");
     grantTypes = grantTypes != null ? grantTypes.stream().distinct().toList() : List.of(Clients.ClientCredentials);
     redirectUris = redirectUris != null ? redirectUris.stream().distinct().toList() : List.of();
-    String invalidGrant = Clients.invalidGrant(grantTypes, redirectUris);
+    targets = targets != null ? targets.stream().distinct().toList() : List.of();
+    String invalidGrant = Clients.invalidGrant(grantTypes, redirectUris, targets);
     if (invalidGrant != null)
       return invalid(invalidGrant);
     JsonNode method = optional(body, "token_endpoint_auth_method");
@@ -416,7 +432,9 @@ public interface Inbox {
         privateKeyJwt ? Clients.PrivateKeyJwt : Clients.ClientSecretBasic,
         publicKeys,
         claimValues,
-        dpopBound != null && dpopBound.asBoolean()
+        dpopBound != null && dpopBound.asBoolean(),
+        resource != null ? resource.asString() : null,
+        targets
     ));
   }
 

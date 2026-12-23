@@ -1,7 +1,10 @@
 package com.github.thxmasj.backend.identityprovider;
 
 import static com.github.thxmasj.backend.core.EntityType.Begin;
+import static com.github.thxmasj.backend.core.EntitySelector.CreationMode.CreateIfNotExists;
+import static com.github.thxmasj.backend.core.EntitySelector.entityId;
 import static com.github.thxmasj.backend.core.EntitySelector.entityIdFromSession;
+import static com.github.thxmasj.backend.core.EntitySelector.idEvent;
 import static com.github.thxmasj.backend.core.EntitySelector.newEntityId;
 import static com.github.thxmasj.backend.core.TransitionModelBuilder.WithEvent.onEvent;
 import static com.github.thxmasj.backend.core.Tuples.tuple;
@@ -13,6 +16,7 @@ import com.github.thxmasj.backend.core.EntityType;
 import com.github.thxmasj.backend.core.EventType;
 import com.github.thxmasj.backend.core.IdEntityType;
 import com.github.thxmasj.backend.core.State;
+import com.github.thxmasj.backend.core.StateMachine.ProcessResult;
 import com.github.thxmasj.backend.core.TransitionModel;
 import com.github.thxmasj.backend.core.Tuples.Tuple2;
 import com.github.thxmasj.backend.identityprovider.Replies.Reply;
@@ -30,8 +34,13 @@ import java.util.regex.Pattern;
 /// identified by its unique client id. A client may have a subject, which is the `sub` of its tokens instead of its
 /// client id, for services which identify their callers by values a client id can't hold, e.g. URLs.
 ///
-/// A client has the grant types it may use: the client credentials grant, to get tokens for itself, and the
-/// authorization code grant, to sign users in with OpenID Connect at the redirect URIs it has registered.
+/// A client has the grant types it may use: the client credentials grant, to get tokens for itself, the
+/// authorization code grant, to sign users in with OpenID Connect at the redirect URIs it has registered, and the token
+/// exchange grant of RFC 8693, to exchange the tokens sent to it for tokens for the targets it has registered.
+///
+/// A client which is also a service that receives tokens may have a resource, a unique absolute URI, as the resource
+/// indicators of RFC 8707 name it. A token for a client, its target, has the resource of the client as its `aud`, or
+/// its client id if it has none.
 ///
 /// A client authenticates to the token endpoint with the method it is registered with: with its secret by HTTP Basic,
 /// `client_secret_basic`, or with a JWT signed with its private key, `private_key_jwt`, whose public keys it registers
@@ -56,7 +65,9 @@ public interface Clients {
 
   String ClientCredentials = "client_credentials";
   String AuthorizationCode = "authorization_code";
-  List<String> grantTypes = List.of(ClientCredentials, AuthorizationCode);
+  /// The token exchange grant of RFC 8693
+  String TokenExchange = "urn:ietf:params:oauth:grant-type:token-exchange";
+  List<String> grantTypes = List.of(ClientCredentials, AuthorizationCode, TokenExchange);
 
   /// The client authenticates with its secret by HTTP Basic, RFC 6749 section 2.3.1
   String ClientSecretBasic = "client_secret_basic";
@@ -77,6 +88,10 @@ public interface Clients {
   /// @param claims       the claims of the client, which go into the access tokens of its client credentials grant
   /// @param dpopBoundAccessTokens whether the client always gets access tokens bound to its key by DPoP, RFC 9449
   ///                              section 5.2, so that its token requests without a DPoP proof are refused
+  /// @param resource     the resource of the client, a unique absolute URI, which is the `aud` of the tokens for it, or
+  ///                     null for its client id
+  /// @param tokenExchangeTargets the targets the client may exchange tokens for, by their resources or client ids, none
+  ///                             without the token exchange grant
   record Registration(
       String clientId,
       String subject,
@@ -88,7 +103,9 @@ public interface Clients {
       String tokenEndpointAuthMethod,
       String jwks,
       Map<String, Object> claims,
-      boolean dpopBoundAccessTokens
+      boolean dpopBoundAccessTokens,
+      String resource,
+      List<String> tokenExchangeTargets
   ) {
 
     public Registration {
@@ -97,11 +114,27 @@ public interface Clients {
       tokenEndpointAuthMethod = tokenEndpointAuthMethod != null ? tokenEndpointAuthMethod : ClientSecretBasic;
       // Kept in order, as they are given back in the registration response, which Map.copyOf would lose
       claims = Collections.unmodifiableMap(claims != null ? new LinkedHashMap<>(claims) : new LinkedHashMap<>());
+      tokenExchangeTargets = tokenExchangeTargets != null ? List.copyOf(tokenExchangeTargets) : List.of();
     }
 
     /// The registration on behalf of the client
     public Registration registeredBy(String clientId) {
-      return new Registration(clientId(), subject, secretHash, scopes, clientId, grantTypes, redirectUris, tokenEndpointAuthMethod, jwks, claims, dpopBoundAccessTokens);
+      return new Registration(clientId(), subject, secretHash, scopes, clientId, grantTypes, redirectUris, tokenEndpointAuthMethod, jwks, claims, dpopBoundAccessTokens, resource, tokenExchangeTargets);
+    }
+
+    /// The `sub` of the client's tokens: its subject, or its client id if it has none
+    String tokenSubject() {
+      return subject != null ? subject : clientId;
+    }
+
+    /// The `aud` of the tokens for the client: its resource, or its client id if it has none
+    String audience() {
+      return resource != null ? resource : clientId;
+    }
+
+    /// Whether the target is the client, named by its resource or its client id
+    boolean isNamedBy(String target) {
+      return target.equals(clientId) || target.equals(resource);
     }
 
   }
@@ -111,7 +144,13 @@ public interface Clients {
       UUID.fromString("c4a1e8f2-93b7-4d06-8e5a-2f7b1c9d4e63"),
       DataType.string()
   );
-  IdEntityType ClientIds = IdEntityType.of("ClientIds", UUID.fromString("5e8b2d7a-1f4c-4a93-b6e0-8c3d9f2a7b15"), ClientIdClaimed);
+  /// The resource of a client, which is unique like its client id, and identifies it as the target of a token
+  EventType<String, String> ResourceClaimed = EventType.of(
+      "Resource claimed",
+      UUID.fromString("9f3c6a2e-5d81-4b7a-a0e4-3c8b1d6f2e95"),
+      DataType.string()
+  );
+  IdEntityType ClientIds = IdEntityType.of("ClientIds", UUID.fromString("5e8b2d7a-1f4c-4a93-b6e0-8c3d9f2a7b15"), ClientIdClaimed, ResourceClaimed);
 
   EventType<Registration, Registration> ClientRegistered = EventType.of(
       "Client registered",
@@ -156,6 +195,35 @@ public interface Clients {
       UUID.fromString("1a7e4c9d-2f63-4b05-8e9a-6d3c0b8f1e72"),
       DataType.json(Registration.class)
   );
+  /// A registration rejected as its resource is the resource of another client
+  EventType<Registration, Registration> ResourceTaken = EventType.of(
+      "Resource taken",
+      UUID.fromString("e5a8c1f7-2b9d-4e63-8a0f-6d4c2b7e9f13"),
+      DataType.json(Registration.class)
+  );
+  /// A registration with a resource, which is checked before its client id is claimed, so that a resource taken
+  /// doesn't take the client id. Never stored, as it chooses the transition of the outcome.
+  EventType<Tuple2<RegistrationRequest, EntityId>, Void> ResourceRegistrationRequested = EventType.of(
+      "Resource registration requested",
+      UUID.fromString("3b7e0d4a-8c25-4f91-b6a3-1e9d5c2f7a48"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// A registration whose client id is to be claimed. Never stored, as it chooses the transition of the outcome.
+  EventType<Tuple2<RegistrationRequest, EntityId>, Void> ClientIdClaimRequested = EventType.of(
+      "Client id claim requested",
+      UUID.fromString("c2d9f6a1-4e73-4b08-9a5c-7f1e3b8d6a20"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// A registration whose client id is claimed, and whose resource is to be claimed. Never stored, as it chooses the
+  /// transition of the outcome.
+  EventType<Tuple2<RegistrationRequest, EntityId>, Void> ResourceClaimRequested = EventType.of(
+      "Resource claim requested",
+      UUID.fromString("7a1f4c8e-0b36-4d95-8e2a-5c9b3d7f1e64"),
+      DataType.unknown(),
+      DataType.none()
+  );
 
   Pattern clientIdPattern = Pattern.compile("[A-Za-z0-9._~-]{1,100}");
 
@@ -172,6 +240,26 @@ public interface Clients {
         && !subject.isBlank()
         && subject.length() <= maxSubjectLength
         && subject.codePoints().noneMatch(Character::isISOControl);
+  }
+
+  int maxResourceLength = 1000;
+
+  /// A resource is an absolute URI without a fragment, RFC 8707 section 2, of ASCII characters, so that it fits an id.
+  /// It is never a client id, which can't have a colon.
+  static boolean isValidResource(String value) {
+    if (value == null || value.isEmpty() || value.length() > maxResourceLength || value.chars().anyMatch(c -> c <= ' ' || c >= 127))
+      return false;
+    try {
+      URI uri = new URI(value);
+      return uri.isAbsolute() && uri.getRawFragment() == null;
+    } catch (URISyntaxException e) {
+      return false;
+    }
+  }
+
+  /// Whether the target names a client the way a target can: by its client id or its resource
+  static boolean isValidTarget(String target) {
+    return isValidClientId(target) || isValidResource(target);
   }
 
   int maxRedirectUriLength = 2000;
@@ -193,19 +281,26 @@ public interface Clients {
         || "http".equals(uri.getScheme()) && List.of("localhost", "127.0.0.1", "[::1]").contains(uri.getHost());
   }
 
-  /// The grant types and redirect URIs of a registration: the authorization code grant requires redirect URIs, and
-  /// redirect URIs are only for the authorization code grant
+  /// The grant types, redirect URIs and token exchange targets of a registration: the authorization code grant requires
+  /// redirect URIs, and redirect URIs are only for the authorization code grant, as targets are for the token exchange
+  /// grant, which requires them
   ///
   /// @return why they are invalid, or null if they are valid
-  static String invalidGrant(List<String> grantTypes, List<String> redirectUris) {
+  static String invalidGrant(List<String> grantTypes, List<String> redirectUris, List<String> tokenExchangeTargets) {
     if (grantTypes.isEmpty() || !Clients.grantTypes.containsAll(grantTypes))
-      return "grant_types must be one or both of " + String.join(", ", Clients.grantTypes);
+      return "grant_types must be one or more of " + String.join(", ", Clients.grantTypes);
     if (redirectUris.stream().anyMatch(uri -> !isValidRedirectUri(uri)))
       return "redirect_uris must be absolute https URIs without fragments, or http URIs of the local host, of at most " + maxRedirectUriLength + " characters";
     if (grantTypes.contains(AuthorizationCode) && redirectUris.isEmpty())
       return "redirect_uris are required for the authorization_code grant";
     if (!grantTypes.contains(AuthorizationCode) && !redirectUris.isEmpty())
       return "redirect_uris are only for the authorization_code grant";
+    if (tokenExchangeTargets.stream().anyMatch(target -> !isValidTarget(target)))
+      return "token_exchange_targets must be client ids or absolute URIs without fragments, of at most " + maxResourceLength + " characters";
+    if (grantTypes.contains(TokenExchange) && tokenExchangeTargets.isEmpty())
+      return "token_exchange_targets are required for the " + TokenExchange + " grant";
+    if (!grantTypes.contains(TokenExchange) && !tokenExchangeTargets.isEmpty())
+      return "token_exchange_targets are only for the " + TokenExchange + " grant";
     return null;
   }
 
@@ -273,26 +368,70 @@ public interface Clients {
             // The client gets a new entity id, which its id entity is created with
             onEvent(RegistrationRequested).to(States.Accepted)
                 .assemble(c -> tuple(c.input(), EntityId.newId()))
-                .trigger(ClientIdClaimed).with(d -> d.t1().registration().clientId()).on(ClientIds).identifiedBy(d -> newEntityId(d.t2()))
-                .when(d -> d.t2().isIdExists()).then(
-                    onEvent(RegistrationRejected).to(States.Rejected)
-                        .assembleInput()
-                        .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", "Client id " + d.clientId() + " is taken")).on(Request).identifiedBy(entityIdFromSession())
-                        .output(Tuple2::t1),
-                    d -> d.t1().t1().registration()
-                )
-                .otherwise(
-                    onEvent(RegistrationAccepted).to(States.Accepted)
-                        .assemble(c -> tuple(c.input(), c.timestamp().toEpochSecond()))
-                        .trigger(ClientRegistered).with(d -> d.t1().t1().registration()).on(Client).identifiedBy(d -> newEntityId(d.t1().t2()))
-                        .trigger(Replies.ReplyCreated).with(d -> Reply.json(201, registered(d.t1().t1().t1().registration(), d.t1().t1().t1().secret(), d.t1().t2()))).on(Request).identifiedBy(entityIdFromSession())
-                        .output(d -> d.t1().t1().t1().t1().registration()),
-                    Tuple2::t1
-                )
+                .when(d -> d.t1().registration().resource() != null).then(resourceChecked(), d -> d)
+                .otherwise(clientIdClaimed(), d -> d)
         ),
         States.Accepted, List.of(),
         States.Rejected, List.of()
     );
+  }
+
+  /// Checks that the resource of a registration is not taken before its client id is claimed, so that a registration
+  /// refused for its resource doesn't take the client id. The resource is claimed once the client id is.
+  private static TransitionModel<Tuple2<RegistrationRequest, EntityId>, Void> resourceChecked() {
+    return onEvent(ResourceRegistrationRequested).to(States.Accepted)
+        .assembleInput()
+        .trigger(ClientLookedUp).on(Client).identifiedBy(d -> idEvent(ResourceClaimed, d.t1().registration().resource()))
+        .when(d -> found(d.t2()) != null).then(resourceTaken(), d -> d.t1().t1().registration())
+        .otherwise(clientIdClaimed(), Tuple2::t1);
+  }
+
+  private static TransitionModel<Tuple2<RegistrationRequest, EntityId>, Void> clientIdClaimed() {
+    return onEvent(ClientIdClaimRequested).to(States.Accepted)
+        .assembleInput()
+        .trigger(ClientIdClaimed).with(d -> d.t1().registration().clientId()).on(ClientIds).identifiedBy(d -> newEntityId(d.t2()))
+        .when(d -> d.t2().isIdExists()).then(
+            onEvent(RegistrationRejected).to(States.Rejected)
+                .assembleInput()
+                .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", "Client id " + d.clientId() + " is taken")).on(Request).identifiedBy(entityIdFromSession())
+                .output(Tuple2::t1),
+            d -> d.t1().t1().registration()
+        )
+        .when(d -> d.t1().t1().registration().resource() != null).then(resourceClaimed(), Tuple2::t1)
+        .otherwise(accepted(), Tuple2::t1);
+  }
+
+  /// Claims the resource of a registration, in the id entity of its client id. The resource was free when it was
+  /// checked, so it is only taken here by a registration of the same resource at the same time, which leaves the client
+  /// id taken.
+  private static TransitionModel<Tuple2<RegistrationRequest, EntityId>, Void> resourceClaimed() {
+    return onEvent(ResourceClaimRequested).to(States.Accepted)
+        .assembleInput()
+        .trigger(ResourceClaimed).with(d -> d.t1().registration().resource()).on(ClientIds).identifiedBy(d -> entityId(d.t2(), CreateIfNotExists))
+        .when(d -> d.t2().isIdExists()).then(resourceTaken(), d -> d.t1().t1().registration())
+        .otherwise(accepted(), Tuple2::t1);
+  }
+
+  private static TransitionModel<Registration, Registration> resourceTaken() {
+    return onEvent(ResourceTaken).to(States.Rejected)
+        .assembleInput()
+        .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", "Resource " + d.resource() + " is taken")).on(Request).identifiedBy(entityIdFromSession())
+        .output(Tuple2::t1);
+  }
+
+  private static TransitionModel<Tuple2<RegistrationRequest, EntityId>, Registration> accepted() {
+    return onEvent(RegistrationAccepted).to(States.Accepted)
+        .assemble(c -> tuple(c.input(), c.timestamp().toEpochSecond()))
+        .trigger(ClientRegistered).with(d -> d.t1().t1().registration()).on(Client).identifiedBy(d -> newEntityId(d.t1().t2()))
+        .trigger(Replies.ReplyCreated).with(d -> Reply.json(201, registered(d.t1().t1().t1().registration(), d.t1().t1().t1().secret(), d.t1().t2()))).on(Request).identifiedBy(entityIdFromSession())
+        .output(d -> d.t1().t1().t1().t1().registration());
+  }
+
+  /// The registration of a client looked up, or null if there is none. isRejected() marks a rejected read as handled.
+  private static Registration found(ProcessResult<Registration> client) {
+    if (client.isRejected() || !client.isAccepted())
+      return null;
+    return client.accepted().event().getUnmarshalledData();
   }
 
   /// The client information response of RFC 7591 section 3.2.1, with the secret generated for the client, if any
@@ -315,6 +454,10 @@ public interface Clients {
       response.put("claims", registration.claims());
     if (registration.dpopBoundAccessTokens())
       response.put("dpop_bound_access_tokens", true);
+    if (registration.resource() != null)
+      response.put("resource", registration.resource());
+    if (!registration.tokenExchangeTargets().isEmpty())
+      response.put("token_exchange_targets", registration.tokenExchangeTargets());
     if (secret != null) {
       response.put("client_secret", secret);
       // The secret does not expire, RFC 7591 section 3.2.1

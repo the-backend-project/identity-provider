@@ -214,6 +214,10 @@ public final class IdentityProvider {
       body.put("grant_types", client.grantTypes());
       if (!client.redirectUris().isEmpty())
         body.put("redirect_uris", client.redirectUris());
+      if (client.resource() != null)
+        body.put("resource", client.resource());
+      if (!client.tokenExchangeTargets().isEmpty())
+        body.put("token_exchange_targets", client.tokenExchangeTargets());
       HttpResponse<byte[]> response = register(stateMachine, inbox, "import", body, ImportedClients.Registrar, ImportedClients.secretHash(client));
       String name = client.clientId() + (client.name() != null ? " (" + client.name() + ")" : "");
       switch (response.statusCode()) {

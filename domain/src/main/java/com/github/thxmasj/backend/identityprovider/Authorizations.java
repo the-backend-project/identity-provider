@@ -65,6 +65,7 @@ public interface Authorizations {
   /// @param codeChallenge the PKCE challenge of RFC 7636, with the method S256, or null
   /// @param upstream      the id of the upstream provider the user signs in with, or null for the only one, see
   ///                      [Upstream#id()]
+  /// @param resource      the resource of the client the access token is for, RFC 8707, or null for none
   record Request(
       String clientId,
       String redirectUri,
@@ -74,14 +75,16 @@ public interface Authorizations {
       String codeChallenge,
       String error,
       String errorDescription,
-      String upstream
+      String upstream,
+      String resource
   ) {}
 
   /// An authorization request with a valid client and redirect URI, for which the user is to sign in
   ///
   /// @param scope    the scope granted: the scopes of OpenID Connect requested
   /// @param upstream the id of the upstream provider the user signs in with, or null for the only one
-  record Started(String clientId, String redirectUri, String scope, String state, String nonce, String codeChallenge, String upstream) {}
+  /// @param resource the resource of the client the access token is for, which is that of a client, or null for none
+  record Started(String clientId, String redirectUri, String scope, String state, String nonce, String codeChallenge, String upstream, String resource) {}
 
   /// An authorization request refused or failed
   ///
@@ -131,6 +134,14 @@ public interface Authorizations {
       "Authorization refused",
       UUID.fromString("cade7e8d-d230-4e92-adc6-67cf9fa03fda"),
       DataType.json(Refusal.class)
+  );
+  /// An authorization request for a resource of a client which may use the authorization code grant. Never stored, as
+  /// it chooses the transition of the outcome, by whether the resource is that of a client.
+  EventType<Tuple2<Request, UUID>, Void> AuthorizationForResourceRequested = EventType.of(
+      "Authorization for resource requested",
+      UUID.fromString("6e9a2c5f-1b84-4d37-a9e0-3f7c5b1d8e46"),
+      DataType.unknown(),
+      DataType.none()
   );
   EventType<Refusal, Refusal> AuthorizationErrorReturned = EventType.of(
       "Authorization error returned",
@@ -195,14 +206,8 @@ public interface Authorizations {
                     returnError(),
                     d -> refusal(d.t1().t1(), "unauthorized_client", "The client may not use the authorization code grant")
                 )
-                .otherwise(
-                    onEvent(AuthorizationStarted).to(States.Authenticating)
-                        .assemble(c -> tuple(c.input(), c.log().entityId()))
-                        // The response creator redirects the user to the upstream provider, with the authorization as state
-                        .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, started(d.t2(), d.t1().upstream()))).on(Request).identifiedBy(entityIdFromSession())
-                        .output(d -> d.t1().t1()),
-                    d -> started(d.t1().t1())
-                )
+                .when(d -> d.t1().t1().resource() != null).then(forResource(), Tuple2::t1)
+                .otherwise(authorizationStarted(), d -> started(d.t1().t1()))
         ),
         States.Authenticating, List.of(
             onEvent(AuthorizationLookedUp).toSelf().assemble((_, log) -> log.one(AuthorizationStarted)).output(d -> d),
@@ -227,6 +232,27 @@ public interface Authorizations {
         States.Refused, List.of(),
         States.Failed, List.of()
     );
+  }
+
+  /// The user is redirected to the upstream provider by the response creator, with the authorization as state
+  private static TransitionModel<Started, Started> authorizationStarted() {
+    return onEvent(AuthorizationStarted).to(States.Authenticating)
+        .assemble(c -> tuple(c.input(), c.log().entityId()))
+        .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, started(d.t2(), d.t1().upstream()))).on(Request).identifiedBy(entityIdFromSession())
+        .output(d -> d.t1().t1());
+  }
+
+  /// Starts a request for a resource, which must be that of a client, RFC 8707 section 2
+  private static TransitionModel<Tuple2<Request, UUID>, Void> forResource() {
+    return onEvent(AuthorizationForResourceRequested).to(States.Authenticating)
+        .assembleInput()
+        .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(Clients.ResourceClaimed, d.t1().resource()))
+        // isRejected() marks a rejected read of an unknown resource as handled
+        .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
+            returnError(),
+            d -> refusal(d.t1().t1(), "invalid_target", "The resource is unknown")
+        )
+        .otherwise(authorizationStarted(), d -> started(d.t1().t1()));
   }
 
   /// A request with an invalid client or redirect URI, which is answered with an error page. As many of them may be
@@ -257,7 +283,7 @@ public interface Authorizations {
   /// The request with the scope granted: the scopes of OpenID Connect requested, in the order requested
   private static Started started(Request request) {
     List<String> scopes = Scopes.parse(request.scope()).stream().filter(SupportedScopes::contains).toList();
-    return new Started(request.clientId(), request.redirectUri(), Scopes.format(scopes), request.state(), request.nonce(), request.codeChallenge(), request.upstream());
+    return new Started(request.clientId(), request.redirectUri(), Scopes.format(scopes), request.state(), request.nonce(), request.codeChallenge(), request.upstream(), request.resource());
   }
 
   /// The reply to an authorization started, which the response creator redirects the user to the upstream provider by

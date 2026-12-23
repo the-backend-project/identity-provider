@@ -2,6 +2,7 @@ package com.github.thxmasj.backend.identityprovider.api;
 
 import com.github.thxmasj.backend.http.inbox.AccessTokenVerifier;
 import com.github.thxmasj.backend.http.inbox.AccessTokenVerifier.AccessToken;
+import com.github.thxmasj.backend.identityprovider.Clients;
 import com.github.thxmasj.backend.identityprovider.Tokens;
 import com.nimbusds.jose.JOSEException;
 import com.nimbusds.jose.JOSEObjectType;
@@ -20,6 +21,8 @@ import java.text.ParseException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
 
 /// The keys the tokens are signed with. Access tokens are JWTs as profiled by RFC 9068, and ID tokens those of OpenID
@@ -80,7 +83,8 @@ final class Keys {
   }
 
   /// The access token, with the claims of its client, which are never those the identity provider sets, see
-  /// [com.github.thxmasj.backend.identityprovider.Clients#reservedClaims]
+  /// [com.github.thxmasj.backend.identityprovider.Clients#reservedClaims]. Its `aud` is the resource or client id of the
+  /// client it is for, or the configured audience, if any, for a token for none.
   String sign(Tokens.IssuedToken token) {
     var claims = new JWTClaimsSet.Builder();
     token.claims().forEach(claims::claim);
@@ -92,11 +96,16 @@ final class Keys {
         .jwtID(token.id())
         .issueTime(Date.from(Instant.ofEpochSecond(token.issuedAt())))
         .expirationTime(Date.from(Instant.ofEpochSecond(token.expiresAt())));
-    if (audience != null)
+    if (token.audience() != null)
+      claims.audience(token.audience());
+    else if (audience != null)
       claims.audience(audience);
     // Bound to the key of the client by DPoP, RFC 9449 section 6.1
     if (token.jkt() != null)
-      claims.claim("cnf", java.util.Map.of("jkt", token.jkt()));
+      claims.claim("cnf", Map.of("jkt", token.jkt()));
+    // The client which exchanged the token, RFC 8693 section 4.1
+    if (token.act() != null)
+      claims.claim("act", token.act());
     var jwt = new SignedJWT(
         new JWSHeader.Builder(JWSAlgorithm.RS256).type(accessTokenType).keyID(signingKey.getKeyID()).build(),
         claims.build()
@@ -150,6 +159,35 @@ final class Keys {
   /// the identity provider accepts its tokens whatever their audience.
   Optional<AccessToken> verify(String token) {
     return verifier.verify(token);
+  }
+
+  /// The claims of the subject token of a token exchange, if it is an access token issued by this identity provider
+  /// which is valid, as [#verify(String)] finds it, whatever its audience, which the token exchange checks. A token
+  /// bound by DPoP is accepted without a proof, as RFC 8693 asks for none: the client exchanging it got it with a proof
+  /// for itself, and can't make one for the identity provider, and only a client in its `aud` can exchange it.
+  Optional<Tokens.SubjectToken> subjectToken(String token) {
+    if (verify(token).isEmpty())
+      return Optional.empty();
+    try {
+      SignedJWT jwt = SignedJWT.parse(token);
+      if (!accessTokenType.equals(jwt.getHeader().getType()))
+        return Optional.empty();
+      JWTClaimsSet claims = jwt.getJWTClaimsSet();
+      var clientClaims = new LinkedHashMap<String, Object>(claims.getClaims());
+      clientClaims.keySet().removeAll(Clients.reservedClaims);
+      return Optional.of(new Tokens.SubjectToken(
+          claims.getJWTID(),
+          claims.getSubject(),
+          claims.getStringClaim("client_id"),
+          claims.getStringClaim("scope"),
+          claims.getAudience(),
+          claims.getExpirationTime().toInstant().getEpochSecond(),
+          claims.getJSONObjectClaim("act"),
+          clientClaims
+      ));
+    } catch (ParseException e) {
+      return Optional.empty();
+    }
   }
 
 }

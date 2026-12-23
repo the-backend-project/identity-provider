@@ -13,6 +13,7 @@ import static com.github.thxmasj.backend.identityprovider.Clients.Client;
 import static com.github.thxmasj.backend.identityprovider.Clients.ClientIdClaimed;
 
 import com.github.thxmasj.backend.core.DataType;
+import com.github.thxmasj.backend.core.EntitySelector;
 import com.github.thxmasj.backend.core.EntityType;
 import com.github.thxmasj.backend.core.EventType;
 import com.github.thxmasj.backend.core.IdEntityType;
@@ -45,12 +46,16 @@ import java.util.function.Function;
 ///
 /// A token request with a DPoP proof, RFC 9449, gets an access token bound to the key of the proof, whichever grant and
 /// client authentication it has. The proof is claimed, so that it is used once, before the tokens are issued.
+///
+/// A token request may name the client a token is for, its target, by a resource, RFC 8707: the token then has the
+/// resource as its `aud`. A service a token was sent to, whose resource or client id is its `aud`, may exchange it for
+/// a token for another service, by the token exchange grant of RFC 8693, on behalf of the subject of the token.
 public interface Tokens {
-
 
   enum States implements State {
     Issued,
     UserTokensIssued,
+    Exchanged,
     Refused
   }
 
@@ -73,19 +78,24 @@ public interface Tokens {
   /// A token request of a client which is yet to be authenticated, with the hash of its secret or with a client
   /// assertion, of which one is null
   ///
-  /// @param scope the requested scope, or null for all the scopes of the client
-  /// @param proof the DPoP proof of the request, or null for a bearer token
-  record Request(String clientId, String secretHash, ClientAssertion assertion, String scope, DPoPProof proof) {}
+  /// @param scope    the requested scope, or null for all the scopes of the client
+  /// @param proof    the DPoP proof of the request, or null for a bearer token
+  /// @param resource the resource of the client the token is for, or null for none
+  record Request(String clientId, String secretHash, ClientAssertion assertion, String scope, DPoPProof proof, String resource) {}
 
   /// @param subject   the `sub` of the token: the subject of the client, or its client id if it has none
   /// @param issuedAt  in seconds since the epoch
   /// @param expiresAt in seconds since the epoch
   /// @param claims    the claims of the client, see [Registration#claims()], none for a token of a user
   /// @param jkt       the thumbprint of the key the token is bound to by DPoP, its `cnf.jkt`, or null for a bearer token
-  record IssuedToken(String id, String clientId, String subject, String scope, long issuedAt, long expiresAt, Map<String, Object> claims, String jkt) {
+  /// @param audience  the `aud` of the token, the resource or client id of the client it is for, or null for the
+  ///                  audience of the identity provider's configuration
+  /// @param act       the actor of a token exchanged, its `act` of RFC 8693 section 4.1, or null
+  record IssuedToken(String id, String clientId, String subject, String scope, long issuedAt, long expiresAt, Map<String, Object> claims, String jkt, String audience, Map<String, Object> act) {
 
     public IssuedToken {
       claims = claims != null ? Collections.unmodifiableMap(new LinkedHashMap<>(claims)) : Map.of();
+      act = act != null ? Collections.unmodifiableMap(new LinkedHashMap<>(act)) : null;
     }
 
   }
@@ -107,7 +117,49 @@ public interface Tokens {
   /// @param codeHash      the hash of the code
   /// @param codeChallenge the S256 PKCE challenge of the code verifier, or null if the request had none
   /// @param proof         the DPoP proof of the request, or null for a bearer token
-  record CodeRequest(String clientId, String secretHash, ClientAssertion assertion, String codeHash, String redirectUri, String codeChallenge, DPoPProof proof) {}
+  /// @param resource      the resource of the client the access token is for, which must be that of the authorization
+  ///                      request, or null for that of the authorization request
+  record CodeRequest(String clientId, String secretHash, ClientAssertion assertion, String codeHash, String redirectUri, String codeChallenge, DPoPProof proof, String resource) {}
+
+  /// The claims of an access token the identity provider issued, the subject token of a token exchange, which the
+  /// token endpoint has verified: its signature, issuer and expiry. The token itself is only in the session of the
+  /// request.
+  ///
+  /// @param id        its `jti`
+  /// @param audience  its `aud`, none if it has none
+  /// @param expiresAt in seconds since the epoch
+  /// @param act       its `act`, if it was exchanged before, or null
+  /// @param claims    its claims which the identity provider doesn't set, the claims of a client, see
+  ///                  [Registration#claims()]
+  record SubjectToken(String id, String subject, String clientId, String scope, List<String> audience, long expiresAt, Map<String, Object> act, Map<String, Object> claims) {
+
+    public SubjectToken {
+      audience = audience != null ? List.copyOf(audience) : List.of();
+      act = act != null ? Collections.unmodifiableMap(new LinkedHashMap<>(act)) : null;
+      claims = claims != null ? Collections.unmodifiableMap(new LinkedHashMap<>(claims)) : Map.of();
+    }
+
+  }
+
+  /// A token exchange of RFC 8693 of a client which is yet to be authenticated, with the hash of its secret or with a
+  /// client assertion, of which one is null
+  ///
+  /// @param subjectToken        the subject token, or null if it is invalid
+  /// @param invalidSubjectToken why the subject token is invalid, for the event log only, or null if it is valid
+  /// @param target              the client the token is for, by its resource or client id, the `resource` or
+  ///                            `audience` of the request
+  /// @param scope               the requested scope, or null for all the scopes of the subject token
+  /// @param proof               the DPoP proof of the request, or null for a bearer token
+  record ExchangeRequest(
+      String clientId,
+      String secretHash,
+      ClientAssertion assertion,
+      SubjectToken subjectToken,
+      String invalidSubjectToken,
+      String target,
+      String scope,
+      DPoPProof proof
+  ) {}
 
   /// The claims of an ID token, OpenID Connect Core section 2, and of the UserInfo response. The issuer is added when
   /// it is signed. The email and name are those of the user if the scopes `email` and `profile` were granted, and
@@ -245,6 +297,49 @@ public interface Tokens {
       UUID.fromString("bf5cc0e6-d1cc-4bef-9fe9-ca3d07da929c")
   );
 
+  /// The client requesting a token for a resource is authenticated, and the scope checked. Never stored, as it chooses
+  /// the transition of the outcome, by whether the resource is that of a client.
+  EventType<Tuple2<Tuple3<Request, UUID, ZonedDateTime>, Registration>, Void> TokenForResourceRequested = EventType.of(
+      "Token for resource requested",
+      UUID.fromString("5c2e8a4f-7d13-4b96-a0e5-9f3b1c6d8a27"),
+      DataType.unknown(),
+      DataType.none()
+  );
+
+  EventType<ExchangeRequest, Void> TokenExchangeRequested = EventType.of(
+      "Token exchange requested",
+      UUID.fromString("1e7b4d9a-3c62-4f85-b0a8-6d2f9c4e7b31"),
+      DataType.json(ExchangeRequest.class),
+      DataType.none()
+  );
+  /// The client exchanging a token is authenticated. Never stored, as it chooses the transition of the outcome.
+  EventType<Tuple2<Tuple3<ExchangeRequest, UUID, ZonedDateTime>, Registration>, Void> TokenExchangeAuthenticated = EventType.of(
+      "Token exchange authenticated",
+      UUID.fromString("8a3f6c1e-2d94-4b07-9e5a-4c7b1f8d3e62"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// The client exchanging a token has signed its client assertion, as for a token request. Never stored.
+  EventType<Tuple2<Tuple3<ExchangeRequest, UUID, ZonedDateTime>, Registration>, Void> TokenExchangeAsserted = EventType.of(
+      "Token exchange asserted",
+      UUID.fromString("d4b9e2a7-6f31-4c58-8b0d-2e7a5c9f1b46"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// The client exchanging a token has made a DPoP proof for it, as for a token request. Never stored.
+  EventType<Tuple2<Tuple3<ExchangeRequest, UUID, ZonedDateTime>, Registration>, Void> TokenExchangeProven = EventType.of(
+      "Token exchange proven",
+      UUID.fromString("2c6a9f4d-8e17-4b53-a6c0-5d1e8b3f7a94"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// The token issued for the target of a token exchange, on behalf of the subject of the subject token
+  EventType<IssuedToken, IssuedToken> TokenExchanged = EventType.of(
+      "Token exchanged",
+      UUID.fromString("f7d2b5e8-4a19-4c63-9b0e-1a6c3f8d5e27"),
+      DataType.json(IssuedToken.class)
+  );
+
   /// The token requests, whose tokens live as long as the lifetime
   static EntityType tokenRequest(Duration lifetime) {
     return EntityType.of("Token request", UUID.fromString("4f8c2a6e-9d13-4b70-8e5f-3a1d7c9b2e48"), () -> transitions(lifetime));
@@ -302,16 +397,32 @@ public interface Tokens {
                     Tuple3::t1
                 )
                 .when(d -> d.t1().t1().proof() != null).then(codeRedemptionProven(lifetime), Tuple3::t1)
-                .otherwise(redeem(lifetime), Tuple3::t1)
+                .otherwise(redeem(lifetime), Tuple3::t1),
+            onEvent(TokenExchangeRequested).to(States.Exchanged)
+                .assemble(c -> tuple(c.input(), c.log().entityId(), c.timestamp()))
+                .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(ClientIdClaimed, d.t1().clientId()))
+                // As for a token request
+                .map(d -> tuple(d.t1(), d.t2(), authenticationFailure(d.t2(), d.t1().t1().secretHash(), d.t1().t1().assertion())))
+                .when(d -> d.t3() != null).then(refuse(), d -> invalidClient(d.t1().t1().clientId(), d.t1().t1().assertion(), d.t3()))
+                .when(d -> !registration(d.t2()).grantTypes().contains(Clients.TokenExchange)).then(
+                    refuse(),
+                    d -> new Refusal(d.t1().t1().clientId(), "unauthorized_client", "The client may not use the token exchange grant", null, d.t1().t1().assertion() != null)
+                )
+                .when(d -> registration(d.t2()).dpopBoundAccessTokens() && d.t1().t1().proof() == null).then(
+                    refuse(),
+                    d -> proofRequired(d.t1().t1().clientId(), d.t1().t1().assertion())
+                )
+                .when(d -> d.t1().t1().assertion() != null).then(
+                    claimAssertion(TokenExchangeAsserted, States.Exchanged, d -> d.t1().t1().clientId(), d -> d.t1().t1().assertion(), d -> d.t1().t1().proof(), tokenExchangeProven(lifetime), exchange(lifetime)),
+                    d -> tuple(d.t1(), registration(d.t2()))
+                )
+                .when(d -> d.t1().t1().proof() != null).then(tokenExchangeProven(lifetime), d -> tuple(d.t1(), registration(d.t2())))
+                .otherwise(exchange(lifetime), d -> tuple(d.t1(), registration(d.t2())))
         ),
         // The token of a client is not one of a user, which the UserInfo endpoint refuses
-        States.Issued, List.of(
-            onEvent(UserInfoRequested).toSelf()
-                .assemble((_, log) -> log.one(TokenIssued))
-                // Refused with the scheme of the token, as a token bound to a key is only accepted with DPoP
-                .trigger(Replies.ReplyCreated).with(d -> Reply.tokenError(401, "invalid_token", "The access token is not one of a user", d.jkt() != null ? "DPoP" : "Bearer")).on(Request).identifiedBy(entityIdFromSession())
-                .output()
-        ),
+        States.Issued, List.of(notOfAUser(TokenIssued)),
+        // Nor is a token exchanged, which has no ID token, even if its subject is a user
+        States.Exchanged, List.of(notOfAUser(TokenExchanged)),
         States.UserTokensIssued, List.of(
             onEvent(UserInfoRequested).toSelf()
                 .assemble((_, log) -> log.one(UserTokensIssued))
@@ -322,6 +433,15 @@ public interface Tokens {
     );
   }
 
+  /// The UserInfo request with an access token which is not one of a user, of the token issued by the event type
+  private static TransitionModel<Void, Void> notOfAUser(EventType<IssuedToken, IssuedToken> issued) {
+    return onEvent(UserInfoRequested).toSelf()
+        .assemble((_, log) -> log.one(issued))
+        // Refused with the scheme of the token, as a token bound to a key is only accepted with DPoP
+        .trigger(Replies.ReplyCreated).with(d -> Reply.tokenError(401, "invalid_token", "The access token is not one of a user", d.jkt() != null ? "DPoP" : "Bearer")).on(Request).identifiedBy(entityIdFromSession())
+        .output();
+  }
+
   /// Issues the token of an authenticated client of the client credentials grant
   private static TransitionModel<Tuple2<Tuple3<Request, UUID, ZonedDateTime>, Registration>, Void> clientCredentials(Duration lifetime) {
     return onEvent(TokenRequestAuthenticated).to(States.Issued)
@@ -330,7 +450,111 @@ public interface Tokens {
             refuse(),
             d -> new Refusal(d.t1().t1().clientId(), "invalid_scope", "The requested scope exceeds the scope of the client", null, d.t1().t1().assertion() != null)
         )
-        .otherwise(tokenIssued(), d -> issue(d.t1(), d.t2(), lifetime));
+        .when(d -> d.t1().t1().resource() != null).then(tokenForResource(lifetime), d -> d)
+        .otherwise(tokenIssued(TokenIssued, States.Issued), d -> issue(d.t1(), d.t2(), null, lifetime));
+  }
+
+  /// Issues the token of the client credentials grant for a resource, which must be that of a client
+  private static TransitionModel<Tuple2<Tuple3<Request, UUID, ZonedDateTime>, Registration>, Void> tokenForResource(Duration lifetime) {
+    return onEvent(TokenForResourceRequested).to(States.Issued)
+        .assembleInput()
+        .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(Clients.ResourceClaimed, d.t1().t1().resource()))
+        .when(d -> found(d.t2()) == null).then(
+            refuse(),
+            d -> unknownResource(d.t1().t1().t1().clientId(), d.t1().t1().t1().assertion())
+        )
+        .otherwise(tokenIssued(TokenIssued, States.Issued), d -> issue(d.t1().t1(), d.t1().t2(), d.t1().t1().t1().resource(), lifetime));
+  }
+
+  /// The refusal of a request for a resource which is not that of a client, RFC 8707 section 2
+  private static Refusal unknownResource(String clientId, ClientAssertion assertion) {
+    return new Refusal(clientId, "invalid_target", "The resource is unknown", null, assertion != null);
+  }
+
+  /// Claims the DPoP proof of a token exchange, before the subject token is checked
+  private static TransitionModel<Tuple2<Tuple3<ExchangeRequest, UUID, ZonedDateTime>, Registration>, Void> tokenExchangeProven(Duration lifetime) {
+    return claimProof(TokenExchangeProven, States.Exchanged, d -> d.t1().t1().clientId(), d -> d.t1().t1().proof(), d -> d.t1().t1().assertion() != null, exchange(lifetime));
+  }
+
+  /// Exchanges the subject token of an authenticated client for a token for the target, RFC 8693 section 2. The subject
+  /// token must have been issued for the client, by its resource or client id in its `aud`, so that a service only
+  /// exchanges the tokens sent to it, and the target must be a client, one of the targets of the client. A subject token
+  /// which is invalid or not issued for the client is `invalid_request`, section 2.2.2.
+  private static TransitionModel<Tuple2<Tuple3<ExchangeRequest, UUID, ZonedDateTime>, Registration>, Void> exchange(Duration lifetime) {
+    return onEvent(TokenExchangeAuthenticated).to(States.Exchanged)
+        .assembleInput()
+        .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> target(d.t1().t1().target()))
+        // found() marks a rejected read of an unknown target as handled
+        .map(d -> tuple(d.t1().t1(), d.t1().t2(), found(d.t2())))
+        .when(d -> d.t1().t1().subjectToken() == null).then(
+            refuse(),
+            d -> exchangeRefusal(d.t1().t1(), "invalid_request", "The subject token is invalid", d.t1().t1().invalidSubjectToken())
+        )
+        .when(d -> d.t1().t1().subjectToken().audience().stream().noneMatch(d.t2()::isNamedBy)).then(
+            refuse(),
+            d -> exchangeRefusal(d.t1().t1(), "invalid_request", "The subject token was not issued for the client", null)
+        )
+        .when(d -> d.t1().t1().subjectToken().expiresAt() <= d.t1().t3().toEpochSecond()).then(
+            refuse(),
+            d -> exchangeRefusal(d.t1().t1(), "invalid_request", "The subject token is invalid", "The subject token has expired")
+        )
+        .when(d -> d.t1().t1().scope() != null && !Scopes.parse(d.t1().t1().subjectToken().scope()).containsAll(Scopes.parse(d.t1().t1().scope()))).then(
+            refuse(),
+            d -> exchangeRefusal(d.t1().t1(), "invalid_scope", "The requested scope exceeds the scope of the subject token", null)
+        )
+        .when(d -> d.t3() == null).then(
+            refuse(),
+            d -> exchangeRefusal(d.t1().t1(), "invalid_target", "The target is unknown", null)
+        )
+        .when(d -> d.t2().tokenExchangeTargets().stream().noneMatch(d.t3()::isNamedBy)).then(
+            refuse(),
+            d -> exchangeRefusal(d.t1().t1(), "invalid_target", "The client may not exchange tokens for the target", null)
+        )
+        .otherwise(tokenIssued(TokenExchanged, States.Exchanged), d -> exchanged(d.t1(), d.t2(), d.t3(), lifetime));
+  }
+
+  private static Refusal exchangeRefusal(ExchangeRequest request, String error, String description, String reason) {
+    return new Refusal(request.clientId(), error, description, reason, request.assertion() != null);
+  }
+
+  /// The token for the target of a token exchange: of the subject and with the claims of the subject token, for the
+  /// client which exchanged it, with the scope requested or all those of the subject token, and expiring with the
+  /// subject token at the latest. Its actor is the client, with the actor of the subject token, if any, as its actor,
+  /// RFC 8693 section 4.1.
+  private static IssuedToken exchanged(Tuple3<ExchangeRequest, UUID, ZonedDateTime> request, Registration client, Registration target, Duration lifetime) {
+    SubjectToken subjectToken = request.t1().subjectToken();
+    String scope = request.t1().scope() != null ?
+        Scopes.format(Scopes.parse(request.t1().scope())) :
+        subjectToken.scope();
+    long issuedAt = request.t3().toEpochSecond();
+    var act = new LinkedHashMap<String, Object>();
+    act.put("sub", client.tokenSubject());
+    if (subjectToken.act() != null)
+      act.put("act", subjectToken.act());
+    return new IssuedToken(
+        request.t2().toString(),
+        client.clientId(),
+        subjectToken.subject(),
+        scope,
+        issuedAt,
+        Math.min(issuedAt + lifetime.toSeconds(), subjectToken.expiresAt()),
+        subjectToken.claims(),
+        jkt(request.t1().proof()),
+        target.audience(),
+        act
+    );
+  }
+
+  /// How the client a target names is found: by its client id, or by its resource, which is never a client id
+  private static EntitySelector target(String target) {
+    return Clients.isValidClientId(target) ? idEvent(ClientIdClaimed, target) : idEvent(Clients.ResourceClaimed, target);
+  }
+
+  /// The registration of a client looked up, or null if there is none. isRejected() marks a rejected read as handled.
+  private static Registration found(ProcessResult<Registration> client) {
+    if (client.isRejected() || !client.isAccepted())
+      return null;
+    return client.accepted().event().getUnmarshalledData();
   }
 
   /// Claims the DPoP proof of a token request, before its scope is checked
@@ -344,8 +568,8 @@ public interface Tokens {
     return claimProof(CodeRedemptionProven, States.UserTokensIssued, d -> d.t1().clientId(), d -> d.t1().proof(), d -> d.t1().assertion() != null, redeem(lifetime));
   }
 
-  private static TransitionModel<IssuedToken, IssuedToken> tokenIssued() {
-    return onEvent(TokenIssued).to(States.Issued)
+  private static TransitionModel<IssuedToken, IssuedToken> tokenIssued(EventType<IssuedToken, IssuedToken> eventType, State state) {
+    return onEvent(eventType).to(state)
         .assembleInput()
         .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, d)).on(Request).identifiedBy(entityIdFromSession())
         .output(Tuple2::t1);
@@ -475,6 +699,12 @@ public interface Tokens {
             refuse(),
             d -> invalidGrant(d.t1().t1(), "The authorization code has expired")
         )
+        // The resource of a token request is one of those of the authorization request, RFC 8707 section 2.2, which has
+        // one at most. The code is used up, as by any other refusal.
+        .when(d -> d.t1().t1().resource() != null && !d.t1().t1().resource().equals(granted(d.t2()).request().resource())).then(
+            refuse(),
+            d -> new Refusal(d.t1().t1().clientId(), "invalid_target", "The resource is not that of the authorization request", null, d.t1().t1().assertion() != null)
+        )
         .otherwise(userTokensIssued(), d -> userTokens(d.t1(), granted(d.t2()), lifetime));
   }
 
@@ -502,7 +732,7 @@ public interface Tokens {
     boolean email = scopes.contains("email");
     boolean profile = scopes.contains("profile");
     return new UserTokens(
-        new IssuedToken(request.t2().toString(), request.t1().clientId(), user.subject(), granted.request().scope(), issuedAt, expiresAt, null, jkt(request.t1().proof())),
+        new IssuedToken(request.t2().toString(), request.t1().clientId(), user.subject(), granted.request().scope(), issuedAt, expiresAt, null, jkt(request.t1().proof()), granted.request().resource(), null),
         new IdToken(
             user.subject(),
             request.t1().clientId(),
@@ -563,13 +793,14 @@ public interface Tokens {
 
   /// The token is issued with the requested scope, or with all the scopes of the client if none were requested, and
   /// with the claims of the client
-  private static IssuedToken issue(Tuple3<Request, UUID, ZonedDateTime> request, Registration client, Duration lifetime) {
+  ///
+  /// @param audience the resource the token is for, or null for none
+  private static IssuedToken issue(Tuple3<Request, UUID, ZonedDateTime> request, Registration client, String audience, Duration lifetime) {
     String scope = request.t1().scope() != null ?
         Scopes.format(Scopes.parse(request.t1().scope())) :
         Scopes.format(client.scopes());
-    String subject = client.subject() != null ? client.subject() : client.clientId();
     long issuedAt = request.t3().toEpochSecond();
-    return new IssuedToken(request.t2().toString(), client.clientId(), subject, scope, issuedAt, issuedAt + lifetime.toSeconds(), client.claims(), jkt(request.t1().proof()));
+    return new IssuedToken(request.t2().toString(), client.clientId(), client.tokenSubject(), scope, issuedAt, issuedAt + lifetime.toSeconds(), client.claims(), jkt(request.t1().proof()), audience, null);
   }
 
   /// The thumbprint the access token is bound to, of the key of the DPoP proof of its request, or null if it had none

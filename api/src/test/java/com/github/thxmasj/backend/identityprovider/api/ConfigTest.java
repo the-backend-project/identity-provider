@@ -99,16 +99,18 @@ public class ConfigTest {
           {"client_id": "a", "secret_hash": "%s", "subject": "https://wallet.example.com/provider/example", "scope": "x y", "client_name": "A"},
           {"client_id": "b", "secret_hash": "%s", "scope": ""},
           {"client_id": "c", "secret_hash": "%s", "subject": null},
-          {"client_id": "d", "secret_hash": "%s", "grant_types": ["authorization_code"], "redirect_uris": ["https://app.example.com/callback"]}
+          {"client_id": "d", "secret_hash": "%s", "grant_types": ["authorization_code"], "redirect_uris": ["https://app.example.com/callback"]},
+          {"client_id": "e", "secret_hash": "%s", "resource": "https://mcp.example.com/mcp", "grant_types": ["urn:ietf:params:oauth:grant-type:token-exchange"], "token_exchange_targets": ["orders", "https://api.example.com"]}
         ]
-        """.formatted(hash, hash.replace("$2a$", "$2b$"), hash.replace("$2a$", "$2y$"), hash);
+        """.formatted(hash, hash.replace("$2a$", "$2b$"), hash.replace("$2a$", "$2y$"), hash, hash);
     var inline = Config.forServing(clients(json)).clients();
     var clientCredentials = List.of(Clients.ClientCredentials);
     assertThat(inline).containsExactly(
-        new ImportedClient("a", hash, "https://wallet.example.com/provider/example", "x y", "A", clientCredentials, List.of()),
-        new ImportedClient("b", hash.replace("$2a$", "$2b$"), null, "", null, clientCredentials, List.of()),
-        new ImportedClient("c", hash.replace("$2a$", "$2y$"), null, "", null, clientCredentials, List.of()),
-        new ImportedClient("d", hash, null, "", null, List.of(Clients.AuthorizationCode), List.of("https://app.example.com/callback"))
+        new ImportedClient("a", hash, "https://wallet.example.com/provider/example", "x y", "A", clientCredentials, List.of(), null, List.of()),
+        new ImportedClient("b", hash.replace("$2a$", "$2b$"), null, "", null, clientCredentials, List.of(), null, List.of()),
+        new ImportedClient("c", hash.replace("$2a$", "$2y$"), null, "", null, clientCredentials, List.of(), null, List.of()),
+        new ImportedClient("d", hash, null, "", null, List.of(Clients.AuthorizationCode), List.of("https://app.example.com/callback"), null, List.of()),
+        new ImportedClient("e", hash, null, "", null, List.of(Clients.TokenExchange), List.of(), "https://mcp.example.com/mcp", List.of("orders", "https://api.example.com"))
     );
     Path file = Files.createTempFile("clients", ".json");
     try {
@@ -142,6 +144,10 @@ public class ConfigTest {
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"grant_types\": [\"authorization_code\"]}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"grant_types\": [\"authorization_code\"], \"redirect_uris\": [\"http://app.example.com/callback\"]}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"redirect_uris\": [\"https://app.example.com/callback\"]}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"no-uri\"}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"https://mcp.example.com/#fragment\"}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"grant_types\": [\"urn:ietf:params:oauth:grant-type:token-exchange\"]}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"token_exchange_targets\": [\"orders\"]}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\"}, {\"client_id\": \"a\", \"secret_hash\": \"%s\"}]".formatted(hash, hash)
     ))
       assertThatThrownBy(() -> Config.forServing(clients(json))).as(json).isInstanceOf(IllegalArgumentException.class);
