@@ -326,7 +326,7 @@ public interface Inbox {
         error != null ? error[0] : null,
         error != null ? error[1] : null,
         error == null ? upstream : null,
-        error == null ? resource : null
+        error == null ? Clients.normalized(resource) : null
     ));
   }
 
@@ -383,8 +383,8 @@ public interface Inbox {
       return invalid("token_exchange_targets must be an array of strings");
     grantTypes = grantTypes != null ? grantTypes.stream().distinct().toList() : List.of(Clients.ClientCredentials);
     redirectUris = redirectUris != null ? redirectUris.stream().distinct().toList() : List.of();
-    targets = targets != null ? targets.stream().distinct().toList() : List.of();
-    String invalidGrant = Clients.invalidGrant(grantTypes, redirectUris, targets);
+    String invalidGrant = Clients.invalidGrant(grantTypes, redirectUris, targets != null ? targets : List.of());
+    targets = targets != null ? targets.stream().map(Clients::normalized).distinct().toList() : List.of();
     if (invalidGrant != null)
       return invalid(invalidGrant);
     JsonNode method = optional(body, "token_endpoint_auth_method");
@@ -433,7 +433,7 @@ public interface Inbox {
         publicKeys,
         claimValues,
         dpopBound != null && dpopBound.asBoolean(),
-        resource != null ? resource.asString() : null,
+        resource != null ? Clients.normalized(resource.asString()) : null,
         targets
     ));
   }

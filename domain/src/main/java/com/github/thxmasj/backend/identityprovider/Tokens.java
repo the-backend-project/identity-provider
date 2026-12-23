@@ -134,6 +134,7 @@ public interface Tokens {
   record SubjectToken(String id, String subject, String clientId, String scope, List<String> audience, long expiresAt, Map<String, Object> act, Map<String, Object> claims) {
 
     public SubjectToken {
+      scope = scope != null ? scope : "";
       audience = audience != null ? List.copyOf(audience) : List.of();
       act = act != null ? Collections.unmodifiableMap(new LinkedHashMap<>(act)) : null;
       claims = claims != null ? Collections.unmodifiableMap(new LinkedHashMap<>(claims)) : Map.of();
@@ -502,6 +503,11 @@ public interface Tokens {
             refuse(),
             d -> exchangeRefusal(d.t1().t1(), "invalid_scope", "The requested scope exceeds the scope of the subject token", null)
         )
+        // A token for registering clients is the registrar's own, and is never passed on to another client
+        .when(d -> d.t1().t1().scope() != null && Scopes.parse(d.t1().t1().scope()).contains(Clients.RegistrationScope)).then(
+            refuse(),
+            d -> exchangeRefusal(d.t1().t1(), "invalid_scope", "The scope " + Clients.RegistrationScope + " can't be exchanged", null)
+        )
         .when(d -> d.t3() == null).then(
             refuse(),
             d -> exchangeRefusal(d.t1().t1(), "invalid_target", "The target is unknown", null)
@@ -518,14 +524,15 @@ public interface Tokens {
   }
 
   /// The token for the target of a token exchange: of the subject and with the claims of the subject token, for the
-  /// client which exchanged it, with the scope requested or all those of the subject token, and expiring with the
+  /// client which exchanged it, with the scope requested or all those of the subject token but the registration scope,
+  /// which is never exchanged, and expiring with the
   /// subject token at the latest. Its actor is the client, with the actor of the subject token, if any, as its actor,
   /// RFC 8693 section 4.1.
   private static IssuedToken exchanged(Tuple3<ExchangeRequest, UUID, ZonedDateTime> request, Registration client, Registration target, Duration lifetime) {
     SubjectToken subjectToken = request.t1().subjectToken();
     String scope = request.t1().scope() != null ?
         Scopes.format(Scopes.parse(request.t1().scope())) :
-        subjectToken.scope();
+        Scopes.format(Scopes.parse(subjectToken.scope()).stream().filter(s -> !s.equals(Clients.RegistrationScope)).toList());
     long issuedAt = request.t3().toEpochSecond();
     var act = new LinkedHashMap<String, Object>();
     act.put("sub", client.tokenSubject());

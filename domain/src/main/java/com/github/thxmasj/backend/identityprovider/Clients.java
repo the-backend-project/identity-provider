@@ -25,6 +25,7 @@ import java.net.URISyntaxException;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.Set;
@@ -262,6 +263,31 @@ public interface Clients {
     return isValidClientId(target) || isValidResource(target);
   }
 
+  /// A target as it is registered and looked up: a client id as it is, and a resource normalized, so that a
+  /// resource names the same client however a client of the service writes it. The scheme and the host are lower case,
+  /// as they don't tell URIs apart, RFC 3986 section 6.2.2.1, a default port is dropped, and so is a trailing slash, as
+  /// the MCP authorization spec asks of the canonical URI of a server. The path, the query and an opaque URI are
+  /// otherwise as given. Anything else, which is not a resource, is as it is too, to be refused as it is.
+  static String normalized(String target) {
+    if (target == null || isValidClientId(target) || !isValidResource(target))
+      return target;
+    URI uri = URI.create(target);
+    String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
+    if (uri.isOpaque() || uri.getHost() == null)
+      return scheme + ":" + uri.getRawSchemeSpecificPart();
+    int port = uri.getPort();
+    boolean defaultPort = port == 443 && scheme.equals("https") || port == 80 && scheme.equals("http");
+    String path = uri.getRawPath() != null ? uri.getRawPath() : "";
+    while (path.endsWith("/"))
+      path = path.substring(0, path.length() - 1);
+    return scheme + "://"
+        + (uri.getRawUserInfo() != null ? uri.getRawUserInfo() + "@" : "")
+        + uri.getHost().toLowerCase(Locale.ROOT)
+        + (port != -1 && !defaultPort ? ":" + port : "")
+        + path
+        + (uri.getRawQuery() != null ? "?" + uri.getRawQuery() : "");
+  }
+
   int maxRedirectUriLength = 2000;
 
   /// A redirect URI is an absolute https URI without a fragment, RFC 6749 section 3.1.2. Plain http is allowed only to
@@ -377,12 +403,15 @@ public interface Clients {
   }
 
   /// Checks that the resource of a registration is not taken before its client id is claimed, so that a registration
-  /// refused for its resource doesn't take the client id. The resource is claimed once the client id is.
+  /// refused for its resource doesn't take the client id. The resource is claimed once the client id is. A resource
+  /// taken by a client of the same client id is a client id taken, e.g. of a client imported again.
   private static TransitionModel<Tuple2<RegistrationRequest, EntityId>, Void> resourceChecked() {
     return onEvent(ResourceRegistrationRequested).to(States.Accepted)
         .assembleInput()
         .trigger(ClientLookedUp).on(Client).identifiedBy(d -> idEvent(ResourceClaimed, d.t1().registration().resource()))
-        .when(d -> found(d.t2()) != null).then(resourceTaken(), d -> d.t1().t1().registration())
+        .map(d -> tuple(d.t1(), found(d.t2())))
+        .when(d -> d.t2() != null && d.t2().clientId().equals(d.t1().t1().registration().clientId())).then(clientIdTaken(), d -> d.t1().t1().registration())
+        .when(d -> d.t2() != null).then(resourceTaken(), d -> d.t1().t1().registration())
         .otherwise(clientIdClaimed(), Tuple2::t1);
   }
 
@@ -390,13 +419,7 @@ public interface Clients {
     return onEvent(ClientIdClaimRequested).to(States.Accepted)
         .assembleInput()
         .trigger(ClientIdClaimed).with(d -> d.t1().registration().clientId()).on(ClientIds).identifiedBy(d -> newEntityId(d.t2()))
-        .when(d -> d.t2().isIdExists()).then(
-            onEvent(RegistrationRejected).to(States.Rejected)
-                .assembleInput()
-                .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", "Client id " + d.clientId() + " is taken")).on(Request).identifiedBy(entityIdFromSession())
-                .output(Tuple2::t1),
-            d -> d.t1().t1().registration()
-        )
+        .when(d -> d.t2().isIdExists()).then(clientIdTaken(), d -> d.t1().t1().registration())
         .when(d -> d.t1().t1().registration().resource() != null).then(resourceClaimed(), Tuple2::t1)
         .otherwise(accepted(), Tuple2::t1);
   }
@@ -410,6 +433,13 @@ public interface Clients {
         .trigger(ResourceClaimed).with(d -> d.t1().registration().resource()).on(ClientIds).identifiedBy(d -> entityId(d.t2(), CreateIfNotExists))
         .when(d -> d.t2().isIdExists()).then(resourceTaken(), d -> d.t1().t1().registration())
         .otherwise(accepted(), Tuple2::t1);
+  }
+
+  private static TransitionModel<Registration, Registration> clientIdTaken() {
+    return onEvent(RegistrationRejected).to(States.Rejected)
+        .assembleInput()
+        .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", "Client id " + d.clientId() + " is taken")).on(Request).identifiedBy(entityIdFromSession())
+        .output(Tuple2::t1);
   }
 
   private static TransitionModel<Registration, Registration> resourceTaken() {

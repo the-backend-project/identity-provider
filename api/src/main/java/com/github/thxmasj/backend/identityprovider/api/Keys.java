@@ -162,8 +162,9 @@ final class Keys {
   }
 
   /// The claims of the subject token of a token exchange, if it is an access token issued by this identity provider
-  /// which is valid, as [#verify(String)] finds it, whatever its audience, which the token exchange checks. A token
-  /// bound by DPoP is accepted without a proof, as RFC 8693 asks for none: the client exchanging it got it with a proof
+  /// which is valid, as [#verify(String)] finds it, whatever its audience, which the token exchange checks. The
+  /// configured audience is left out of its audience, as every token for no resource has it, so that a client whose
+  /// client id or resource it is can't exchange them all. A token bound by DPoP is accepted without a proof, as RFC 8693 asks for none: the client exchanging it got it with a proof
   /// for itself, and can't make one for the identity provider, and only a client in its `aud` can exchange it.
   Optional<Tokens.SubjectToken> subjectToken(String token) {
     if (verify(token).isEmpty())
@@ -180,7 +181,7 @@ final class Keys {
           claims.getSubject(),
           claims.getStringClaim("client_id"),
           claims.getStringClaim("scope"),
-          claims.getAudience(),
+          claims.getAudience().stream().filter(aud -> !aud.equals(audience)).toList(),
           claims.getExpirationTime().toInstant().getEpochSecond(),
           claims.getJSONObjectClaim("act"),
           clientClaims

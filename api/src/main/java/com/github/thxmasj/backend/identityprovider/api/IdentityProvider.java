@@ -220,13 +220,17 @@ public final class IdentityProvider {
         body.put("token_exchange_targets", client.tokenExchangeTargets());
       HttpResponse<byte[]> response = register(stateMachine, inbox, "import", body, ImportedClients.Registrar, ImportedClients.secretHash(client));
       String name = client.clientId() + (client.name() != null ? " (" + client.name() + ")" : "");
-      switch (response.statusCode()) {
-        case 201 -> registered++;
-        case 409 -> System.out.println("Imported client " + name + " is already registered and is kept as is");
-        default -> throw new IllegalStateException(
+      // A client registered before, also with its resource, has its client id taken, while a resource taken is another
+      // client's, which the client can't be imported with, see Clients
+      boolean registeredBefore = response.statusCode() == 409 && new String(response.body(), UTF_8).contains("\"Client id ");
+      if (response.statusCode() == 201)
+        registered++;
+      else if (registeredBefore)
+        System.out.println("Imported client " + name + " is already registered and is kept as is");
+      else
+        throw new IllegalStateException(
             "Failed to import client " + name + ": " + response.statusCode() + " " + new String(response.body(), UTF_8)
         );
-      }
     }
     if (!clients.isEmpty())
       System.out.println("Imported " + clients.size() + " clients, of which " + registered + " were registered now");

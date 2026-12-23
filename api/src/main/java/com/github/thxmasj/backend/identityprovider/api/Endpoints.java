@@ -61,7 +61,7 @@ final class Endpoints {
   /// The headers keeping a response out of caches, RFC 6749 section 5.1
   private static final Headers noCache = Headers.builder().add("Cache-Control", "no-store").add("Pragma", "no-cache").build();
   /// The token type of an access token, RFC 8693 section 3, the only type of token exchanged
-  static final String AccessTokenType = "urn:ietf:params:oauth:token-type:access_token";
+  private static final String AccessTokenType = "urn:ietf:params:oauth:token-type:access_token";
   /// The value of [Inbox#InternalHeader] of the registrations of the identity provider itself, which no other request
   /// knows, as it is generated for the process and masked in the event log
   private static final String internalKey = Secrets.generate();
@@ -364,7 +364,7 @@ final class Endpoints {
     if (grantType.equals(Clients.ClientCredentials)) {
       if (form.containsKey("scope") && !Scopes.isValid(form.get("scope")))
         return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_scope", "scope must be a space separated list of scopes");
-      return new TokenEndpointRequest(null, new Tokens.Request(clientId, secretHash(clientId, secret), assertion, form.get("scope"), verifiedProof, form.get("resource")), null, null);
+      return new TokenEndpointRequest(null, new Tokens.Request(clientId, secretHash(clientId, secret), assertion, form.get("scope"), verifiedProof, Clients.normalized(form.get("resource"))), null, null);
     }
     String code = form.get("code");
     String verifier = form.get("code_verifier");
@@ -382,7 +382,7 @@ final class Endpoints {
         form.get("redirect_uri"),
         verifier != null ? Secrets.hash(verifier) : null,
         verifiedProof,
-        form.get("resource")
+        Clients.normalized(form.get("resource"))
     ), null);
   }
 
@@ -417,7 +417,7 @@ final class Endpoints {
         assertion,
         verified.orElse(null),
         verified.isEmpty() ? "The subject token is not a valid access token of the identity provider" : null,
-        target,
+        Clients.normalized(target),
         form.get("scope"),
         proof
     ));

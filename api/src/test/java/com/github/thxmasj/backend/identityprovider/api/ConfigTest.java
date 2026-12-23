@@ -145,6 +145,7 @@ public class ConfigTest {
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"grant_types\": [\"authorization_code\"], \"redirect_uris\": [\"http://app.example.com/callback\"]}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"redirect_uris\": [\"https://app.example.com/callback\"]}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"no-uri\"}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"https://x.example.com\"}, {\"client_id\": \"b\", \"secret_hash\": \"%s\", \"resource\": \"HTTPS://x.example.com/\"}]".formatted(hash, hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"https://mcp.example.com/#fragment\"}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"grant_types\": [\"urn:ietf:params:oauth:grant-type:token-exchange\"]}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"token_exchange_targets\": [\"orders\"]}]".formatted(hash),

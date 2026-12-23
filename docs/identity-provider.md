@@ -103,7 +103,8 @@ use its grant types, and is otherwise refused with `unauthorized_client`:
 
 A client which is a service that receives tokens may have a `resource`, the URI the tokens for it name it by, as the
 [resource indicators](#resource-indicators) of RFC 8707 do, e.g. the URL of an MCP server. It is unique: a
-registration with the resource of another client is refused with 409.
+registration with the resource of another client is refused with 409, and one with the resource and client id of a
+client registered before as a client id taken.
 
 Not supported are other grant types, e.g. `refresh_token`, which are refused with `unsupported_grant_type`, the method
 `client_secret_post`, as a secret in the form is refused, public clients, of the method `none`, and keys a client
@@ -409,7 +410,10 @@ verified token as any other claim.
 A token request may name the service the token is for by its resource, `resource`, as in
 [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707): the resource of a client (see [Clients](#clients)), an absolute URI
 without a fragment of at most 1000 ASCII characters. The token's `aud` is then the resource, so that the service
-accepts only the tokens for it. A token request names one resource at most, as a token has one audience, and a
+accepts only the tokens for it. Resources are normalized where they are registered and where they are asked for, as
+the MCP authorization spec asks of the canonical URI of a server: the scheme and the host are lower case, a default
+port is dropped, and so are trailing slashes, so that `HTTPS://MCP.example.com:443/mcp/` is `https://mcp.example.com/mcp`.
+The rest of the path and the query are compared as they are. A token request names one resource at most, as a token has one audience, and a
 resource which is invalid or of no client is refused with `invalid_target`. A token request without a resource gets a
 token with the `aud` of `TOKEN_AUDIENCE`, if it is configured, as before there were resources.
 
@@ -436,12 +440,14 @@ the MCP authorization spec forbids. The service is a client with the grant
 by their resources or client ids, which the grant requires. The token request, authenticated as any other, has:
 
 - `subject_token`: an access token the identity provider issued, which must be valid and have the resource or client id
-  of the client in its `aud`, so that a service only exchanges the tokens sent to it.
+  of the client in its `aud`, so that a service only exchanges the tokens sent to it. `TOKEN_AUDIENCE` doesn't count,
+  as every token for no resource has it: a client whose client id or resource it is can't exchange them all.
 - `subject_token_type`: `urn:ietf:params:oauth:token-type:access_token`, the only type supported.
 - The target, as `resource`, its resource, or `audience`, its resource or client id, one of the two. A target of no
   client, or not one of the client's `token_exchange_targets`, is refused with `invalid_target`.
 - `scope`, optionally: some of the scopes of the subject token, or it is refused with `invalid_scope`. Without it, the
-  token gets all of them.
+  token gets all of them. The scope `client-registration` is never exchanged, as a client registers clients as itself:
+  it is left out of a token without `scope`, and asking for it is an `invalid_scope`.
 - `requested_token_type`, optionally, which can only be `urn:ietf:params:oauth:token-type:access_token`.
 
 ```http
@@ -797,7 +803,8 @@ The clients to import are a JSON array:
 | `token_exchange_targets` | Optional. The targets of the client, as for a registration. Required for the token exchange grant. |
 | `client_name` | Optional. Only logged. |
 
-Startup fails if the JSON is invalid, a field is unknown or invalid, a client id is repeated, or a client id is that of
+Startup fails if the JSON is invalid, a field is unknown or invalid, a client id or a resource is repeated, the resource
+of a client is another client's, or a client id is that of
 the bootstrap client. A client whose client id is taken, e.g. by an earlier start, is kept as is and logged: changing
 the subject, scope or secret hash of an imported client has no effect once it is registered, and a changed secret hash
 locks the client out, as the token endpoint verifies secrets against the hash in the configuration. Likewise, a client id taken by

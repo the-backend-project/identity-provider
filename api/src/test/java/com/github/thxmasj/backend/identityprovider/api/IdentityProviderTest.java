@@ -3,6 +3,7 @@ package com.github.thxmasj.backend.identityprovider.api;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.github.thxmasj.backend.core.DataType;
 import com.github.thxmasj.backend.core.EntityType;
@@ -1343,6 +1344,30 @@ public class IdentityProviderTest {
   }
 
   @Test
+  public void whenResourceIsRegisteredThenItIsNormalized() throws Exception {
+    HttpResponse<String> registered = register(Map.of("client_id", "normalized-api", "resource", "HTTPS://Normalized.Example.com:443/mcp/"));
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    assertThat(json(registered).get("resource").asString()).isEqualTo("https://normalized.example.com/mcp");
+    String secret = register("normalized-caller", "a");
+
+    JsonNode response = json(token("normalized-caller", secret, "grant_type=client_credentials&resource=" + encode("https://NORMALIZED.example.com/mcp/")));
+
+    assertThat(claims(response).getAudience()).containsExactly("https://normalized.example.com/mcp");
+    assertThat(register(Map.of("client_id", "normalized-again", "resource", "https://normalized.example.com/mcp")).statusCode()).isEqualTo(409);
+  }
+
+  @Test
+  public void whenImportedClientsHaveResourcesThenATakenResourceFailsTheImportAndAClientImportedBeforeIsKept() {
+    var mcp = ImportedClients.parse("[{\"client_id\": \"imported-mcp\", \"secret_hash\": \"" + legacyHash + "\", \"resource\": \"https://imported-mcp.example.com\"}]", "test");
+    IdentityProvider.importClients(stateMachine, inbox, mcp);
+    assertThatNoException().isThrownBy(() -> IdentityProvider.importClients(stateMachine, inbox, mcp));
+
+    var other = ImportedClients.parse("[{\"client_id\": \"imported-other\", \"secret_hash\": \"" + legacyHash + "\", \"resource\": \"https://imported-mcp.example.com\"}]", "test");
+
+    assertThatThrownBy(() -> IdentityProvider.importClients(stateMachine, inbox, other)).hasMessageContaining("Resource https://imported-mcp.example.com is taken");
+  }
+
+  @Test
   public void whenUserSignsInForResourceThenTheAccessTokenIsForIt() throws Exception {
     assertThat(register(Map.of("client_id", "signin-api", "resource", "https://signin-api.example.com")).statusCode()).isEqualTo(201);
     String secret = registerWebApp("resource-webapp");
@@ -1478,6 +1503,22 @@ public class IdentityProviderTest {
 
     assertThat(response.statusCode()).isEqualTo(400);
     assertThat(json(response).get("error").asString()).isEqualTo("invalid_scope");
+  }
+
+  @Test
+  public void whenSubjectTokenHasTheRegistrationScopeThenItIsNotExchanged() throws Exception {
+    assertThat(register(Map.of("client_id", "registrar-target", "scope", "a")).statusCode()).isEqualTo(201);
+    String secret = registerExchanger("registrar-mcp", "https://registrar-mcp.example.com", List.of("registrar-target"));
+    String subjectToken = subjectToken("https://registrar-mcp.example.com", "a " + Clients.RegistrationScope);
+
+    HttpResponse<String> all = exchange("registrar-mcp", secret, subjectToken, "audience=registrar-target");
+    HttpResponse<String> registration = exchange("registrar-mcp", secret, subjectToken, "audience=registrar-target&scope=" + Clients.RegistrationScope);
+
+    assertThat(all.statusCode()).as(all.body()).isEqualTo(200);
+    assertThat(json(all).get("scope").asString()).isEqualTo("a");
+    assertThat(registration.statusCode()).isEqualTo(400);
+    assertThat(json(registration).get("error").asString()).isEqualTo("invalid_scope");
+    assertThat(registration(UUID.randomUUID().toString(), "a", null, json(all).get("access_token").asString()).statusCode()).isEqualTo(403);
   }
 
   @Test

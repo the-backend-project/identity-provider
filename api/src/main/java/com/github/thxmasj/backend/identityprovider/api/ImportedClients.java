@@ -80,10 +80,13 @@ final class ImportedClients {
       throw new IllegalArgumentException(source + " is not a JSON array");
     var clients = new ArrayList<ImportedClient>();
     var clientIds = new HashSet<String>();
+    var resources = new HashSet<String>();
     for (int i = 0; i < array.size(); i++) {
       ImportedClient client = client(array.get(i), source + " [" + i + "]");
       if (!clientIds.add(client.clientId()))
         throw new IllegalArgumentException(source + " [" + i + "]: client_id " + client.clientId() + " is duplicated");
+      if (client.resource() != null && !resources.add(client.resource()))
+        throw new IllegalArgumentException(source + " [" + i + "]: resource " + client.resource() + " is duplicated");
       clients.add(client);
     }
     return List.copyOf(clients);
@@ -115,11 +118,11 @@ final class ImportedClients {
     List<String> targets = strings(node, "token_exchange_targets", source);
     grantTypes = grantTypes != null ? grantTypes.stream().distinct().toList() : List.of(Clients.ClientCredentials);
     redirectUris = redirectUris != null ? redirectUris.stream().distinct().toList() : List.of();
-    targets = targets != null ? targets.stream().distinct().toList() : List.of();
-    String invalidGrant = Clients.invalidGrant(grantTypes, redirectUris, targets);
+    String invalidGrant = Clients.invalidGrant(grantTypes, redirectUris, targets != null ? targets : List.of());
     if (invalidGrant != null)
       throw new IllegalArgumentException(source + ": " + invalidGrant + ", for " + clientId);
-    return new ImportedClient(clientId, secretHash, subject, scope != null ? scope : "", string(node, "client_name", source), grantTypes, redirectUris, resource, targets);
+    targets = targets != null ? targets.stream().map(Clients::normalized).distinct().toList() : List.of();
+    return new ImportedClient(clientId, secretHash, subject, scope != null ? scope : "", string(node, "client_name", source), grantTypes, redirectUris, Clients.normalized(resource), targets);
   }
 
   /// The strings of an array field, or null if it is absent or null
