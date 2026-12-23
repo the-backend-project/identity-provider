@@ -273,19 +273,33 @@ public interface Clients {
       return target;
     URI uri = URI.create(target);
     String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
-    if (uri.isOpaque() || uri.getHost() == null)
+    if (uri.isOpaque())
       return scheme + ":" + uri.getRawSchemeSpecificPart();
-    int port = uri.getPort();
-    boolean defaultPort = port == 443 && scheme.equals("https") || port == 80 && scheme.equals("http");
     String path = uri.getRawPath() != null ? uri.getRawPath() : "";
     while (path.endsWith("/"))
       path = path.substring(0, path.length() - 1);
-    return scheme + "://"
-        + (uri.getRawUserInfo() != null ? uri.getRawUserInfo() + "@" : "")
-        + uri.getHost().toLowerCase(Locale.ROOT)
-        + (port != -1 && !defaultPort ? ":" + port : "")
+    return scheme + ":"
+        + (uri.getRawAuthority() != null ? "//" + normalizedAuthority(scheme, uri.getRawAuthority()) : "")
         + path
         + (uri.getRawQuery() != null ? "?" + uri.getRawQuery() : "");
+  }
+
+  /// The authority of a resource with its host in lower case and without a default port. It is taken apart here, not
+  /// by [URI], which has no host for a name it doesn't take for a host name, e.g. one with an underscore, as many
+  /// names of services in Docker have.
+  private static String normalizedAuthority(String scheme, String authority) {
+    int at = authority.lastIndexOf('@');
+    String userInfo = authority.substring(0, at + 1);
+    String host = authority.substring(at + 1);
+    String port = "";
+    // The colon of a port, not one of an IPv6 address in brackets
+    int colon = host.lastIndexOf(':');
+    if (colon > host.lastIndexOf(']')) {
+      port = host.substring(colon + 1);
+      host = host.substring(0, colon);
+    }
+    boolean defaultPort = port.isEmpty() || port.equals("443") && scheme.equals("https") || port.equals("80") && scheme.equals("http");
+    return userInfo + host.toLowerCase(Locale.ROOT) + (defaultPort ? "" : ":" + port);
   }
 
   int maxRedirectUriLength = 2000;

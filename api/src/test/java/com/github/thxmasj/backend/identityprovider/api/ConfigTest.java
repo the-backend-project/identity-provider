@@ -155,6 +155,21 @@ public class ConfigTest {
   }
 
   @Test
+  public void whenImportedClientHasTheConfiguredAudienceThenFails() {
+    String exchange = "urn:ietf:params:oauth:grant-type:token-exchange";
+    for (String json : List.of(
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"HTTPS://API.example.com/\"}]".formatted(hash),
+        "[{\"client_id\": \"api\", \"secret_hash\": \"%s\", \"grant_types\": [\"%s\"], \"token_exchange_targets\": [\"b\"]}]".formatted(hash, exchange)
+    ))
+      assertThatThrownBy(() -> Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "CLIENTS", json, "TOKEN_AUDIENCE", json.contains("resource") ? "https://api.example.com" : "api")))
+          .as(json)
+          .hasMessageContaining("audience of the tokens for no resource");
+    // A client of no token exchange may have it as its client id, as before resources
+    String api = "[{\"client_id\": \"api\", \"secret_hash\": \"%s\"}]".formatted(hash);
+    assertThat(Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "CLIENTS", api, "TOKEN_AUDIENCE", "api")).clients()).hasSize(1);
+  }
+
+  @Test
   public void whenClientsAreAmbiguousOrMissingThenFails() {
     String json = "[{\"client_id\": \"admin\", \"secret_hash\": \"%s\"}]".formatted(hash);
     assertThatThrownBy(() -> Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "CLIENTS", json, "CLIENTS_FILE", "/clients.json")))

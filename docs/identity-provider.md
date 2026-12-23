@@ -104,7 +104,10 @@ use its grant types, and is otherwise refused with `unauthorized_client`:
 A client which is a service that receives tokens may have a `resource`, the URI the tokens for it name it by, as the
 [resource indicators](#resource-indicators) of RFC 8707 do, e.g. the URL of an MCP server. It is unique: a
 registration with the resource of another client is refused with 409, and one with the resource and client id of a
-client registered before as a client id taken.
+client registered before as a client id taken. A resource can't be `TOKEN_AUDIENCE`, which would not tell the tokens
+for the client from those for no resource, nor can the client id of a client of the token exchange grant, which could
+then exchange none of the tokens sent to it (see [Token exchange](#token-exchange)): such a registration is refused
+with 400, and such an imported client fails startup.
 
 Not supported are other grant types, e.g. `refresh_token`, which are refused with `unsupported_grant_type`, the method
 `client_secret_post`, as a secret in the form is refused, public clients, of the method `none`, and keys a client
@@ -412,7 +415,8 @@ A token request may name the service the token is for by its resource, `resource
 without a fragment of at most 1000 ASCII characters. The token's `aud` is then the resource, so that the service
 accepts only the tokens for it. Resources are normalized where they are registered and where they are asked for, as
 the MCP authorization spec asks of the canonical URI of a server: the scheme and the host are lower case, a default
-port is dropped, and so are trailing slashes, so that `HTTPS://MCP.example.com:443/mcp/` is `https://mcp.example.com/mcp`.
+port is dropped, and so are trailing slashes, so that `HTTPS://MCP.example.com:443/mcp/` is `https://mcp.example.com/mcp`,
+also for a host name with an underscore, as many service names in Docker have, e.g. `http://orders_api/mcp`.
 The rest of the path and the query are compared as they are. A token request names one resource at most, as a token has one audience, and a
 resource which is invalid or of no client is refused with `invalid_target`. A token request without a resource gets a
 token with the `aud` of `TOKEN_AUDIENCE`, if it is configured, as before there were resources.
@@ -441,7 +445,7 @@ by their resources or client ids, which the grant requires. The token request, a
 
 - `subject_token`: an access token the identity provider issued, which must be valid and have the resource or client id
   of the client in its `aud`, so that a service only exchanges the tokens sent to it. `TOKEN_AUDIENCE` doesn't count,
-  as every token for no resource has it: a client whose client id or resource it is can't exchange them all.
+  as every token for no resource has it, and no client of the grant may have it as its client id or resource.
 - `subject_token_type`: `urn:ietf:params:oauth:token-type:access_token`, the only type supported.
 - The target, as `resource`, its resource, or `audience`, its resource or client id, one of the two. A target of no
   client, or not one of the client's `token_exchange_targets`, is refused with `invalid_target`.
@@ -471,10 +475,12 @@ services the request came through:
 
 The response is the access token response, with `issued_token_type`, `urn:ietf:params:oauth:token-type:access_token`.
 A token exchange with a [DPoP](#dpop) proof gets a token bound to its key, so that the target can require DPoP of the
-service too. The subject token may be bound by DPoP itself, and is accepted without a proof, as RFC 8693 asks for none
-and the service can't make one with the key of the client it got the token from. A subject token which is invalid, has
+service too. A subject token bound by DPoP can only be exchanged with a proof, so that the token on behalf of the
+client is bound too, to the key of the service, as the service can't make a proof with the key of the client it got
+the token from. Without one the exchange is refused with `invalid_dpop_proof`. A subject token which is invalid, has
 expired or wasn't issued for the client is refused with `invalid_request`, as RFC 8693 section 2.2.2 says, with the
-reason in the event log only, after the client is authenticated. So is a request without the subject token or the
+reason in the event log only, after the client is authenticated: that the token has expired, if it is otherwise a
+valid access token of the identity provider, or else that it is not one. So is a request without the subject token or the
 target, or with an actor token, `actor_token`, which isn't supported. The token exchanged is not one of a user at the
 UserInfo endpoint, which refuses it as it does a token of a client.
 
@@ -731,7 +737,7 @@ The identity provider is configured by environment variables:
 | `ISSUER` | Required to serve. The URL the identity provider is reached at, which is the `iss` of its tokens, e.g. `https://idp.example.com`. |
 | `SIGNING_KEYS` | Required to serve. A JWK set with private RSA keys with key ids. The first key signs, and the public keys of all are published. To rotate, add the new key last, wait for the services to have fetched it, then move it first, and remove the old key once its tokens have expired. Services verifying the tokens with `AccessTokenVerifier.fetchingKeys` fetch the keys again in the background when they see a token signed with a key they don't know, at most every 30 seconds, and refuse that token, so publishing the key before signing with it avoids refused tokens. |
 | `TOKEN_LIFETIME_SECONDS` | How long the tokens are valid, access tokens and ID tokens. Default 300. |
-| `TOKEN_AUDIENCE` | The `aud` of the tokens for no resource (see [Resource indicators](#resource-indicators)). Default none. |
+| `TOKEN_AUDIENCE` | The `aud` of the tokens for no resource (see [Resource indicators](#resource-indicators)). Default none. No client may have it as its resource, nor a client of the token exchange grant as its client id (see [Clients](#clients)). |
 | `BOOTSTRAP_CLIENT_ID`, `BOOTSTRAP_CLIENT_SECRET` | A client registered at startup with the scope `client-registration`, so the first clients can be registered. The secret must have at least 32 characters. If the client id is taken, e.g. by an earlier start, the registered client is kept as is. |
 | `CLIENTS_FILE` | The path of a JSON file with clients to import at startup, see [Imported clients](#imported-clients) and below. |
 | `CLIENTS` | The JSON of `CLIENTS_FILE` itself, for when that is easier to provide. At most one of the two may be set. |

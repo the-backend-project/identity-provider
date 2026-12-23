@@ -1564,6 +1564,24 @@ public class IdentityProviderTest {
   }
 
   @Test
+  public void whenTokenBoundByDPoPIsExchangedThenAProofIsRequiredAndTheTokenIsBoundToItsKey() throws Exception {
+    assertThat(register(Map.of("client_id", "sender-app", "scope", "a")).statusCode()).isEqualTo(201);
+    String secret = registerExchanger("sender-mcp", "https://sender-mcp.example.com", List.of("sender-app"));
+    String subject = "subject-" + UUID.randomUUID();
+    HttpResponse<String> bound = dpopToken(subject, register(subject, "a"), "grant_type=client_credentials&resource=" + encode("https://sender-mcp.example.com"), tokenProof(ecKey()));
+    assertThat(bound.statusCode()).as(bound.body()).isEqualTo(200);
+    String form = exchangeForm(json(bound).get("access_token").asString(), "audience=sender-app");
+
+    HttpResponse<String> withoutProof = token("sender-mcp", secret, form);
+    HttpResponse<String> withProof = dpopToken("sender-mcp", secret, form, tokenProof(dpopKey));
+
+    assertThat(withoutProof.statusCode()).as(withoutProof.body()).isEqualTo(400);
+    assertThat(json(withoutProof).get("error").asString()).isEqualTo("invalid_dpop_proof");
+    assertThat(withProof.statusCode()).as(withProof.body()).isEqualTo(200);
+    assertThat(jkt(json(withProof))).isEqualTo(dpopKey.computeThumbprint().toString());
+  }
+
+  @Test
   public void whenUserInfoIsRequestedWithExchangedTokenThenRefused() throws Exception {
     assertThat(register(Map.of("client_id", "userinfo-app", "scope", "a")).statusCode()).isEqualTo(201);
     String secret = registerExchanger("userinfo-mcp", "https://userinfo-mcp.example.com", List.of("userinfo-app"));

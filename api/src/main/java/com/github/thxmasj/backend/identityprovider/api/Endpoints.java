@@ -416,7 +416,7 @@ final class Endpoints {
         secretHash(clientId, secret),
         assertion,
         verified.orElse(null),
-        verified.isEmpty() ? "The subject token is not a valid access token of the identity provider" : null,
+        verified.isEmpty() ? keys.invalidSubjectToken(subjectToken) : null,
         Clients.normalized(target),
         form.get("scope"),
         proof
@@ -483,10 +483,14 @@ final class Endpoints {
   Validated<Clients.RegistrationRequest> registration(HttpRequest<byte[]> request) {
     String secret = Secrets.generate();
     Validated<Clients.Registration> registration = Inbox.registration(request, Secrets.hash(secret));
+    if (registration.isInvalid())
+      return invalid(registration.invalidReason());
+    Clients.Registration client = registration.validValue();
+    String configuredAudience = Inbox.configuredAudience(client.clientId(), client.resource(), client.grantTypes(), keys.audience());
+    if (configuredAudience != null)
+      return invalid(configuredAudience);
     // A client of private_key_jwt has no secret
-    return registration.isInvalid() ?
-        invalid(registration.invalidReason()) :
-        valid(new Clients.RegistrationRequest(registration.validValue(), registration.validValue().secretHash() != null ? secret : null));
+    return valid(new Clients.RegistrationRequest(client, client.secretHash() != null ? secret : null));
   }
 
   /// The client information response of RFC 7591 section 3.2.1, with the secret, which is not to be cached

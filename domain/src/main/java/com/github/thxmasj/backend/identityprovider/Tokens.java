@@ -131,7 +131,8 @@ public interface Tokens {
   /// @param act       its `act`, if it was exchanged before, or null
   /// @param claims    its claims which the identity provider doesn't set, the claims of a client, see
   ///                  [Registration#claims()]
-  record SubjectToken(String id, String subject, String clientId, String scope, List<String> audience, long expiresAt, Map<String, Object> act, Map<String, Object> claims) {
+  /// @param jkt       the thumbprint of the key it is bound to by DPoP, its `cnf.jkt`, or null for a bearer token
+  record SubjectToken(String id, String subject, String clientId, String scope, List<String> audience, long expiresAt, Map<String, Object> act, Map<String, Object> claims, String jkt) {
 
     public SubjectToken {
       scope = scope != null ? scope : "";
@@ -498,6 +499,12 @@ public interface Tokens {
         .when(d -> d.t1().t1().subjectToken().expiresAt() <= d.t1().t3().toEpochSecond()).then(
             refuse(),
             d -> exchangeRefusal(d.t1().t1(), "invalid_request", "The subject token is invalid", "The subject token has expired")
+        )
+        // A token bound by DPoP is exchanged for one bound by DPoP, to the key of the client exchanging it, so that
+        // the token on its behalf can't be used by anyone who gets hold of it either
+        .when(d -> d.t1().t1().subjectToken().jkt() != null && d.t1().t1().proof() == null).then(
+            refuse(),
+            d -> exchangeRefusal(d.t1().t1(), "invalid_dpop_proof", "The subject token is bound by DPoP, so the client must send a DPoP proof", null)
         )
         .when(d -> d.t1().t1().scope() != null && !Scopes.parse(d.t1().t1().subjectToken().scope()).containsAll(Scopes.parse(d.t1().t1().scope()))).then(
             refuse(),

@@ -7,6 +7,7 @@ import com.github.thxmasj.backend.identityprovider.Tokens;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
@@ -20,8 +21,37 @@ public class ResourcesTest {
     assertThat(Clients.normalized("http://localhost:80/Path/A?q=B")).isEqualTo("http://localhost/Path/A?q=B");
     assertThat(Clients.normalized("https://mcp.example.com:8443/mcp")).isEqualTo("https://mcp.example.com:8443/mcp");
     assertThat(Clients.normalized("URN:Example:Resource")).isEqualTo("urn:Example:Resource");
+    // A host java.net.URI doesn't take for a host name, as a service name in Docker with an underscore
+    assertThat(Clients.normalized("HTTP://Orders_API:80/mcp/")).isEqualTo("http://orders_api/mcp");
+    assertThat(Clients.normalized("http://user@Orders_API:8080/mcp")).isEqualTo("http://user@orders_api:8080/mcp");
+    assertThat(Clients.normalized("https://[::1]:443/mcp")).isEqualTo("https://[::1]/mcp");
+    assertThat(Clients.normalized("https://[::1]:8443/mcp")).isEqualTo("https://[::1]:8443/mcp");
     // A client id is as it is
     assertThat(Clients.normalized("Orders-API")).isEqualTo("Orders-API");
+  }
+
+  @Test
+  public void aSubjectTokenWhichHasExpiredIsToldFromOneWhichIsNotValid() {
+    var keys = new Keys(Keys.generate(), URI.create("https://idp.example.com"), null, Clock.systemUTC());
+    var otherKeys = new Keys(Keys.generate(), URI.create("https://idp.example.com"), null, Clock.systemUTC());
+    long now = Instant.now().getEpochSecond();
+    String expired = keys.sign(new Tokens.IssuedToken(UUID.randomUUID().toString(), "a", "a", "x", now - 600, now - 300, null, null, "https://mcp.example.com", null));
+    String expiredOfOthers = otherKeys.sign(new Tokens.IssuedToken(UUID.randomUUID().toString(), "a", "a", "x", now - 600, now - 300, null, null, "https://mcp.example.com", null));
+
+    assertThat(keys.subjectToken(expired)).isEmpty();
+    assertThat(keys.invalidSubjectToken(expired)).isEqualTo("The subject token has expired");
+    assertThat(keys.invalidSubjectToken(expiredOfOthers)).isEqualTo("The subject token is not a valid access token of the identity provider");
+    assertThat(keys.invalidSubjectToken("not a token")).isEqualTo("The subject token is not a valid access token of the identity provider");
+  }
+
+  @Test
+  public void aClientCantHaveTheConfiguredAudience() {
+    List<String> exchange = List.of(Clients.TokenExchange);
+    assertThat(Inbox.configuredAudience("a", "https://api.example.com", List.of(), "https://api.example.com")).isNotNull();
+    assertThat(Inbox.configuredAudience("api", null, exchange, "api")).isNotNull();
+    // Unless it is a client of no token exchange, by its client id, or there is no configured audience
+    assertThat(Inbox.configuredAudience("api", null, List.of(Clients.ClientCredentials), "api")).isNull();
+    assertThat(Inbox.configuredAudience("a", "https://api.example.com", exchange, null)).isNull();
   }
 
   @Test

@@ -20,6 +20,7 @@ import java.net.URI;
 import java.text.ParseException;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -56,6 +57,11 @@ final class Keys {
     this.audience = audience;
     this.verifier = new AccessTokenVerifier(keys.toPublicJWKSet().toString(), issuer, null, clock);
     this.clock = clock;
+  }
+
+  /// The `aud` of the access tokens for no resource, or null if they have none
+  String audience() {
+    return audience;
   }
 
   /// A JWK set with a new private key, for the `generate-key` command
@@ -161,13 +167,31 @@ final class Keys {
     return verifier.verify(token);
   }
 
+  /// Why a subject token is not one [#subjectToken(String)] accepts, for the event log: that it has expired, if it
+  /// would be valid before it expired, or else that it is not a valid access token of the identity provider
+  String invalidSubjectToken(String token) {
+    try {
+      SignedJWT jwt = SignedJWT.parse(token);
+      Date expiresAt = jwt.getJWTClaimsSet().getExpirationTime();
+      if (expiresAt != null && !expiresAt.toInstant().isAfter(clock.instant())) {
+        var beforeExpiry = Clock.fixed(expiresAt.toInstant().minusSeconds(1), ZoneOffset.UTC);
+        if (new AccessTokenVerifier(keys.toPublicJWKSet().toString(), issuer, null, beforeExpiry).verify(token).isPresent())
+          return "The subject token has expired";
+      }
+    } catch (ParseException e) {
+      // Not a JWT
+    }
+    return "The subject token is not a valid access token of the identity provider";
+  }
+
   /// The claims of the subject token of a token exchange, if it is an access token issued by this identity provider
   /// which is valid, as [#verify(String)] finds it, whatever its audience, which the token exchange checks. The
   /// configured audience is left out of its audience, as every token for no resource has it, so that a client whose
-  /// client id or resource it is can't exchange them all. A token bound by DPoP is accepted without a proof, as RFC 8693 asks for none: the client exchanging it got it with a proof
-  /// for itself, and can't make one for the identity provider, and only a client in its `aud` can exchange it.
+  /// client id or resource it is can't exchange them all. A token bound by DPoP has the thumbprint of its key, so that
+  /// the token exchange can bind the token it issues too.
   Optional<Tokens.SubjectToken> subjectToken(String token) {
-    if (verify(token).isEmpty())
+    Optional<AccessToken> verified = verify(token);
+    if (verified.isEmpty())
       return Optional.empty();
     try {
       SignedJWT jwt = SignedJWT.parse(token);
@@ -184,7 +208,8 @@ final class Keys {
           claims.getAudience().stream().filter(aud -> !aud.equals(audience)).toList(),
           claims.getExpirationTime().toInstant().getEpochSecond(),
           claims.getJSONObjectClaim("act"),
-          clientClaims
+          clientClaims,
+          verified.get().jkt()
       ));
     } catch (ParseException e) {
       return Optional.empty();

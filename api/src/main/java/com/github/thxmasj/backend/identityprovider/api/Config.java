@@ -99,7 +99,7 @@ public record Config(
         Duration.ofSeconds(Long.parseLong(env.getOrDefault("TOKEN_LIFETIME_SECONDS", "300"))),
         env.get("TOKEN_AUDIENCE"),
         bootstrapClient(env),
-        importedClients(env),
+        importedClients(env, env.get("TOKEN_AUDIENCE")),
         upstreams(env),
         upstreamTimeout(env)
     );
@@ -181,11 +181,16 @@ public record Config(
     return timeout;
   }
 
-  private static List<ImportedClient> importedClients(Map<String, String> env) {
+  private static List<ImportedClient> importedClients(Map<String, String> env, String audience) {
     List<ImportedClient> clients = ImportedClients.fromEnvironment(env);
     String bootstrapId = env.get("BOOTSTRAP_CLIENT_ID");
     if (clients.stream().anyMatch(client -> client.clientId().equals(bootstrapId)))
       throw new IllegalArgumentException("The bootstrap client " + bootstrapId + " can't also be imported");
+    for (ImportedClient client : clients) {
+      String configuredAudience = Inbox.configuredAudience(client.clientId(), client.resource(), client.grantTypes(), audience);
+      if (configuredAudience != null)
+        throw new IllegalArgumentException("Imported client " + client.clientId() + ": " + configuredAudience);
+    }
     return clients;
   }
 
