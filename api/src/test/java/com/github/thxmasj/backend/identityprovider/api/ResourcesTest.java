@@ -27,8 +27,13 @@ public class ResourcesTest {
     assertThat(Clients.normalized("https://[::1]:8443/mcp")).isEqualTo("https://[::1]:8443/mcp");
     // An empty query is none, RFC 3986 section 6.2.3
     assertThat(Clients.normalized("https://mcp.example.com/mcp?")).isEqualTo("https://mcp.example.com/mcp");
+    // A port is read as a number, as the library that verifies the audience reads it
+    assertThat(Clients.normalized("https://mcp.example.com:0443/mcp")).isEqualTo("https://mcp.example.com/mcp");
     // A client id is as it is
     assertThat(Clients.normalized("Orders-API")).isEqualTo("Orders-API");
+    // A resource whose normalized form is no URI is no resource, and is as it is, to be refused
+    assertThat(Clients.isValidResource("x:/")).isFalse();
+    assertThat(Clients.normalized("x:/")).isEqualTo("x:/");
   }
 
   @Test

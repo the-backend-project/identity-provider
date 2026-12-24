@@ -361,6 +361,10 @@ final class Endpoints {
       return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_target", "resource must be an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters");
     if (grantType.equals(Clients.TokenExchange))
       return tokenExchange(form, clientId, secret, assertion, verifiedProof);
+    // RFC 8693 defines audience for the token exchange only. A client that names its target with it in another grant is
+    // refused, rather than given a token for another audience without knowing.
+    if (form.containsKey("audience"))
+      return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_request", "audience is only for the token exchange grant: name the resource with resource");
     if (grantType.equals(Clients.ClientCredentials)) {
       if (form.containsKey("scope") && !Scopes.isValid(form.get("scope")))
         return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_scope", "scope must be a space separated list of scopes");

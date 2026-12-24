@@ -418,17 +418,19 @@ A token request may name the service the token is for by its resource, `resource
 [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707): the resource of a client (see [Clients](#clients)), an absolute URI
 without a fragment of at most 1000 ASCII characters. The token's `aud` is then the resource, so that the service
 accepts only the tokens for it. Resources are normalized where they are registered and where they are asked for, as
-the MCP authorization spec asks of the canonical URI of a server: the scheme and the host are lower case, a default
-port is dropped, and so are trailing slashes, so that `HTTPS://MCP.example.com:443/mcp/` is `https://mcp.example.com/mcp`,
+the MCP authorization spec asks of the canonical URI of a server, with `Resources.normalized` of the backend's
+http-inbox: the scheme and the host are lower case, a default port is dropped, also when written with leading zeros
+(`:0443`), and so are trailing slashes, so that `HTTPS://MCP.example.com:443/mcp/` is `https://mcp.example.com/mcp`,
 also for a host name with an underscore, as many service names in Docker have, e.g. `http://orders_api/mcp`.
 An empty query is dropped too, as the same as none. The rest of the path and the query are compared as they are. A
-token request names one resource at most, as a token has one audience, and a resource which is invalid or of no client
-is refused with `invalid_target`.
+URI whose normalized form is no URI, such as `x:/`, is no resource. A token request names one resource at most, as a
+token has one audience, and a resource which is invalid or of no client is refused with `invalid_target`. The
+parameter `audience` is only for a [token exchange](#token-exchange): a token request of another grant that has it is
+refused with `invalid_request`, rather than given a token for another audience.
 
-The `aud` of a token is its resource normalized, so a service checks it against its resource in that form:
-`AccessTokenVerifier` compares it exactly, and a service configured with `https://orders.example.com/` would refuse
-the tokens for `https://orders.example.com` (see
-[the-backend-project/backend#618](https://github.com/the-backend-project/backend/issues/618)).
+The `aud` of a token is its resource normalized. `AccessTokenVerifier` of the backend normalizes its configured
+audience and the `aud` of a token the same way before comparing them, so a service configured with
+`https://orders.example.com/` accepts the tokens for `https://orders.example.com`.
 
 A token request without a resource gets a token for the `default_resource` of its client, if it has one (see
 [Clients](#clients)), unless it asks for the scope `client-registration`, so that a registrar with a default resource

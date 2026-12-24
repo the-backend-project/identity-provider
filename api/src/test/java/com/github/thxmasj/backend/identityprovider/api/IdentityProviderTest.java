@@ -1356,7 +1356,7 @@ public class IdentityProviderTest {
   @Test
   public void whenResourceIsUnknownOrInvalidThenInvalidTarget() throws Exception {
     String secret = register("unknown-resource-caller", "a");
-    for (String resource : List.of("https://unknown.example.com", "https://orders.example.com/#fragment", "orders-api", "relative/path")) {
+    for (String resource : List.of("https://unknown.example.com", "https://orders.example.com/#fragment", "orders-api", "relative/path", "x:/")) {
       HttpResponse<String> response = token("unknown-resource-caller", secret, "grant_type=client_credentials&resource=" + encode(resource));
       assertThat(response.statusCode()).as(resource).isEqualTo(400);
       assertThat(json(response).get("error").asString()).as(resource).isEqualTo("invalid_target");
@@ -1364,6 +1364,17 @@ public class IdentityProviderTest {
     HttpResponse<String> several = token("unknown-resource-caller", secret, "grant_type=client_credentials&resource=https%3A%2F%2Fa.example.com&resource=https%3A%2F%2Fb.example.com");
     assertThat(several.statusCode()).isEqualTo(400);
     assertThat(json(several).get("error").asString()).isEqualTo("invalid_request");
+  }
+
+  @Test
+  public void whenAudienceIsGivenOutsideATokenExchangeThenInvalidRequest() throws Exception {
+    String secret = register("audience-caller", "a");
+    HttpResponse<String> response = token("audience-caller", secret, "grant_type=client_credentials&audience=" + encode("https://orders.example.com"));
+    assertThat(response.statusCode()).isEqualTo(400);
+    assertThat(json(response).get("error").asString()).isEqualTo("invalid_request");
+    HttpResponse<String> code = token("audience-caller", secret, "grant_type=authorization_code&code=a-code&redirect_uri=" + encode("https://app.example.com/cb") + "&audience=orders-api");
+    assertThat(code.statusCode()).isEqualTo(400);
+    assertThat(json(code).get("error").asString()).isEqualTo("invalid_request");
   }
 
   @Test
@@ -1410,6 +1421,9 @@ public class IdentityProviderTest {
         Map.of("client_id", "invalid-resource", "resource", "not a uri"),
         Map.of("client_id", "invalid-resource", "resource", "relative"),
         Map.of("client_id", "invalid-resource", "resource", "https://example.com/#fragment"),
+        // Its normalized form, x:, is no URI
+        Map.of("client_id", "invalid-resource", "resource", "x:/"),
+        Map.of("client_id", "invalid-resource", "default_resource", "https:/"),
         Map.of("client_id", "invalid-resource", "resource", 42),
         Map.of("client_id", "invalid-resource", "grant_types", List.of(exchangeType)),
         Map.of("client_id", "invalid-resource", "token_exchange_targets", List.of("orders-api")),

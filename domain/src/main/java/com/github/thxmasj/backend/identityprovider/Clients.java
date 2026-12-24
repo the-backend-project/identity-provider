@@ -19,13 +19,13 @@ import com.github.thxmasj.backend.core.State;
 import com.github.thxmasj.backend.core.StateMachine.ProcessResult;
 import com.github.thxmasj.backend.core.TransitionModel;
 import com.github.thxmasj.backend.core.Tuples.Tuple2;
+import com.github.thxmasj.backend.http.inbox.Resources;
 import com.github.thxmasj.backend.identityprovider.Replies.Reply;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.Set;
@@ -254,8 +254,14 @@ public interface Clients {
   int maxResourceLength = 1000;
 
   /// A resource is an absolute URI without a fragment, RFC 8707 section 2, of ASCII characters, so that it fits an id.
-  /// It is never a client id, which can't have a colon.
+  /// It is never a client id, which can't have a colon. Its normalized form must be one too, so that the resource a
+  /// client registers, and the `aud` of its tokens, can be asked for again: `x:/` is not, as its normalized form `x:`
+  /// is no URI.
   static boolean isValidResource(String value) {
+    return isAbsoluteUri(value) && isAbsoluteUri(Resources.normalized(value));
+  }
+
+  private static boolean isAbsoluteUri(String value) {
     if (value == null || value.isEmpty() || value.length() > maxResourceLength || value.chars().anyMatch(c -> c <= ' ' || c >= 127))
       return false;
     try {
@@ -271,43 +277,12 @@ public interface Clients {
     return isValidClientId(target) || isValidResource(target);
   }
 
-  /// A target as it is registered and looked up: a client id as it is, and a resource normalized, so that a
-  /// resource names the same client however a client of the service writes it. The scheme and the host are lower case,
-  /// as they don't tell URIs apart, RFC 3986 section 6.2.2.1, a default port is dropped, and so is a trailing slash, as
-  /// the MCP authorization spec asks of the canonical URI of a server, and an empty query, as RFC 3986 section 6.2.3
-  /// says it is the same as none. The path, the query and an opaque URI are otherwise as given. Anything else, which is not a resource, is as it is too, to be refused as it is.
+  /// A target as it is registered and looked up: a client id as it is, and a resource in the normalized form of
+  /// [Resources#normalized(String)], which services compare the `aud` of their tokens in, so that a resource names the
+  /// same client however a client of the service writes it. Anything else, which is not a resource, is as it is too, to
+  /// be refused as it is.
   static String normalized(String target) {
-    if (target == null || isValidClientId(target) || !isValidResource(target))
-      return target;
-    URI uri = URI.create(target);
-    String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
-    if (uri.isOpaque())
-      return scheme + ":" + uri.getRawSchemeSpecificPart();
-    String path = uri.getRawPath() != null ? uri.getRawPath() : "";
-    while (path.endsWith("/"))
-      path = path.substring(0, path.length() - 1);
-    return scheme + ":"
-        + (uri.getRawAuthority() != null ? "//" + normalizedAuthority(scheme, uri.getRawAuthority()) : "")
-        + path
-        + (uri.getRawQuery() != null && !uri.getRawQuery().isEmpty() ? "?" + uri.getRawQuery() : "");
-  }
-
-  /// The authority of a resource with its host in lower case and without a default port. It is taken apart here, not
-  /// by [URI], which has no host for a name it doesn't take for a host name, e.g. one with an underscore, as many
-  /// names of services in Docker have.
-  private static String normalizedAuthority(String scheme, String authority) {
-    int at = authority.lastIndexOf('@');
-    String userInfo = authority.substring(0, at + 1);
-    String host = authority.substring(at + 1);
-    String port = "";
-    // The colon of a port, not one of an IPv6 address in brackets
-    int colon = host.lastIndexOf(':');
-    if (colon > host.lastIndexOf(']')) {
-      port = host.substring(colon + 1);
-      host = host.substring(0, colon);
-    }
-    boolean defaultPort = port.isEmpty() || port.equals("443") && scheme.equals("https") || port.equals("80") && scheme.equals("http");
-    return userInfo + host.toLowerCase(Locale.ROOT) + (defaultPort ? "" : ":" + port);
+    return isValidResource(target) ? Resources.normalized(target) : target;
   }
 
   int maxRedirectUriLength = 2000;
