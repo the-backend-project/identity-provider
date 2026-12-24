@@ -238,6 +238,8 @@ public final class IdentityProvider {
     }
     if (!clients.isEmpty())
       System.out.println("Imported " + clients.size() + " clients, of which " + registered + " were registered now");
+    for (String warning : ImportedClients.unknownDefaultResources(clients))
+      System.out.println("Warning: " + warning);
   }
 
   /// Registers a client as the registrar, by a registration of the identity provider itself

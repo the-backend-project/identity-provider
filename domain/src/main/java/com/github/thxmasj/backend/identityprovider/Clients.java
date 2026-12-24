@@ -423,7 +423,8 @@ public interface Clients {
 
   /// Claims the resource of a registration, in the id entity of its client id. The resource was free when it was
   /// checked, so it is only taken here by a registration of the same resource at the same time, found as the changes
-  /// are stored. The state machine then calculates the registration again from the start, as it claimed the client id
+  /// are stored: triggering an id event reads nothing, and it is found to exist only by the store refusing it. The state
+  /// machine then calculates the registration again from the start, as it claimed the client id
   /// before, so the check finds the resource taken, and the client id is not claimed.
   private static TransitionModel<Tuple2<RegistrationRequest, EntityId>, Void> resourceClaimed() {
     return onEvent(ResourceClaimRequested).to(States.Accepted)

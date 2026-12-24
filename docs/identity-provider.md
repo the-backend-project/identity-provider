@@ -111,7 +111,9 @@ A client may have a `default_resource`, the resource of a client, which its toke
 for a web app its authorization request, names none, as most clients of OAuth don't (see
 [Resource indicators](#resource-indicators)). It is normalized as a resource is, and isn't checked when the client is
 registered, so that clients whose default resources are each other's can be registered, or imported, in any order: a
-token request for a default resource which is no client's is refused with `invalid_target`.
+token request for a default resource which is no client's is refused with `invalid_target`. Startup logs a warning for
+an imported client whose default resource is the resource of no imported client, as it is then a mistake unless a
+client registered through `POST /clients` has it.
 
 Not supported are other grant types, e.g. `refresh_token`, which are refused with `unsupported_grant_type`, the method
 `client_secret_post`, as a secret in the form is refused, public clients, of the method `none`, and keys a client
@@ -433,8 +435,9 @@ audience and the `aud` of a token the same way before comparing them, so a servi
 `https://orders.example.com/` accepts the tokens for `https://orders.example.com`.
 
 A token request without a resource gets a token for the `default_resource` of its client, if it has one (see
-[Clients](#clients)), unless it asks for the scope `client-registration`, so that a registrar with a default resource
-still gets tokens for registering clients. Otherwise the token is for the identity provider itself, its UserInfo
+[Clients](#clients)), unless it asks for the scope `client-registration` alone, so that a registrar with a default
+resource still gets tokens for registering clients. A request for `client-registration` with other scopes gets a token
+for the default resource, and is refused with `invalid_scope`, as a token for a resource never has that scope. Otherwise the token is for the identity provider itself, its UserInfo
 endpoint and client registration, and has no `aud`. A deployment which set `TOKEN_AUDIENCE`, the `aud` of every token for
 no resource before there were resources, gives the clients its value as their `default_resource` instead, and registers
 the service it named as a client with that resource, as startup refuses `TOKEN_AUDIENCE`.
@@ -530,8 +533,9 @@ the web app as a confidential client:
 
 1. The web app redirects the user to `GET /authorize` with `response_type=code`, its `client_id` and `redirect_uri`,
    a `scope` with `openid`, and `state` and `nonce`. A PKCE challenge, `code_challenge` with
-   `code_challenge_method=S256`, is allowed, and then required at the token endpoint, and so is a `resource`, the
-   service the access token is for (see [Resource indicators](#resource-indicators)).
+   `code_challenge_method=S256`, is allowed, and then its verifier is required at the token endpoint. So is a
+   `resource`, the service the access token is for (see [Resource indicators](#resource-indicators)), which the code
+   redemption may repeat or leave out, but not change.
 2. The identity provider checks the request, and redirects the user to the upstream provider to sign in, the one
    `idp_hint` names or the only one, or shows the user a page to choose one of several on (see
    [Several upstream providers](#several-upstream-providers)). A request with

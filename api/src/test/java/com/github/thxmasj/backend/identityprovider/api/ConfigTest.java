@@ -11,6 +11,7 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -121,6 +122,12 @@ public class ConfigTest {
       Files.delete(file);
     }
     assertThat(Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p")).clients()).isEmpty();
+    // The default resource of d is the resource of no imported client
+    assertThat(ImportedClients.unknownDefaultResources(inline)).singleElement().asString()
+        .contains("https://api.example.com").contains("imported client d");
+    var withResource = new ArrayList<>(inline);
+    withResource.add(new ImportedClient("f", hash, null, "", null, clientCredentials, List.of(), "https://api.example.com", List.of(), null));
+    assertThat(ImportedClients.unknownDefaultResources(withResource)).isEmpty();
   }
 
   @Test

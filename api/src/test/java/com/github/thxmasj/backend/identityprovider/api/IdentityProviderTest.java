@@ -1333,6 +1333,10 @@ public class IdentityProviderTest {
     assertThat(named.get("error_description").asString()).isEqualTo("The resource is unknown");
     assertThat(claims(forRegistering).getAudience()).isEmpty();
     assertThat(forRegistering.get("scope").asString()).isEqualTo(Clients.RegistrationScope);
+    // With other scopes, the token is for the default resource, which can't have the registration scope
+    HttpResponse<String> mixed = token(clientId, secret, "grant_type=client_credentials&scope=" + encode("a " + Clients.RegistrationScope));
+    assertThat(mixed.statusCode()).isEqualTo(400);
+    assertThat(json(mixed).get("error").asString()).isEqualTo("invalid_scope");
   }
 
   @Test
