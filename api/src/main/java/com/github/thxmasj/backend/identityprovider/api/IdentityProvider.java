@@ -23,11 +23,10 @@ import com.github.thxmasj.backend.identityprovider.api.ImportedClients.ImportedC
 import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
-import java.util.HashSet;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
@@ -205,11 +204,11 @@ public final class IdentityProvider {
   }
 
   /// Registers the imported clients whose client ids are not taken. A registered client is kept as is, whatever the
-  /// configuration says now, and a warning is logged if it has another resource than the configuration gives it.
+  /// configuration says now, and a warning is logged of each field it is registered with otherwise.
   static void importClients(StateMachine stateMachine, HttpInbox inbox, List<ImportedClient> clients) {
     int registered = 0;
-    // The resources the imported clients are registered with, now or before
-    var resources = new HashSet<String>();
+    // The imported clients as they are registered, now or before
+    var asRegistered = new ArrayList<ImportedClient>();
     for (ImportedClient client : clients) {
       var body = new LinkedHashMap<String, Object>();
       body.put("client_id", client.clientId());
@@ -228,24 +227,22 @@ public final class IdentityProvider {
         body.put("default_resource", client.defaultResource());
       HttpResponse<byte[]> response = register(stateMachine, inbox, "import", body, ImportedClients.Registrar, ImportedClients.secretHash(client));
       String name = client.clientId() + (client.name() != null ? " (" + client.name() + ")" : "");
-      // A client registered before has its client id taken, and the refusal says which resource it has, while a
+      // A client registered before has its client id taken, and the refusal says how it is registered, while a
       // resource taken with a free client id is another client's, which the client can't be imported with, see Clients
-      Optional<Optional<String>> registeredBefore = response.statusCode() == 409 ? takenClientIdResource(response) : Optional.empty();
+      Optional<JsonNode> registeredBefore = response.statusCode() == 409 ? registeredClient(response) : Optional.empty();
       if (response.statusCode() == 201) {
         registered++;
-        if (client.resource() != null)
-          resources.add(client.resource());
+        asRegistered.add(client);
       }
       else if (registeredBefore.isPresent()) {
-        String resource = registeredBefore.get().orElse(null);
-        if (resource != null)
-          resources.add(resource);
-        if (Objects.equals(resource, client.resource()))
+        ImportedClient kept = ImportedClients.asRegistered(client, registeredBefore.get());
+        asRegistered.add(kept);
+        List<String> differences = ImportedClients.differences(kept, client);
+        if (differences.isEmpty())
           System.out.println("Imported client " + name + " is already registered and is kept as is");
         else
-          System.out.println("Warning: imported client " + name + " is already registered "
-              + (resource != null ? "with the resource " + resource : "without a resource")
-              + ", not " + (client.resource() != null ? "the resource " + client.resource() : "without one") + " as in the configuration, and is kept as is");
+          System.out.println("Warning: imported client " + name + " is already registered otherwise than configured, and is kept as is: "
+              + String.join("; ", differences));
       }
       else
         throw new IllegalStateException(
@@ -254,7 +251,7 @@ public final class IdentityProvider {
     }
     if (!clients.isEmpty())
       System.out.println("Imported " + clients.size() + " clients, of which " + registered + " were registered now");
-    for (String warning : ImportedClients.unknownDefaultResources(clients, resources))
+    for (String warning : ImportedClients.unknownDefaultResources(asRegistered))
       System.out.println("Warning: " + warning);
   }
 
@@ -271,10 +268,9 @@ public final class IdentityProvider {
   }
 
 
-  /// The resource of the client that has the client id, if the registration was refused as the client id is taken:
-  /// empty inside if that client has none. It is read from the members [Clients#Taken] and [Clients#RegisteredClient]
-  /// of the response.
-  private static Optional<Optional<String>> takenClientIdResource(HttpResponse<byte[]> response) {
+  /// The client that has the client id, if the registration was refused as the client id is taken, by the members
+  /// [Clients#Taken] and [Clients#RegisteredClient] of the response
+  private static Optional<JsonNode> registeredClient(HttpResponse<byte[]> response) {
     JsonNode body;
     try {
       body = DataType.objectMapper.readTree(response.body());
@@ -282,11 +278,12 @@ public final class IdentityProvider {
       return Optional.empty();
     }
     JsonNode taken = body.get(Clients.Taken);
-    if (taken == null || !Clients.TakenClientIdValue.equals(taken.asString()))
+    JsonNode registered = body.get(Clients.RegisteredClient);
+    if (taken == null || !Clients.TakenClientIdValue.equals(taken.asString()) || registered == null || !registered.isObject())
       return Optional.empty();
-    JsonNode resource = body.path(Clients.RegisteredClient).get("resource");
-    return Optional.of(Optional.ofNullable(resource != null && resource.isString() ? resource.asString() : null));
+    return Optional.of(registered);
   }
+
 
 
 }

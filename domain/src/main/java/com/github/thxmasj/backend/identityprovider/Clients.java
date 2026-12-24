@@ -126,6 +126,12 @@ public interface Clients {
       tokenExchangeTargets = tokenExchangeTargets != null ? List.copyOf(tokenExchangeTargets) : List.of();
     }
 
+    /// The registration without the hash of the client's secret, for the event of a registration refused as its client
+    /// id is this client's
+    Registration withoutSecretHash() {
+      return new Registration(clientId, subject, null, scopes, registeredBy, grantTypes, redirectUris, tokenEndpointAuthMethod, jwks, claims, dpopBoundAccessTokens, resource, tokenExchangeTargets, defaultResource);
+    }
+
     /// The registration on behalf of the client
     public Registration registeredBy(String clientId) {
       return new Registration(clientId(), subject, secretHash, scopes, clientId, grantTypes, redirectUris, tokenEndpointAuthMethod, jwks, claims, dpopBoundAccessTokens, resource, tokenExchangeTargets, defaultResource);
@@ -199,8 +205,8 @@ public interface Clients {
       DataType.unknown(),
       DataType.json(Registration.class)
   );
-  /// A registration rejected as its client id is another client's, with the resource of that client, so that the
-  /// import can tell whether a client registered before has the resource it is configured with
+  /// A registration rejected as its client id is another client's, with that client's registration, so that the
+  /// import can tell whether a client registered before is registered as it is configured
   EventType<TakenClientId, TakenClientId> ClientIdTaken = EventType.of(
       "Client id taken",
       UUID.fromString("1a7e4c9d-2f63-4b05-8e9a-6d3c0b8f1e73"),
@@ -453,11 +459,21 @@ public interface Clients {
         .trigger(ClientLookedUp).on(Client).identifiedBy(d -> idEvent(ClientIdClaimed, d.clientId()))
         .map(d -> tuple(d.t1(), found(d.t2())))
         .when(d -> d.t2() == null && d.t1().resource() != null).then(resourceTaken(), Tuple2::t1)
-        .otherwise(clientIdTaken(), d -> new TakenClientId(d.t1(), d.t2() != null ? d.t2().resource() : null));
+        .otherwise(clientIdTaken(), d -> new TakenClientId(d.t1(), d.t2() != null ? d.t2().withoutSecretHash() : null));
   }
 
-  /// A registration whose client id is taken, and the resource of the client that has it, or null if it has none
-  record TakenClientId(Registration registration, String resource) {}
+  /// A registration whose client id is taken
+  ///
+  /// @param registered the registration of the client that has the client id, without its secret hash, or null if it
+  ///                   wasn't found
+  record TakenClientId(Registration registration, Registration registered) {
+
+    /// The resource of the client that has the client id, or null if it has none
+    String resource() {
+      return registered != null ? registered.resource() : null;
+    }
+
+  }
 
   /// The description of the error of a registration whose client id is taken, with the resource of the client that has
   /// it, if any. A resource is no secret, as a client sends it in token requests, and only a registrar sees it.
@@ -472,8 +488,10 @@ public interface Clients {
   String Taken = "taken";
   String TakenClientIdValue = "client_id";
   String TakenResourceValue = "resource";
-  /// The member of the response to a registration whose client id is taken with the client that has it: its
-  /// `client_id` and its `resource`, if any, named as in the client information response of RFC 7591
+  /// The member of the response to a registration whose client id is taken with the client that has it, by the members
+  /// of its client information response (RFC 7591 section 3.2.1) that an imported client can have: `client_id`,
+  /// `subject`, `scope`, `grant_types`, `redirect_uris`, `resource`, `token_exchange_targets` and `default_resource`,
+  /// those that are absent left out. Only a registrar sees it, and none of it is secret.
   String RegisteredClient = "registered_client";
 
   private static TransitionModel<TakenClientId, TakenClientId> clientIdTaken() {
@@ -481,16 +499,28 @@ public interface Clients {
         .assembleInput()
         .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", clientIdTaken(d.registration().clientId(), d.resource()), Map.of(
             Taken, TakenClientIdValue,
-            RegisteredClient, registeredClient(d.registration().clientId(), d.resource())
+            RegisteredClient, registeredClient(d.registration().clientId(), d.registered())
         ))).on(Request).identifiedBy(entityIdFromSession())
         .output(Tuple2::t1);
   }
 
-  private static Map<String, String> registeredClient(String clientId, String resource) {
-    var client = new LinkedHashMap<String, String>();
+  private static Map<String, Object> registeredClient(String clientId, Registration registered) {
+    var client = new LinkedHashMap<String, Object>();
     client.put("client_id", clientId);
-    if (resource != null)
-      client.put("resource", resource);
+    if (registered == null)
+      return client;
+    if (registered.subject() != null)
+      client.put("subject", registered.subject());
+    client.put("scope", Scopes.format(registered.scopes()));
+    client.put("grant_types", registered.grantTypes());
+    if (!registered.redirectUris().isEmpty())
+      client.put("redirect_uris", registered.redirectUris());
+    if (registered.resource() != null)
+      client.put("resource", registered.resource());
+    if (!registered.tokenExchangeTargets().isEmpty())
+      client.put("token_exchange_targets", registered.tokenExchangeTargets());
+    if (registered.defaultResource() != null)
+      client.put("default_resource", registered.defaultResource());
     return client;
   }
 

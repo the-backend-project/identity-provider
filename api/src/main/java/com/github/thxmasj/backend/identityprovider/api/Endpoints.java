@@ -411,7 +411,7 @@ final class Endpoints {
     if (target == null)
       return TokenEndpointRequest.refused(clientId, asserted, "invalid_request", "resource or audience is required");
     if (!Clients.isValidTarget(target))
-      return TokenEndpointRequest.refused(clientId, asserted, "invalid_target", "audience must be a client id or an absolute URI without a fragment");
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_target", "audience must be a client id or an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters");
     if (form.containsKey("scope") && !Scopes.isValid(form.get("scope")))
       return TokenEndpointRequest.refused(clientId, asserted, "invalid_scope", "scope must be a space separated list of scopes");
     Optional<Tokens.SubjectToken> verified = keys.subjectToken(subjectToken);

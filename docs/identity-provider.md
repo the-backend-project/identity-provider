@@ -110,9 +110,12 @@ id is taken is refused with 409, and its `error_description` names
 the resource of the client that has the client id, if it has one, e.g. `Client id orders is taken, by the client of
 the resource https://orders.example.com`. For programs, such as the import, a refusal for a taken id says which in the
 member `taken`, `client_id` or `resource`, beside `error` and `error_description`, as OAuth lets an error response have
-other members, and a taken client id has the member `registered_client` with the `client_id` and, if it has one,
-the `resource` of the client that has it, e.g. `{"error": "invalid_client_metadata", "error_description": "...",
-"taken": "client_id", "registered_client": {"client_id": "orders", "resource": "https://orders.example.com"}}`. Neither
+other members, and a taken client id has the member `registered_client` with the members of the client information
+response that an imported client can have, of the client that has it: `client_id`, `subject`, `scope`, `grant_types`,
+`redirect_uris`, `resource`, `token_exchange_targets` and `default_resource`, those it doesn't have left out, e.g.
+`{"error": "invalid_client_metadata", "error_description": "...", "taken": "client_id", "registered_client":
+{"client_id": "orders", "scope": "", "grant_types": ["client_credentials"], "resource": "https://orders.example.com"}}`.
+None of it is secret, and only a registrar sees it. Neither
 RFC 7591 nor RFC 7592 has a way to say this: their only error code for it is `invalid_client_metadata`.
 
 A client may have a `default_resource`, the resource of a client, which its tokens are for when its token request, or
@@ -122,8 +125,9 @@ registered, so that clients whose default resources are each other's can be regi
 token request for a default resource which is no client's is refused with `invalid_target`. Startup logs a warning for
 an imported client whose default resource is the resource of no imported client as they are registered, as it is then
 a mistake unless a client registered through `POST /clients` has it. It also warns of an imported client registered
-before with another `resource` than the configuration gives it, or none, which is kept as it is, with the resource it
-was registered with.
+before otherwise than the configuration says, naming each field that differs, of `subject`, `scope`, `grant_types`,
+`redirect_uris`, `resource`, `token_exchange_targets` and `default_resource`. The client is kept as it was registered,
+and its default resource is judged as it was registered too.
 
 Not supported are other grant types, e.g. `refresh_token`, which are refused with `unsupported_grant_type`, the method
 `client_secret_post`, as a secret in the form is refused, public clients, of the method `none`, and keys a client
@@ -858,7 +862,8 @@ Startup fails if the JSON is invalid, a field is unknown or invalid, a client id
 of a client not registered yet is another client's, or a client id is that of
 the bootstrap client. A client whose client id is taken, e.g. by an earlier start, is kept as is and logged, also if
 its resource is now another client's, e.g. as the resources of two clients were swapped in the configuration: changing
-the subject, scope or secret hash of an imported client has no effect once it is registered, and a changed secret hash
+an imported client has no effect once it is registered, and the fields that differ from how it is registered are
+logged as a warning, but not the secret hash, which a refused registration doesn't give back: a changed secret hash
 locks the client out, as the token endpoint verifies secrets against the hash in the configuration. Likewise, a client id taken by
 a client registered through `POST /clients` must not be imported, as the token endpoint would no longer accept its
 secret.

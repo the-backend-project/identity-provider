@@ -1473,15 +1473,17 @@ public class IdentityProviderTest {
   public void whenAClientImportedBeforeHasAnotherResourceThenTheImportWarnsOfItAndJudgesDefaultResourcesByTheRegistered() throws Exception {
     IdentityProvider.importClients(stateMachine, inbox, ImportedClients.parse("""
         [{"client_id": "imported-plain", "secret_hash": "%s"},
-         {"client_id": "imported-kept", "secret_hash": "%s", "resource": "https://imported-kept.example.com"}]
-        """.formatted(legacyHash, legacyHash), "test"));
+         {"client_id": "imported-kept", "secret_hash": "%s", "resource": "https://imported-kept.example.com"},
+         {"client_id": "imported-changed", "secret_hash": "%s", "scope": "a b", "default_resource": "https://imported-kept.example.com"}]
+        """.formatted(legacyHash, legacyHash, legacyHash), "test"));
     // imported-plain has got a resource, and imported-kept has lost its own, in the configuration
     var now = ImportedClients.parse("""
         [{"client_id": "imported-plain", "secret_hash": "%s", "resource": "https://imported-plain.example.com"},
          {"client_id": "imported-kept", "secret_hash": "%s"},
          {"client_id": "imported-defaulted", "secret_hash": "%s", "default_resource": "https://imported-plain.example.com"},
-         {"client_id": "imported-defaulted-kept", "secret_hash": "%s", "default_resource": "https://imported-kept.example.com"}]
-        """.formatted(legacyHash, legacyHash, legacyHash, legacyHash), "test");
+         {"client_id": "imported-defaulted-kept", "secret_hash": "%s", "default_resource": "https://imported-kept.example.com"},
+         {"client_id": "imported-changed", "secret_hash": "%s", "scope": "b a", "default_resource": "https://imported-unknown.example.com", "grant_types": ["client_credentials", "urn:ietf:params:oauth:grant-type:token-exchange"], "token_exchange_targets": ["https://imported-kept.example.com"]}]
+        """.formatted(legacyHash, legacyHash, legacyHash, legacyHash, legacyHash), "test");
     var out = new ByteArrayOutputStream();
     var stdout = System.out;
     System.setOut(new PrintStream(out, true, UTF_8));
@@ -1491,11 +1493,18 @@ public class IdentityProviderTest {
       System.setOut(stdout);
     }
     assertThat(out.toString(UTF_8))
-        .contains("imported client imported-plain is already registered without a resource, not the resource https://imported-plain.example.com")
-        .contains("imported client imported-kept is already registered with the resource https://imported-kept.example.com, not without one")
+        .contains("imported client imported-plain is already registered otherwise than configured, and is kept as is: resource none, not https://imported-plain.example.com as configured")
+        .contains("imported client imported-kept is already registered otherwise than configured, and is kept as is: resource https://imported-kept.example.com, not none as configured")
+        // Scopes in another order are the same, while every field that differs is named
+        .contains("imported client imported-changed is already registered otherwise than configured, and is kept as is: "
+            + "grant_types client_credentials, not client_credentials urn:ietf:params:oauth:grant-type:token-exchange as configured; "
+            + "token_exchange_targets none, not https://imported-kept.example.com as configured; "
+            + "default_resource https://imported-kept.example.com, not https://imported-unknown.example.com as configured")
         .contains("the default_resource https://imported-plain.example.com of imported client imported-defaulted")
         // The resource imported-kept is registered with is a client's
-        .doesNotContain("of imported client imported-defaulted-kept");
+        .doesNotContain("of imported client imported-defaulted-kept")
+        // Judged by the default resource imported-changed is registered with, not the one configured
+        .doesNotContain("of imported client imported-changed");
     // A registration answers with the resource of the client of the client id
     HttpResponse<String> response = register(Map.of("client_id", "imported-kept", "resource", "https://imported-other.example.com"));
     assertThat(response.statusCode()).isEqualTo(409);
@@ -1505,6 +1514,8 @@ public class IdentityProviderTest {
     assertThat(json(response).get("taken").asString()).isEqualTo("client_id");
     assertThat(json(response).get("registered_client").get("client_id").asString()).isEqualTo("imported-kept");
     assertThat(json(response).get("registered_client").get("resource").asString()).isEqualTo("https://imported-kept.example.com");
+    assertThat(json(response).get("registered_client").get("grant_types").get(0).asString()).isEqualTo("client_credentials");
+    assertThat(json(response).get("registered_client").has("client_secret")).isFalse();
     assertThat(json(register(Map.of("client_id", "imported-plain"))).get("registered_client").has("resource")).isFalse();
   }
 
@@ -1527,8 +1538,8 @@ public class IdentityProviderTest {
       System.setOut(stdout);
     }
     assertThat(out.toString(UTF_8))
-        .contains("imported client swapped-a is already registered with the resource https://swapped-a.example.com, not the resource https://swapped-b.example.com")
-        .contains("imported client swapped-b is already registered with the resource https://swapped-b.example.com, not the resource https://swapped-a.example.com");
+        .contains("imported client swapped-a is already registered otherwise than configured, and is kept as is: resource https://swapped-a.example.com, not https://swapped-b.example.com as configured")
+        .contains("imported client swapped-b is already registered otherwise than configured, and is kept as is: resource https://swapped-b.example.com, not https://swapped-a.example.com as configured");
     // A taken client id comes before a taken resource, while a free client id with a taken resource is refused for it
     assertThat(json(register(Map.of("client_id", "swapped-a", "resource", "https://swapped-b.example.com"))).get("error_description").asString())
         .isEqualTo(Clients.clientIdTaken("swapped-a", "https://swapped-a.example.com"));
@@ -1710,6 +1721,9 @@ public class IdentityProviderTest {
       assertThat(response.statusCode()).as(target).isEqualTo(400);
       assertThat(json(response).get("error").asString()).as(target).isEqualTo("invalid_target");
     }
+    // An audience too long to be a resource is told of the limit
+    HttpResponse<String> tooLong = exchange("limited-mcp", secret, subjectToken, "audience=" + encode("https://limited.example.com/" + "a".repeat(Clients.maxResourceLength)));
+    assertThat(json(tooLong).get("error_description").asString()).contains("of at most " + Clients.maxResourceLength + " characters");
     assertThat(exchange("limited-mcp", secret, subjectToken, "audience=allowed-app").statusCode()).isEqualTo(200);
   }
 
