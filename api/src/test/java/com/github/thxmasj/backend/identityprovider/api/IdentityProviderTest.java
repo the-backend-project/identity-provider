@@ -1335,6 +1335,12 @@ public class IdentityProviderTest {
     assertThat(named.get("error_description").asString()).isEqualTo("The resource is unknown");
     assertThat(claims(forRegistering).getAudience()).isEmpty();
     assertThat(forRegistering.get("scope").asString()).isEqualTo(Clients.RegistrationScope);
+    // A registrar of the registration scope alone asks for it without scope too
+    String registrar = "defaulted-registrar-" + UUID.randomUUID();
+    HttpResponse<String> registeredRegistrar = register(Map.of("client_id", registrar, "scope", Clients.RegistrationScope, "default_resource", "https://orders.example.com/api"));
+    JsonNode registrarToken = json(token(registrar, json(registeredRegistrar).get("client_secret").asString(), "grant_type=client_credentials"));
+    assertThat(claims(registrarToken).getAudience()).isEmpty();
+    assertThat(registrarToken.get("scope").asString()).isEqualTo(Clients.RegistrationScope);
     // With other scopes, the token is for the default resource, which can't have the registration scope
     HttpResponse<String> mixed = token(clientId, secret, "grant_type=client_credentials&scope=" + encode("a " + Clients.RegistrationScope));
     assertThat(mixed.statusCode()).isEqualTo(400);
@@ -1464,12 +1470,18 @@ public class IdentityProviderTest {
   }
 
   @Test
-  public void whenAClientImportedBeforeHasGotAResourceThenTheImportWarnsOfItAndOfTheDefaultResourcesOfIt() throws Exception {
-    IdentityProvider.importClients(stateMachine, inbox, ImportedClients.parse("[{\"client_id\": \"imported-plain\", \"secret_hash\": \"" + legacyHash + "\"}]", "test"));
+  public void whenAClientImportedBeforeHasAnotherResourceThenTheImportWarnsOfItAndJudgesDefaultResourcesByTheRegistered() throws Exception {
+    IdentityProvider.importClients(stateMachine, inbox, ImportedClients.parse("""
+        [{"client_id": "imported-plain", "secret_hash": "%s"},
+         {"client_id": "imported-kept", "secret_hash": "%s", "resource": "https://imported-kept.example.com"}]
+        """.formatted(legacyHash, legacyHash), "test"));
+    // imported-plain has got a resource, and imported-kept has lost its own, in the configuration
     var now = ImportedClients.parse("""
         [{"client_id": "imported-plain", "secret_hash": "%s", "resource": "https://imported-plain.example.com"},
-         {"client_id": "imported-defaulted", "secret_hash": "%s", "default_resource": "https://imported-plain.example.com"}]
-        """.formatted(legacyHash, legacyHash), "test");
+         {"client_id": "imported-kept", "secret_hash": "%s"},
+         {"client_id": "imported-defaulted", "secret_hash": "%s", "default_resource": "https://imported-plain.example.com"},
+         {"client_id": "imported-defaulted-kept", "secret_hash": "%s", "default_resource": "https://imported-kept.example.com"}]
+        """.formatted(legacyHash, legacyHash, legacyHash, legacyHash), "test");
     var out = new ByteArrayOutputStream();
     var stdout = System.out;
     System.setOut(new PrintStream(out, true, UTF_8));
@@ -1479,12 +1491,16 @@ public class IdentityProviderTest {
       System.setOut(stdout);
     }
     assertThat(out.toString(UTF_8))
-        .contains("imported client imported-plain is already registered without the resource https://imported-plain.example.com")
-        .contains("the default_resource https://imported-plain.example.com of imported client imported-defaulted");
-    // A registration answers the same way
-    HttpResponse<String> response = register(Map.of("client_id", "imported-plain", "resource", "https://imported-plain.example.com"));
+        .contains("imported client imported-plain is already registered without a resource, not the resource https://imported-plain.example.com")
+        .contains("imported client imported-kept is already registered with the resource https://imported-kept.example.com, not without one")
+        .contains("the default_resource https://imported-plain.example.com of imported client imported-defaulted")
+        // The resource imported-kept is registered with is a client's
+        .doesNotContain("of imported client imported-defaulted-kept");
+    // A registration answers with the resource of the client of the client id
+    HttpResponse<String> response = register(Map.of("client_id", "imported-kept", "resource", "https://imported-other.example.com"));
     assertThat(response.statusCode()).isEqualTo(409);
-    assertThat(json(response).get("error_description").asString()).isEqualTo(Clients.clientIdTakenWithoutResource("imported-plain", "https://imported-plain.example.com"));
+    assertThat(json(response).get("error_description").asString()).isEqualTo(Clients.clientIdTaken("imported-kept", "https://imported-kept.example.com"));
+    assertThat(json(register(Map.of("client_id", "imported-plain"))).get("error_description").asString()).isEqualTo(Clients.clientIdTaken("imported-plain", null));
   }
 
   @Test

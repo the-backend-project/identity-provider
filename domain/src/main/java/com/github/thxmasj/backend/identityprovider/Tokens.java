@@ -458,12 +458,15 @@ public interface Tokens {
 
   /// The resource a token request is for: the one it names, or else the default resource of the client, unless it asks
   /// for the registration scope alone, which is for the identity provider itself, so that a client with a default
-  /// resource can still get a token for registering clients. With other scopes, the token is for the default resource,
+  /// resource can still get a token for registering clients, also without scope if it has no other. With other scopes, the token is for the default resource,
   /// and is refused for the registration scope, so that the other scopes don't come in a token without an audience.
   private static String resource(Request request, Registration client) {
     if (request.resource() != null)
       return request.resource();
     if (request.scope() != null && Scopes.parse(request.scope()).stream().distinct().toList().equals(List.of(Clients.RegistrationScope)))
+      return null;
+    // Without scope, a client of the registration scope alone, a registrar, asks for it too
+    if (request.scope() == null && client.scopes().stream().distinct().toList().equals(List.of(Clients.RegistrationScope)))
       return null;
     return client.defaultResource();
   }

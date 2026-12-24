@@ -199,10 +199,12 @@ public interface Clients {
       DataType.unknown(),
       DataType.json(Registration.class)
   );
-  EventType<Registration, Registration> RegistrationRejected = EventType.of(
-      "Registration rejected",
-      UUID.fromString("1a7e4c9d-2f63-4b05-8e9a-6d3c0b8f1e72"),
-      DataType.json(Registration.class)
+  /// A registration rejected as its client id is another client's, with the resource of that client, so that the
+  /// import can tell whether a client registered before has the resource it is configured with
+  EventType<TakenClientId, TakenClientId> ClientIdTaken = EventType.of(
+      "Client id taken",
+      UUID.fromString("1a7e4c9d-2f63-4b05-8e9a-6d3c0b8f1e73"),
+      DataType.json(TakenClientId.class)
   );
   /// A registration rejected as its resource is the resource of another client
   EventType<Registration, Registration> ResourceTaken = EventType.of(
@@ -210,18 +212,19 @@ public interface Clients {
       UUID.fromString("e5a8c1f7-2b9d-4e63-8a0f-6d4c2b7e9f13"),
       DataType.json(Registration.class)
   );
-  /// A registration rejected as its client id is taken, by a client without its resource, which was free, e.g. of a
-  /// client imported before it had the resource
-  EventType<Registration, Registration> ClientIdTakenWithoutResource = EventType.of(
-      "Client id taken without resource",
-      UUID.fromString("3c9f2a6e-7d41-4b58-9e0a-5f1b8c2d4e67"),
-      DataType.json(Registration.class)
-  );
   /// A registration with a resource, which is checked before its client id is claimed, so that a resource taken
   /// doesn't take the client id. Never stored, as it chooses the transition of the outcome.
   EventType<Tuple2<RegistrationRequest, EntityId>, Void> ResourceRegistrationRequested = EventType.of(
       "Resource registration requested",
       UUID.fromString("3b7e0d4a-8c25-4f91-b6a3-1e9d5c2f7a48"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// A registration whose client id is taken, which looks up the client that has it, for its resource. Never stored,
+  /// as it chooses the transition of the outcome.
+  EventType<Registration, Void> TakenClientIdLookUpRequested = EventType.of(
+      "Taken client id look-up requested",
+      UUID.fromString("6d1a8e3f-2c47-4b9e-a5f0-7e3b9c1d2a86"),
       DataType.unknown(),
       DataType.none()
   );
@@ -414,7 +417,7 @@ public interface Clients {
         .assembleInput()
         .trigger(ClientLookedUp).on(Client).identifiedBy(d -> idEvent(ResourceClaimed, d.t1().registration().resource()))
         .map(d -> tuple(d.t1(), found(d.t2())))
-        .when(d -> d.t2() != null && d.t2().clientId().equals(d.t1().t1().registration().clientId())).then(clientIdTaken(), d -> d.t1().t1().registration())
+        .when(d -> d.t2() != null && d.t2().clientId().equals(d.t1().t1().registration().clientId())).then(clientIdTaken(), d -> new TakenClientId(d.t1().t1().registration(), d.t2().resource()))
         .when(d -> d.t2() != null).then(resourceTaken(), d -> d.t1().t1().registration())
         .otherwise(clientIdClaimed(), Tuple2::t1);
   }
@@ -423,9 +426,7 @@ public interface Clients {
     return onEvent(ClientIdClaimRequested).to(States.Accepted)
         .assembleInput()
         .trigger(ClientIdClaimed).with(d -> d.t1().registration().clientId()).on(ClientIds).identifiedBy(d -> newEntityId(d.t2()))
-        // The resource was free when it was checked, so the client of the client id doesn't have it
-        .when(d -> d.t2().isIdExists() && d.t1().t1().registration().resource() != null).then(clientIdTakenWithoutResource(), d -> d.t1().t1().registration())
-        .when(d -> d.t2().isIdExists()).then(clientIdTaken(), d -> d.t1().t1().registration())
+        .when(d -> d.t2().isIdExists()).then(takenClientIdLookedUp(), d -> d.t1().t1().registration())
         .when(d -> d.t1().t1().registration().resource() != null).then(resourceClaimed(), Tuple2::t1)
         .otherwise(accepted(), Tuple2::t1);
   }
@@ -443,29 +444,34 @@ public interface Clients {
         .otherwise(accepted(), Tuple2::t1);
   }
 
-  /// The description of the error of a registration whose client id is taken, by which the import tells a client
-  /// registered before from one that can't be registered
-  static String clientIdTaken(String clientId) {
-    return "Client id " + clientId + " is taken";
-  }
-
-  private static TransitionModel<Registration, Registration> clientIdTaken() {
-    return onEvent(RegistrationRejected).to(States.Rejected)
+  /// Looks up the client that has the client id of a registration, for the resource it has, which the rejection names
+  private static TransitionModel<Registration, Void> takenClientIdLookedUp() {
+    return onEvent(TakenClientIdLookUpRequested).to(States.Accepted)
         .assembleInput()
-        .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", clientIdTaken(d.clientId()))).on(Request).identifiedBy(entityIdFromSession())
-        .output(Tuple2::t1);
+        .trigger(ClientLookedUp).on(Client).identifiedBy(d -> idEvent(ClientIdClaimed, d.clientId()))
+        .map(d -> tuple(d.t1(), found(d.t2())))
+        .otherwise(clientIdTaken(), d -> new TakenClientId(d.t1(), d.t2() != null ? d.t2().resource() : null));
   }
 
-  /// The description of the error of a registration whose client id is taken by a client without its resource, by which
-  /// the import tells a client registered before without the resource it has now
-  static String clientIdTakenWithoutResource(String clientId, String resource) {
-    return clientIdTaken(clientId) + " by a client without the resource " + resource;
+  /// A registration whose client id is taken, and the resource of the client that has it, or null if it has none
+  record TakenClientId(Registration registration, String resource) {}
+
+  /// The description of the error of a registration whose client id is taken, with the resource of the client that has
+  /// it, if any, by which the import tells a client registered before, and its resource, from one that can't be
+  /// registered. A resource is no secret, as a client sends it in token requests, and only a registrar sees it.
+  ///
+  /// @param resource the resource of the client that has the client id, or null if it has none
+  static String clientIdTaken(String clientId, String resource) {
+    return "Client id " + clientId + " is taken" + (resource != null ? takenByResource + resource : "");
   }
 
-  private static TransitionModel<Registration, Registration> clientIdTakenWithoutResource() {
-    return onEvent(ClientIdTakenWithoutResource).to(States.Rejected)
+  /// What the description of [#clientIdTaken(String, String)] has before the resource of the client
+  String takenByResource = ", by the client of the resource ";
+
+  private static TransitionModel<TakenClientId, TakenClientId> clientIdTaken() {
+    return onEvent(ClientIdTaken).to(States.Rejected)
         .assembleInput()
-        .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", clientIdTakenWithoutResource(d.clientId(), d.resource()))).on(Request).identifiedBy(entityIdFromSession())
+        .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", clientIdTaken(d.registration().clientId(), d.resource()))).on(Request).identifiedBy(entityIdFromSession())
         .output(Tuple2::t1);
   }
 

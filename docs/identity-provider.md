@@ -105,16 +105,19 @@ A client which is a service that receives tokens may have a `resource`, the URI 
 [resource indicators](#resource-indicators) of RFC 8707 do, e.g. the URL of an MCP server. It is unique: a
 registration with the resource of another client is refused with 409, without taking its client id, also when the
 other client is registered at the same time, and one with the resource and client id of a client registered before
-as a client id taken.
+as a client id taken. A registration whose client id is taken is refused with 409, and its `error_description` names
+the resource of the client that has the client id, if it has one, e.g. `Client id orders is taken, by the client of
+the resource https://orders.example.com`, so that the import can tell which resource a client registered before has.
 
 A client may have a `default_resource`, the resource of a client, which its tokens are for when its token request, or
 for a web app its authorization request, names none, as most clients of OAuth don't (see
 [Resource indicators](#resource-indicators)). It is normalized as a resource is, and isn't checked when the client is
 registered, so that clients whose default resources are each other's can be registered, or imported, in any order: a
 token request for a default resource which is no client's is refused with `invalid_target`. Startup logs a warning for
-an imported client whose default resource is the resource of no imported client, as it is then a mistake unless a
-client registered through `POST /clients` has it. It also warns of an imported client registered before without the
-`resource` the configuration now gives it, which is kept as it is, and counts that resource as no client's.
+an imported client whose default resource is the resource of no imported client as they are registered, as it is then
+a mistake unless a client registered through `POST /clients` has it. It also warns of an imported client registered
+before with another `resource` than the configuration gives it, or none, which is kept as it is, with the resource it
+was registered with.
 
 Not supported are other grant types, e.g. `refresh_token`, which are refused with `unsupported_grant_type`, the method
 `client_secret_post`, as a secret in the form is refused, public clients, of the method `none`, and keys a client
@@ -437,8 +440,8 @@ audience and the `aud` of a token the same way before comparing them, so a servi
 `https://orders.example.com/` accepts the tokens for `https://orders.example.com`.
 
 A token request without a resource gets a token for the `default_resource` of its client, if it has one (see
-[Clients](#clients)), unless it asks for the scope `client-registration` alone, so that a registrar with a default
-resource still gets tokens for registering clients. A request for `client-registration` with other scopes gets a token
+[Clients](#clients)), unless it asks for the scope `client-registration` alone, or asks for no scope and has no other,
+so that a registrar with a default resource still gets tokens for registering clients. A request for `client-registration` with other scopes gets a token
 for the default resource, and is refused with `invalid_scope`, as a token for a resource never has that scope. Otherwise the token is for the identity provider itself, its UserInfo
 endpoint and client registration, and has no `aud`. These accept only tokens without an `aud`: a token for a resource is
 for that service alone, as RFC 8707 and RFC 9068 expect, and is refused there with 401, as an invalid token, whatever its scopes.
