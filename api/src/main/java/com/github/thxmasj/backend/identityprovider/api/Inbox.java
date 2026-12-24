@@ -114,8 +114,8 @@ public interface Inbox {
   }
 
   /// A request to the token endpoint, `POST /token`, with client authentication by HTTP Basic or by a client assertion
-  /// of `private_key_jwt`, processed on the token requests: one refused at the endpoint, e.g. with a secret in its form
-  /// as well as in HTTP Basic, a code redemption of the grant type `authorization_code`, a token exchange of RFC 8693,
+  /// of `private_key_jwt`, or with the `client_id` of a public client, processed on the token requests: one refused at
+  /// the endpoint, e.g. with a secret in its form as well as in HTTP Basic, a code redemption of the grant type `authorization_code`, a token exchange of RFC 8693,
   /// or a token request of the grant type `client_credentials`. One without client authentication is answered at once,
   /// by the [#immediateHttpRequest(Endpoints)]. Its form and credentials are parsed by its content parser, whose result
   /// chooses the process. The code, the code verifier, the client assertion, the subject token and a client secret
@@ -337,7 +337,8 @@ public interface Inbox {
   /// A registration request, e.g. `{"client_id": "orders", "scope": "orders:read orders:write"}`, with an optional
   /// `subject` for the `sub` of the client's tokens. A client without `scope` has no scopes. A client of
   /// `private_key_jwt` registers its public keys, `jwks`, and gets no secret. A client with `dpop_bound_access_tokens`
-  /// `true`, RFC 9449 section 5.2, gets only access tokens bound by DPoP. A client which is a service may have a
+  /// `true`, RFC 9449 section 5.2, gets only access tokens bound by DPoP. A public client, of `none`, gets no secret, and
+  /// has the grant type `authorization_code` alone, without scopes or claims. A client which is a service may have a
   /// `resource`, the `aud` of the tokens for it, and a client of the token exchange grant has the
   /// `token_exchange_targets` it may exchange tokens for. A client may have a `default_resource`, the resource of a
   /// client, which its tokens are for when it names none.
@@ -352,7 +353,7 @@ public interface Inbox {
   }
 
   /// A registration of the request's body, with the hash of the secret generated for the client unless it
-  /// authenticates with `private_key_jwt`, on behalf of no client yet
+  /// authenticates with `private_key_jwt` or is public, on behalf of no client yet
   static Validated<Registration> registration(HttpRequest<byte[]> request, String secretHash) {
     if (secretHash == null)
       return invalid("Unauthenticated");
@@ -399,6 +400,7 @@ public interface Inbox {
     if (method != null && (!method.isString() || !Clients.tokenEndpointAuthMethods.contains(method.asString())))
       return invalid("token_endpoint_auth_method must be one of " + String.join(", ", Clients.tokenEndpointAuthMethods));
     boolean privateKeyJwt = method != null && method.asString().equals(Clients.PrivateKeyJwt);
+    boolean publicClient = method != null && method.asString().equals(Clients.None);
     // The identity provider doesn't fetch the keys of clients, so that it makes no requests to URLs clients choose
     if (optional(body, "jwks_uri") != null)
       return invalid("jwks_uri is not supported: register the public keys with jwks");
@@ -429,15 +431,22 @@ public interface Inbox {
       if (invalidClaims != null)
         return invalid(invalidClaims);
     }
+    List<String> scopes = scope != null ? Scopes.parse(scope.asString()) : List.of();
+    if (publicClient) {
+      String invalidPublicClient = Clients.invalidPublicClient(grantTypes, scopes, claimValues);
+      if (invalidPublicClient != null)
+        return invalid(invalidPublicClient);
+    }
+    String authMethod = privateKeyJwt ? Clients.PrivateKeyJwt : publicClient ? Clients.None : Clients.ClientSecretBasic;
     return valid(new Registration(
         clientId.asString(),
         subject != null ? subject.asString() : null,
-        privateKeyJwt ? null : secretHash,
-        scope != null ? Scopes.parse(scope.asString()) : List.of(),
+        privateKeyJwt || publicClient ? null : secretHash,
+        scopes,
         null,
         grantTypes,
         redirectUris,
-        privateKeyJwt ? Clients.PrivateKeyJwt : Clients.ClientSecretBasic,
+        authMethod,
         publicKeys,
         claimValues,
         dpopBound != null && dpopBound.asBoolean(),

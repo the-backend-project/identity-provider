@@ -620,7 +620,7 @@ public class IdentityProviderTest {
     assertThat(metadata.get("issuer").asString()).isEqualTo(issuer.toString());
     assertThat(metadata.get("token_endpoint").asString()).isEqualTo(issuer + "/token");
     assertThat(metadata.get("jwks_uri").asString()).isEqualTo(issuer + "/.well-known/jwks.json");
-    assertThat(metadata.get("token_endpoint_auth_methods_supported").toString()).isEqualTo("[\"client_secret_basic\",\"private_key_jwt\"]");
+    assertThat(metadata.get("token_endpoint_auth_methods_supported").toString()).isEqualTo("[\"client_secret_basic\",\"private_key_jwt\",\"none\"]");
     assertThat(metadata.get("token_endpoint_auth_signing_alg_values_supported").toString()).isEqualTo("[\"RS256\",\"PS256\",\"ES256\"]");
     assertThat(metadata.get("dpop_signing_alg_values_supported").toString()).isEqualTo("[\"RS256\",\"PS256\",\"ES256\"]");
   }
@@ -2236,6 +2236,152 @@ public class IdentityProviderTest {
     assertThat(get("/token").statusCode()).isEqualTo(405);
   }
 
+  // Public clients, such as native apps and MCP clients
+
+  /// Registers a public client, of the method none, at the redirect URIs
+  private static JsonNode registerPublicClient(String clientId, List<String> redirectUris) throws IOException, InterruptedException {
+    HttpResponse<String> response = register(Map.of(
+        "client_id", clientId,
+        "token_endpoint_auth_method", Clients.None,
+        "grant_types", List.of(Clients.AuthorizationCode),
+        "redirect_uris", redirectUris
+    ));
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(201);
+    return json(response);
+  }
+
+  /// Signs the user in to the client at the redirect URI, and returns the parameters the client is redirected with
+  private static Map<String, String> signInAt(String clientId, String redirectUri, String verifier) throws IOException, InterruptedException {
+    Landing landing = browse(authorizeUri(clientId, redirectUri, "openid email", "a-state", verifier));
+    assertThat(landing.location()).as(() -> landing.page().body()).isNotNull();
+    assertThat(landing.location().toString()).startsWith(redirectUri + "?");
+    Map<String, String> parameters = Form.parse(landing.location().getRawQuery().getBytes(UTF_8));
+    if (parameters.containsKey("code"))
+      userCredentials.add(parameters.get("code"));
+    return parameters;
+  }
+
+  /// A request to the token endpoint of a public client, which names itself by client_id and has no credentials
+  private static HttpResponse<String> publicToken(String form) throws IOException, InterruptedException {
+    return post("/token", Map.of("Content-Type", "application/x-www-form-urlencoded"), form);
+  }
+
+  private static String publicRedeemForm(String clientId, String code, String redirectUri, String verifier) {
+    return "grant_type=authorization_code&client_id=" + clientId + "&code=" + code + "&redirect_uri=" + encode(redirectUri)
+        + (verifier != null ? "&code_verifier=" + verifier : "");
+  }
+
+  @Test
+  public void whenPublicClientSignsUserInWithPkceAtLoopbackPortThenItGetsTokensWithoutSecret() throws Exception {
+    JsonNode registered = registerPublicClient("native-app", List.of("http://127.0.0.1/callback"));
+    assertThat(registered.get("token_endpoint_auth_method").asString()).isEqualTo("none");
+    assertThat(registered.has("client_secret")).isFalse();
+    assertThat(registered.has("client_secret_expires_at")).isFalse();
+    assertThat(registered.has("jwks")).isFalse();
+
+    // The app listens on a port the operating system gave it
+    String redirectUri = "http://127.0.0.1:51004/callback";
+    String verifier = "native-verifier-" + "x".repeat(40);
+    Map<String, String> parameters = signInAt("native-app", redirectUri, verifier);
+    assertThat(parameters).containsEntry("state", "a-state").containsKey("code");
+
+    HttpResponse<String> response = publicToken(publicRedeemForm("native-app", parameters.get("code"), redirectUri, verifier));
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    JsonNode tokens = json(response);
+    assertThat(tokens.get("scope").asString()).isEqualTo("openid email");
+    JWTClaimsSet idToken = SignedJWT.parse(tokens.get("id_token").asString()).getJWTClaimsSet();
+    assertThat(idToken.getAudience()).containsExactly("native-app");
+    JWTClaimsSet accessToken = claims(tokens);
+    assertThat(accessToken.getClaim("client_id")).isEqualTo("native-app");
+    assertThat(userInfo(tokens.get("access_token").asString()).statusCode()).isEqualTo(200);
+
+    // A code is redeemed once
+    assertInvalidGrant(publicToken(publicRedeemForm("native-app", parameters.get("code"), redirectUri, verifier)));
+  }
+
+  @Test
+  public void whenPublicClientAsksForAnotherGrantThenUnauthorizedClient() throws Exception {
+    registerPublicClient("grantless-app", List.of(appRedirectUri.toString()));
+
+    for (String form : List.of(
+        "grant_type=client_credentials&client_id=grantless-app",
+        exchangeForm("a-token", "audience=orders-api") + "&client_id=grantless-app"
+    )) {
+      HttpResponse<String> response = publicToken(form);
+      assertThat(response.statusCode()).as(form).isEqualTo(400);
+      assertThat(json(response).get("error").asString()).as(response.body()).isEqualTo("unauthorized_client");
+    }
+  }
+
+  @Test
+  public void whenPublicClientSendsNoCodeChallengeThenItIsRedirectedWithInvalidRequest() throws Exception {
+    registerPublicClient("careless-app", List.of(appRedirectUri.toString()));
+
+    assertRedirectedWithError(authorizeUri("careless-app", appRedirectUri.toString(), "openid", "no-pkce", null), "invalid_request", "no-pkce");
+  }
+
+  @Test
+  public void whenPublicClientRedeemsWithoutVerifierOrWithCredentialsThenItIsRefused() throws Exception {
+    registerPublicClient("strict-app", List.of(appRedirectUri.toString()));
+    String verifier = "strict-verifier-" + "y".repeat(40);
+
+    String code = signInAt("strict-app", appRedirectUri.toString(), verifier).get("code");
+    assertInvalidGrant(publicToken(publicRedeemForm("strict-app", code, appRedirectUri.toString(), null)));
+
+    // A public client has no secret, so one is a failed client authentication, which doesn't use up the code
+    code = signInAt("strict-app", appRedirectUri.toString(), verifier).get("code");
+    assertInvalidClient(redeem("strict-app", "a-secret", code, verifier));
+    assertThat(publicToken(publicRedeemForm("strict-app", code, appRedirectUri.toString(), verifier)).statusCode()).isEqualTo(200);
+  }
+
+  @Test
+  public void whenConfidentialOrUnknownClientSendsNoCredentialsThenInvalidClient() throws Exception {
+    String secret = registerWebApp("confidential-app");
+    String code = signIn("confidential-app", "openid", "confidential-verifier-" + "z".repeat(40));
+
+    assertInvalidClient(publicToken(publicRedeemForm("confidential-app", code, appRedirectUri.toString(), "confidential-verifier-" + "z".repeat(40))));
+    assertInvalidClient(publicToken("grant_type=client_credentials&client_id=unknown-public-app"));
+    // The code isn't used up by a client which isn't authenticated
+    assertThat(redeem("confidential-app", secret, code, "confidential-verifier-" + "z".repeat(40)).statusCode()).isEqualTo(200);
+    assertThat(eventLog()).contains("The client authenticates with client_secret_basic, not as a public client");
+  }
+
+  @Test
+  public void whenPublicClientRegistrationIsInvalidThenBadRequest() throws Exception {
+    String redirect = "\"redirect_uris\":[\"http://127.0.0.1/callback\"]";
+    for (String invalid : List.of(
+        "{\"client_id\":\"invalid-public\",\"token_endpoint_auth_method\":\"none\"}",
+        "{\"client_id\":\"invalid-public\",\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"client_credentials\"]," + redirect + "}",
+        "{\"client_id\":\"invalid-public\",\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\"],\"scope\":\"a\"," + redirect + "}",
+        "{\"client_id\":\"invalid-public\",\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\"],\"claims\":{\"org\":\"x\"}," + redirect + "}",
+        "{\"client_id\":\"invalid-public\",\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\"],\"jwks\":{\"keys\":[]}," + redirect + "}"
+    )) {
+      HttpResponse<String> response = post("/clients", Map.of("Content-Type", "application/json", "Authorization", "Bearer " + adminToken), invalid);
+      assertThat(response.statusCode()).as(invalid).isEqualTo(400);
+    }
+  }
+
+  @Test
+  public void whenRedirectUriIsLoopbackThenAnyPortMatchesAndOtherwiseItIsComparedExactly() throws Exception {
+    registerPublicClient("loopback-app", List.of("http://127.0.0.1/callback", "http://[::1]:8080/callback", "http://localhost:3000/callback"));
+    String verifier = "loopback-verifier-" + "w".repeat(40);
+
+    assertThat(signInAt("loopback-app", "http://127.0.0.1:61234/callback", verifier)).containsKey("code");
+    assertThat(signInAt("loopback-app", "http://[::1]:61235/callback", verifier)).containsKey("code");
+
+    for (String redirectUri : List.of(
+        "http://127.0.0.1:61234/other",
+        "http://127.0.0.1:61234/callback?x=1",
+        "http://[::1]:61235/callback#fragment",
+        "https://127.0.0.1:61234/callback",
+        "http://localhost:3001/callback"
+    )) {
+      Landing landing = browse(authorizeUri("loopback-app", redirectUri, "openid", "s", verifier));
+      assertThat(landing.location()).as(redirectUri).isNull();
+      assertThat(landing.page().statusCode()).as(redirectUri).isEqualTo(400);
+    }
+  }
+
   /// Registers a web app which signs users in at the redirect URI, and returns its secret
   private static String registerWebApp(String clientId) throws IOException, InterruptedException {
     var body = Map.of("client_id", clientId, "grant_types", List.of("authorization_code"), "redirect_uris", List.of(appRedirectUri.toString()));
@@ -2325,7 +2471,8 @@ public class IdentityProviderTest {
       if (response.statusCode() != 302)
         return new Landing(null, response);
       URI location = uri.resolve(response.headers().firstValue("Location").orElseThrow());
-      if (location.getHost().equals(appRedirectUri.getHost()))
+      // An app of a loopback redirect URI listens on its own port, which the tests have no server at
+      if (location.getHost().equals(appRedirectUri.getHost()) || Clients.loopbackHosts.contains(location.getHost()))
         return new Landing(location, null);
       uri = location;
     }
