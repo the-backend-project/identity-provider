@@ -450,10 +450,16 @@ public interface Clients {
         .otherwise(accepted(), Tuple2::t1);
   }
 
+  /// The description of the error of a registration whose client id is taken, by which the import tells a client
+  /// registered before from one that can't be registered
+  static String clientIdTaken(String clientId) {
+    return "Client id " + clientId + " is taken";
+  }
+
   private static TransitionModel<Registration, Registration> clientIdTaken() {
     return onEvent(RegistrationRejected).to(States.Rejected)
         .assembleInput()
-        .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", "Client id " + d.clientId() + " is taken")).on(Request).identifiedBy(entityIdFromSession())
+        .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", clientIdTaken(d.clientId()))).on(Request).identifiedBy(entityIdFromSession())
         .output(Tuple2::t1);
   }
 

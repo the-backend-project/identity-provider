@@ -9,6 +9,7 @@ import com.nimbusds.jose.JOSEObjectType;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
 import com.nimbusds.jose.crypto.RSASSASigner;
+import com.nimbusds.jose.crypto.RSASSAVerifier;
 import com.nimbusds.jose.jwk.JWK;
 import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jose.jwk.KeyUse;
@@ -20,7 +21,6 @@ import java.net.URI;
 import java.text.ParseException;
 import java.time.Clock;
 import java.time.Instant;
-import java.time.ZoneOffset;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -62,6 +62,11 @@ final class Keys {
   /// The `aud` of the access tokens for no resource, or null if they have none
   String audience() {
     return audience;
+  }
+
+  /// Whether the target, a resource or a client id, is the configured audience, as a resource normalized
+  boolean isConfiguredAudience(String target) {
+    return audience != null && Clients.normalized(audience).equals(Clients.normalized(target));
   }
 
   /// A JWK set with a new private key, for the `generate-key` command
@@ -167,19 +172,25 @@ final class Keys {
     return verifier.verify(token);
   }
 
-  /// Why a subject token is not one [#subjectToken(String)] accepts, for the event log: that it has expired, if it
-  /// would be valid before it expired, or else that it is not a valid access token of the identity provider
+  /// Why a subject token is not one [#subjectToken(String)] accepts, for the event log: that it has expired, if it is
+  /// an access token of the identity provider, signed with one of its keys, which has expired, or else that it is not
+  /// a valid access token of the identity provider. The signature is verified last, and only of a token which has
+  /// expired.
   String invalidSubjectToken(String token) {
     try {
       SignedJWT jwt = SignedJWT.parse(token);
-      Date expiresAt = jwt.getJWTClaimsSet().getExpirationTime();
-      if (expiresAt != null && !expiresAt.toInstant().isAfter(clock.instant())) {
-        var beforeExpiry = Clock.fixed(expiresAt.toInstant().minusSeconds(1), ZoneOffset.UTC);
-        if (new AccessTokenVerifier(keys.toPublicJWKSet().toString(), issuer, null, beforeExpiry).verify(token).isPresent())
-          return "The subject token has expired";
-      }
-    } catch (ParseException e) {
-      // Not a JWT
+      JWTClaimsSet claims = jwt.getJWTClaimsSet();
+      Date expiresAt = claims.getExpirationTime();
+      String keyId = jwt.getHeader().getKeyID();
+      if (expiresAt != null && !expiresAt.toInstant().isAfter(clock.instant())
+          && accessTokenType.equals(jwt.getHeader().getType())
+          && JWSAlgorithm.RS256.equals(jwt.getHeader().getAlgorithm())
+          && issuer.toString().equals(claims.getIssuer())
+          && keyId != null && keys.getKeyByKeyId(keyId) instanceof RSAKey key
+          && jwt.verify(new RSASSAVerifier(key.toRSAPublicKey())))
+        return "The subject token has expired";
+    } catch (ParseException | JOSEException e) {
+      // Not a JWT, or not signed with a key of the identity provider
     }
     return "The subject token is not a valid access token of the identity provider";
   }
@@ -205,7 +216,7 @@ final class Keys {
           claims.getSubject(),
           claims.getStringClaim("client_id"),
           claims.getStringClaim("scope"),
-          claims.getAudience().stream().filter(aud -> !aud.equals(audience)).toList(),
+          claims.getAudience().stream().filter(aud -> !isConfiguredAudience(aud)).toList(),
           claims.getExpirationTime().toInstant().getEpochSecond(),
           claims.getJSONObjectClaim("act"),
           clientClaims,

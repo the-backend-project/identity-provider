@@ -465,6 +465,12 @@ public interface Tokens {
             refuse(),
             d -> unknownResource(d.t1().t1().t1().clientId(), d.t1().t1().t1().assertion())
         )
+        // A token for registering clients is for the identity provider alone, and never for a resource, which could
+        // register clients with it
+        .when(d -> d.t1().t1().t1().scope() != null && Scopes.parse(d.t1().t1().t1().scope()).contains(Clients.RegistrationScope)).then(
+            refuse(),
+            d -> new Refusal(d.t1().t1().t1().clientId(), "invalid_scope", "The scope " + Clients.RegistrationScope + " is not for a resource", null, d.t1().t1().t1().assertion() != null)
+        )
         .otherwise(tokenIssued(TokenIssued, States.Issued), d -> issue(d.t1().t1(), d.t1().t2(), d.t1().t1().t1().resource(), lifetime));
   }
 
@@ -515,6 +521,16 @@ public interface Tokens {
             refuse(),
             d -> exchangeRefusal(d.t1().t1(), "invalid_scope", "The scope " + Clients.RegistrationScope + " can't be exchanged", null)
         )
+        // Nor is a token of that scope alone exchanged for one of no scope
+        .when(d -> d.t1().t1().scope() == null && Scopes.parse(d.t1().t1().subjectToken().scope()).equals(List.of(Clients.RegistrationScope))).then(
+            refuse(),
+            d -> exchangeRefusal(d.t1().t1(), "invalid_scope", "The scope " + Clients.RegistrationScope + " can't be exchanged", null)
+        )
+        // A chain of exchanges is limited, as each nests the actors before it in the token
+        .when(d -> actors(d.t1().t1().subjectToken().act()) >= maxActors).then(
+            refuse(),
+            d -> exchangeRefusal(d.t1().t1(), "invalid_request", "The subject token was exchanged too many times", "The subject token has " + maxActors + " actors")
+        )
         .when(d -> d.t3() == null).then(
             refuse(),
             d -> exchangeRefusal(d.t1().t1(), "invalid_target", "The target is unknown", null)
@@ -524,6 +540,18 @@ public interface Tokens {
             d -> exchangeRefusal(d.t1().t1(), "invalid_target", "The client may not exchange tokens for the target", null)
         )
         .otherwise(tokenIssued(TokenExchanged, States.Exchanged), d -> exchanged(d.t1(), d.t2(), d.t3(), lifetime));
+  }
+
+  /// The most actors a token exchanged has, the client exchanging it and those of the exchanges before it, so that a
+  /// chain of exchanges, e.g. of two services exchanging a token back and forth, doesn't grow the token without bound
+  int maxActors = 5;
+
+  /// The number of actors of an `act`, which has the actor before it nested as its own `act`
+  private static int actors(Map<String, Object> act) {
+    int actors = 0;
+    for (Object current = act; current instanceof Map<?, ?> map; current = map.get("act"))
+      actors++;
+    return actors;
   }
 
   private static Refusal exchangeRefusal(ExchangeRequest request, String error, String description, String reason) {
@@ -805,14 +833,14 @@ public interface Tokens {
     return result.accepted().event().getUnmarshalledData();
   }
 
-  /// The token is issued with the requested scope, or with all the scopes of the client if none were requested, and
-  /// with the claims of the client
+  /// The token is issued with the requested scope, or with all the scopes of the client if none were requested, but
+  /// the registration scope for a resource, and with the claims of the client
   ///
   /// @param audience the resource the token is for, or null for none
   private static IssuedToken issue(Tuple3<Request, UUID, ZonedDateTime> request, Registration client, String audience, Duration lifetime) {
     String scope = request.t1().scope() != null ?
         Scopes.format(Scopes.parse(request.t1().scope())) :
-        Scopes.format(client.scopes());
+        Scopes.format(client.scopes().stream().filter(s -> audience == null || !s.equals(Clients.RegistrationScope)).toList());
     long issuedAt = request.t3().toEpochSecond();
     return new IssuedToken(request.t2().toString(), client.clientId(), client.tokenSubject(), scope, issuedAt, issuedAt + lifetime.toSeconds(), client.claims(), jkt(request.t1().proof()), audience, null);
   }

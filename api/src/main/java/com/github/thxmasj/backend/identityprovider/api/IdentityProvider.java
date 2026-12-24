@@ -27,6 +27,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
 
 /// An OAuth 2.0 authorization server for the client credentials grant, and an OpenID Connect provider for the
 /// authorization code flow, built with the HTTP inbox and the state machine. Clients are registered by other clients,
@@ -222,7 +224,7 @@ public final class IdentityProvider {
       String name = client.clientId() + (client.name() != null ? " (" + client.name() + ")" : "");
       // A client registered before, also with its resource, has its client id taken, while a resource taken is another
       // client's, which the client can't be imported with, see Clients
-      boolean registeredBefore = response.statusCode() == 409 && new String(response.body(), UTF_8).contains("\"Client id ");
+      boolean registeredBefore = response.statusCode() == 409 && isClientIdTaken(response, client.clientId());
       if (response.statusCode() == 201)
         registered++;
       else if (registeredBefore)
@@ -246,6 +248,18 @@ public final class IdentityProvider {
         .map(event -> HttpResponse.raw(event.getUnmarshalledData()))
         .timeout(Duration.ofSeconds(30))
         .block();
+  }
+
+
+  /// Whether the registration was refused as the client id is taken, by the description of its error, which the
+  /// registration makes with [Clients#clientIdTaken(String)]
+  private static boolean isClientIdTaken(HttpResponse<byte[]> response, String clientId) {
+    try {
+      JsonNode description = DataType.objectMapper.readTree(response.body()).get("error_description");
+      return description != null && description.isString() && description.asString().equals(Clients.clientIdTaken(clientId));
+    } catch (JacksonException e) {
+      return false;
+    }
   }
 
 }

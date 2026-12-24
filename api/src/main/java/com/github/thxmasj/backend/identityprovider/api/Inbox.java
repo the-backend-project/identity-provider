@@ -439,7 +439,7 @@ public interface Inbox {
   }
 
   /// Why a client can't have its client id or resource, if it is the configured audience, `TOKEN_AUDIENCE`, or null if
-  /// it can. A resource that is the configured audience would not tell the tokens for the client from the tokens for
+  /// it can, compared as resources are, normalized. A resource that is the configured audience would not tell the tokens for the client from the tokens for
   /// no resource, and a client of the token exchange grant could exchange none of the tokens sent to it, as the token
   /// exchange leaves the configured audience out of the audience of a subject token (see [Keys#subjectToken(String)]).
   ///
@@ -447,7 +447,7 @@ public interface Inbox {
   static String configuredAudience(String clientId, String resource, List<String> grantTypes, String audience) {
     if (audience == null)
       return null;
-    if (audience.equals(resource))
+    if (Clients.normalized(audience).equals(Clients.normalized(resource)))
       return "resource may not be the audience of the tokens for no resource, " + audience;
     if (audience.equals(clientId) && grantTypes != null && grantTypes.contains(Clients.TokenExchange))
       return "A client of the token exchange grant may not have the audience of the tokens for no resource, " + audience + ", as its client id";

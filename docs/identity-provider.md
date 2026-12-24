@@ -426,7 +426,9 @@ The client credentials grant takes `resource` at the token endpoint. The authori
 authorization request, where an invalid or unknown one is told the web app with `invalid_target`, and the code
 redemption may give it again, the same one, or it is refused with `invalid_target` and the code is used up. The ID
 token is for the client, whatever the resource. Any client may get a token for any resource, with its own scopes: a
-resource only says which service the token is for, not what the client may do there.
+resource only says which service the token is for, not what the client may do there. The scope `client-registration`
+is the exception: it is for the identity provider alone, and the service could register clients with it, so a token
+for a resource is issued without it, and asking for it with a resource is refused with `invalid_scope`.
 
 An MCP server is registered with its URL as its resource, and the MCP clients, which send the URL as `resource`, as the
 [MCP authorization spec](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization) requires, get
@@ -449,10 +451,13 @@ by their resources or client ids, which the grant requires. The token request, a
   as every token for no resource has it, and no client of the grant may have it as its client id or resource.
 - `subject_token_type`: `urn:ietf:params:oauth:token-type:access_token`, the only type supported.
 - The target, as `resource`, its resource, or `audience`, its resource or client id, one of the two. A target of no
-  client, or not one of the client's `token_exchange_targets`, is refused with `invalid_target`.
+  client, or not one of the client's `token_exchange_targets`, is refused with `invalid_target`, and so is
+  `TOKEN_AUDIENCE`, which a client of another grant may have as its client id: a token for it would be taken for a
+  token for no resource by every service that accepts those.
 - `scope`, optionally: some of the scopes of the subject token, or it is refused with `invalid_scope`. Without it, the
   token gets all of them. The scope `client-registration` is never exchanged, as a client registers clients as itself:
-  it is left out of a token without `scope`, and asking for it is an `invalid_scope`.
+  it is left out of a token without `scope`, and asking for it is an `invalid_scope`, as is exchanging a subject token
+  of that scope alone.
 - `requested_token_type`, optionally, which can only be `urn:ietf:params:oauth:token-type:access_token`.
 
 ```http
@@ -468,7 +473,9 @@ its `aud`, the resource of the target or else its client id, and the claims of t
 It expires with the subject token at the latest. Its `act`, the actor of [RFC 8693 section
 4.1](https://www.rfc-editor.org/rfc/rfc8693#section-4.1), names the client which exchanged it by its `sub`, with the
 `act` of the subject token, if it was exchanged before, inside, so that the target, and its event log, sees which
-services the request came through:
+services the request came through. A token has 5 actors at most, so a subject token with 5 is refused with
+`invalid_request`, which keeps a chain of exchanges, e.g. of two services exchanging a token back and forth, from
+growing the token without bound:
 
 ```json
 {"sub": "upstream-ada", "client_id": "mcp-server", "aud": "https://orders.example.com", "scope": "openid orders:read", "act": {"sub": "mcp-server"}, "...": "..."}
@@ -738,7 +745,7 @@ The identity provider is configured by environment variables:
 | `ISSUER` | Required to serve. The URL the identity provider is reached at, which is the `iss` of its tokens, e.g. `https://idp.example.com`. |
 | `SIGNING_KEYS` | Required to serve. A JWK set with private RSA keys with key ids. The first key signs, and the public keys of all are published. To rotate, add the new key last, wait for the services to have fetched it, then move it first, and remove the old key once its tokens have expired. Services verifying the tokens with `AccessTokenVerifier.fetchingKeys` fetch the keys again in the background when they see a token signed with a key they don't know, at most every 30 seconds, and refuse that token, so publishing the key before signing with it avoids refused tokens. |
 | `TOKEN_LIFETIME_SECONDS` | How long the tokens are valid, access tokens and ID tokens. Default 300. |
-| `TOKEN_AUDIENCE` | The `aud` of the tokens for no resource (see [Resource indicators](#resource-indicators)). Default none. No client may have it as its resource, nor a client of the token exchange grant as its client id (see [Clients](#clients)). |
+| `TOKEN_AUDIENCE` | The `aud` of the tokens for no resource (see [Resource indicators](#resource-indicators)). Default none. No client may have it as its resource, nor a client of the token exchange grant as its client id (see [Clients](#clients)), compared as resources are, normalized, so `https://api.example.com/` is the resource `https://api.example.com`. Tokens have it as it is written. |
 | `BOOTSTRAP_CLIENT_ID`, `BOOTSTRAP_CLIENT_SECRET` | A client registered at startup with the scope `client-registration`, so the first clients can be registered. The secret must have at least 32 characters. If the client id is taken, e.g. by an earlier start, the registered client is kept as is. |
 | `CLIENTS_FILE` | The path of a JSON file with clients to import at startup, see [Imported clients](#imported-clients) and below. |
 | `CLIENTS` | The JSON of `CLIENTS_FILE` itself, for when that is easier to provide. At most one of the two may be set. |

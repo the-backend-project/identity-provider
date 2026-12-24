@@ -408,6 +408,10 @@ final class Endpoints {
       return TokenEndpointRequest.refused(clientId, asserted, "invalid_request", "resource or audience is required");
     if (!Clients.isValidTarget(target))
       return TokenEndpointRequest.refused(clientId, asserted, "invalid_target", "audience must be a client id or an absolute URI without a fragment");
+    // A token for it would be taken for one for no resource by every service that accepts those, e.g. for a client
+    // whose client id it is, which no client of the token exchange grant may have
+    if (keys.isConfiguredAudience(target))
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_target", "The audience of the tokens for no resource is not a target");
     if (form.containsKey("scope") && !Scopes.isValid(form.get("scope")))
       return TokenEndpointRequest.refused(clientId, asserted, "invalid_scope", "scope must be a space separated list of scopes");
     Optional<Tokens.SubjectToken> verified = keys.subjectToken(subjectToken);

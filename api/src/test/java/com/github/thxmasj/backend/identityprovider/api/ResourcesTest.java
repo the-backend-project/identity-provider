@@ -52,6 +52,11 @@ public class ResourcesTest {
     // Unless it is a client of no token exchange, by its client id, or there is no configured audience
     assertThat(Inbox.configuredAudience("api", null, List.of(Clients.ClientCredentials), "api")).isNull();
     assertThat(Inbox.configuredAudience("a", "https://api.example.com", exchange, null)).isNull();
+    // Compared as resources are, normalized
+    assertThat(Inbox.configuredAudience("a", "https://API.example.com", List.of(), "https://api.example.com/")).isNotNull();
+    var keys = new Keys(Keys.generate(), URI.create("https://idp.example.com"), "https://api.example.com/", Clock.systemUTC());
+    assertThat(keys.isConfiguredAudience("HTTPS://api.example.com:443")).isTrue();
+    assertThat(keys.isConfiguredAudience("api")).isFalse();
   }
 
   @Test
@@ -64,6 +69,9 @@ public class ResourcesTest {
 
     assertThat(forNoResource.audience()).isEmpty();
     assertThat(forResource.audience()).containsExactly("https://mcp.example.com");
+    // Also when the configured audience is written otherwise than the resource it is
+    var slashed = new Keys(Keys.generate(), URI.create("https://idp.example.com"), "https://api.example.com/", Clock.systemUTC());
+    assertThat(slashed.subjectToken(slashed.sign(new Tokens.IssuedToken(UUID.randomUUID().toString(), "a", "a", "x", now, now + 300, null, null, null, null))).orElseThrow().audience()).isEmpty();
   }
 
 }

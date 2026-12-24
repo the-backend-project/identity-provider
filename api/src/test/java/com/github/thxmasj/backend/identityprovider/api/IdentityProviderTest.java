@@ -127,6 +127,8 @@ public class IdentityProviderTest {
   private static String adminToken;
   private static String partnerHash;
   private static List<ImportedClient> importedClients;
+  /// The keys of the identity provider, to sign tokens it doesn't issue, e.g. of tokens issued before a change
+  private static Keys signingKeys;
 
   @BeforeAll
   public static void setUp() throws Exception {
@@ -143,7 +145,7 @@ public class IdentityProviderTest {
     var upstreamConfig = new Config.Upstream(null, null, URI.create(upstream.issuer()), UpstreamStub.clientId, UpstreamStub.clientSecret, "openid email profile", true);
     inbox = Inbox.inbox(
         tokenLifetime,
-        new Keys(Keys.generate(), issuer, null, Clock.systemUTC()),
+        signingKeys = new Keys(Keys.generate(), issuer, null, Clock.systemUTC()),
         List.of(IdentityProvider.upstream(upstreamConfig, issuer)),
         importedClients.stream().collect(java.util.stream.Collectors.toMap(ImportedClient::clientId, ImportedClient::secretHash)),
         new JdkHttpClient()
@@ -1533,20 +1535,69 @@ public class IdentityProviderTest {
     assertThat(json(response).get("error").asString()).isEqualTo("invalid_scope");
   }
 
+  /// A token for registering clients is for the identity provider alone: a service a token for it is sent to could
+  /// register clients with it
+  @Test
+  public void whenTokenIsForAResourceThenItHasNoRegistrationScope() throws Exception {
+    String clientId = "registrar-" + UUID.randomUUID();
+    String secret = register(clientId, "a " + Clients.RegistrationScope);
+
+    HttpResponse<String> all = token(clientId, secret, "grant_type=client_credentials&resource=" + encode(ordersApi()));
+    HttpResponse<String> registration = token(clientId, secret, "grant_type=client_credentials&resource=" + encode(ordersApi()) + "&scope=" + Clients.RegistrationScope);
+
+    assertThat(all.statusCode()).as(all.body()).isEqualTo(200);
+    assertThat(json(all).get("scope").asString()).isEqualTo("a");
+    assertThat(registration(UUID.randomUUID().toString(), "a", null, json(all).get("access_token").asString()).statusCode()).isEqualTo(403);
+    assertThat(registration.statusCode()).isEqualTo(400);
+    assertThat(json(registration).get("error").asString()).isEqualTo("invalid_scope");
+    // For no resource it has
+    assertThat(json(token(clientId, secret, "grant_type=client_credentials")).get("scope").asString()).isEqualTo("a " + Clients.RegistrationScope);
+  }
+
+  /// A subject token with the registration scope, as one for a resource issued before it had none, is exchanged
+  /// without it, and one of that scope alone not at all
   @Test
   public void whenSubjectTokenHasTheRegistrationScopeThenItIsNotExchanged() throws Exception {
     assertThat(register(Map.of("client_id", "registrar-target", "scope", "a")).statusCode()).isEqualTo(201);
     String secret = registerExchanger("registrar-mcp", "https://registrar-mcp.example.com", List.of("registrar-target"));
-    String subjectToken = subjectToken("https://registrar-mcp.example.com", "a " + Clients.RegistrationScope);
+    String subjectToken = signed("a " + Clients.RegistrationScope, "https://registrar-mcp.example.com", null);
+    String registrationOnly = signed(Clients.RegistrationScope, "https://registrar-mcp.example.com", null);
 
     HttpResponse<String> all = exchange("registrar-mcp", secret, subjectToken, "audience=registrar-target");
     HttpResponse<String> registration = exchange("registrar-mcp", secret, subjectToken, "audience=registrar-target&scope=" + Clients.RegistrationScope);
+    HttpResponse<String> none = exchange("registrar-mcp", secret, registrationOnly, "audience=registrar-target");
 
     assertThat(all.statusCode()).as(all.body()).isEqualTo(200);
     assertThat(json(all).get("scope").asString()).isEqualTo("a");
-    assertThat(registration.statusCode()).isEqualTo(400);
-    assertThat(json(registration).get("error").asString()).isEqualTo("invalid_scope");
     assertThat(registration(UUID.randomUUID().toString(), "a", null, json(all).get("access_token").asString()).statusCode()).isEqualTo(403);
+    for (HttpResponse<String> refused : List.of(registration, none)) {
+      assertThat(refused.statusCode()).as(refused.body()).isEqualTo(400);
+      assertThat(json(refused).get("error").asString()).isEqualTo("invalid_scope");
+    }
+  }
+
+  @Test
+  public void whenSubjectTokenHasTheMostActorsThenItIsNotExchanged() throws Exception {
+    assertThat(register(Map.of("client_id", "chained-app", "scope", "a")).statusCode()).isEqualTo(201);
+    String secret = registerExchanger("chained-mcp", "https://chained-mcp.example.com", List.of("chained-app"));
+    Map<String, Object> act = null;
+    for (int i = 1; i < Tokens.maxActors; i++)
+      act = act == null ? Map.of("sub", "actor-" + i) : Map.of("sub", "actor-" + i, "act", act);
+
+    HttpResponse<String> last = exchange("chained-mcp", secret, signed("a", "https://chained-mcp.example.com", act), "audience=chained-app");
+    HttpResponse<String> tooMany = exchange("chained-mcp", secret, signed("a", "https://chained-mcp.example.com", Map.of("sub", "actor-0", "act", act)), "audience=chained-app");
+
+    assertThat(last.statusCode()).as(last.body()).isEqualTo(200);
+    assertThat(tooMany.statusCode()).as(tooMany.body()).isEqualTo(400);
+    assertThat(json(tooMany).get("error").asString()).isEqualTo("invalid_request");
+    assertThat(json(tooMany).get("error_description").asString()).isEqualTo("The subject token was exchanged too many times");
+  }
+
+  /// An access token of a client signed with the keys of the identity provider, as one it issued, for the resource
+  private static String signed(String scope, String resource, Map<String, Object> act) {
+    long now = Instant.now().getEpochSecond();
+    String clientId = "subject-" + UUID.randomUUID();
+    return signingKeys.sign(new Tokens.IssuedToken(UUID.randomUUID().toString(), clientId, clientId, scope, now, now + 300, null, null, resource, act));
   }
 
   @Test
