@@ -478,7 +478,7 @@ final class Endpoints {
   /// Authorizes a registration for the client of its access token, a bearer token or one bound by DPoP with its proof,
   /// which must have the registration scope
   Authorization<Refused> registrationAuthorization(HttpRequest<byte[]> request, Clients.RegistrationRequest registration) {
-    return HttpInbox.<Clients.RegistrationRequest>accessToken(keys::verify, proofs(), realm(), (_, principal) -> Optional.of(principal.clientId()), Clients.RegistrationScope)
+    return HttpInbox.<Clients.RegistrationRequest>accessToken(keys::verifyForIdentityProvider, proofs(), realm(), (_, principal) -> Optional.of(principal.clientId()), Clients.RegistrationScope)
         .apply(request, registration);
   }
 
@@ -606,7 +606,7 @@ final class Endpoints {
   /// Authorizes a request to the UserInfo endpoint of OpenID Connect Core section 5.3 for the `jti` of its access
   /// token, a bearer token or one bound by DPoP with its proof, which must have the scope `openid`
   Authorization<Refused> userInfoAuthorization(HttpRequest<byte[]> request, String tokenId) {
-    return HttpInbox.<String>accessToken(keys::verify, proofs(), realm(), (token, _) -> Keys.tokenId(token), "openid")
+    return HttpInbox.<String>accessToken(keys::verifyForIdentityProvider, proofs(), realm(), (token, _) -> Keys.tokenId(token), "openid")
         .apply(request, tokenId);
   }
 

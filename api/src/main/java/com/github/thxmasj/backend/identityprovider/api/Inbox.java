@@ -311,6 +311,10 @@ public interface Inbox {
       error = new String[] {"invalid_request", "code_challenge is invalid"};
     else if (hint != null && !knownHint)
       error = new String[] {"invalid_request", "idp_hint is not one of the identity providers"};
+    // audience is for the token exchange only, so an app that names its service with it, as some SDKs do, is told so,
+    // rather than given a token for another audience without knowing
+    else if (query.containsKey("audience"))
+      error = new String[] {"invalid_request", "audience is not supported: name the resource with resource"};
     else if (resource != null && !Clients.isValidResource(resource))
       error = new String[] {"invalid_target", "resource must be an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters"};
     // Without a session the user can't be signed in without interaction

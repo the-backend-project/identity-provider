@@ -66,7 +66,9 @@ import com.nimbusds.openid.connect.sdk.UserInfoRequest;
 import com.nimbusds.openid.connect.sdk.UserInfoResponse;
 import com.nimbusds.openid.connect.sdk.op.OIDCProviderMetadata;
 import com.nimbusds.openid.connect.sdk.validators.IDTokenValidator;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.net.ServerSocket;
 import java.math.BigInteger;
 import java.net.URI;
@@ -1462,6 +1464,30 @@ public class IdentityProviderTest {
   }
 
   @Test
+  public void whenAClientImportedBeforeHasGotAResourceThenTheImportWarnsOfItAndOfTheDefaultResourcesOfIt() throws Exception {
+    IdentityProvider.importClients(stateMachine, inbox, ImportedClients.parse("[{\"client_id\": \"imported-plain\", \"secret_hash\": \"" + legacyHash + "\"}]", "test"));
+    var now = ImportedClients.parse("""
+        [{"client_id": "imported-plain", "secret_hash": "%s", "resource": "https://imported-plain.example.com"},
+         {"client_id": "imported-defaulted", "secret_hash": "%s", "default_resource": "https://imported-plain.example.com"}]
+        """.formatted(legacyHash, legacyHash), "test");
+    var out = new ByteArrayOutputStream();
+    var stdout = System.out;
+    System.setOut(new PrintStream(out, true, UTF_8));
+    try {
+      IdentityProvider.importClients(stateMachine, inbox, now);
+    } finally {
+      System.setOut(stdout);
+    }
+    assertThat(out.toString(UTF_8))
+        .contains("imported client imported-plain is already registered without the resource https://imported-plain.example.com")
+        .contains("the default_resource https://imported-plain.example.com of imported client imported-defaulted");
+    // A registration answers the same way
+    HttpResponse<String> response = register(Map.of("client_id", "imported-plain", "resource", "https://imported-plain.example.com"));
+    assertThat(response.statusCode()).isEqualTo(409);
+    assertThat(json(response).get("error_description").asString()).isEqualTo(Clients.clientIdTakenWithoutResource("imported-plain", "https://imported-plain.example.com"));
+  }
+
+  @Test
   public void whenUserSignsInForResourceThenTheAccessTokenIsForIt() throws Exception {
     assertThat(register(Map.of("client_id", "signin-api", "resource", "https://signin-api.example.com")).statusCode()).isEqualTo(201);
     String secret = registerWebApp("resource-webapp");
@@ -1477,6 +1503,8 @@ public class IdentityProviderTest {
     // Without a resource in the token request, the token is for that of the authorization request
     String another = signIn(authorizeUri("resource-webapp", appRedirectUri.toString(), "openid", "a-state", verifier), "https://signin-api.example.com");
     assertThat(claims(json(token("resource-webapp", secret, redeemForm(another, verifier)))).getAudience()).containsExactly("https://signin-api.example.com");
+    // A token for a resource is for that service alone, and not for the UserInfo endpoint
+    assertThat(userInfo(json(response).get("access_token").asString()).statusCode()).isEqualTo(401);
   }
 
   @Test
@@ -1520,6 +1548,12 @@ public class IdentityProviderTest {
           "invalid_target",
           "a-state"
       );
+    // audience is for the token exchange only
+    assertRedirectedWithError(
+        URI.create(authorizeUri("unknown-resource-webapp", appRedirectUri.toString(), "openid", "a-state", null) + "&audience=" + encode("https://orders.example.com")),
+        "invalid_request",
+        "a-state"
+    );
   }
 
   /// An MCP server, a client with the resource that MCP clients get the user's tokens for, exchanges a user's token
@@ -1650,7 +1684,8 @@ public class IdentityProviderTest {
 
     assertThat(all.statusCode()).as(all.body()).isEqualTo(200);
     assertThat(json(all).get("scope").asString()).isEqualTo("a");
-    assertThat(registration(UUID.randomUUID().toString(), "a", null, json(all).get("access_token").asString()).statusCode()).isEqualTo(403);
+    // A token for a resource is refused at registration whatever its scopes
+    assertThat(registration(UUID.randomUUID().toString(), "a", null, json(all).get("access_token").asString()).statusCode()).isEqualTo(401);
     assertThat(registration.statusCode()).isEqualTo(400);
     assertThat(json(registration).get("error").asString()).isEqualTo("invalid_scope");
     // For no resource it has
@@ -1672,7 +1707,8 @@ public class IdentityProviderTest {
 
     assertThat(all.statusCode()).as(all.body()).isEqualTo(200);
     assertThat(json(all).get("scope").asString()).isEqualTo("a");
-    assertThat(registration(UUID.randomUUID().toString(), "a", null, json(all).get("access_token").asString()).statusCode()).isEqualTo(403);
+    // A token for a resource is refused at registration whatever its scopes
+    assertThat(registration(UUID.randomUUID().toString(), "a", null, json(all).get("access_token").asString()).statusCode()).isEqualTo(401);
     for (HttpResponse<String> refused : List.of(registration, none)) {
       assertThat(refused.statusCode()).as(refused.body()).isEqualTo(400);
       assertThat(json(refused).get("error").asString()).isEqualTo("invalid_scope");

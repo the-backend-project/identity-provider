@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 public class ConfigTest {
@@ -123,11 +124,13 @@ public class ConfigTest {
     }
     assertThat(Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p")).clients()).isEmpty();
     // The default resource of d is the resource of no imported client
-    assertThat(ImportedClients.unknownDefaultResources(inline)).singleElement().asString()
+    assertThat(ImportedClients.unknownDefaultResources(inline, Set.of())).singleElement().asString()
         .contains("https://api.example.com").contains("imported client d");
     var withResource = new ArrayList<>(inline);
     withResource.add(new ImportedClient("f", hash, null, "", null, clientCredentials, List.of(), "https://api.example.com", List.of(), null));
-    assertThat(ImportedClients.unknownDefaultResources(withResource)).isEmpty();
+    assertThat(ImportedClients.unknownDefaultResources(withResource, Set.of())).isEmpty();
+    // Unless f was registered before without it
+    assertThat(ImportedClients.unknownDefaultResources(withResource, Set.of("https://api.example.com"))).hasSize(1);
   }
 
   @Test

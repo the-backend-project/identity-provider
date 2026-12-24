@@ -210,6 +210,13 @@ public interface Clients {
       UUID.fromString("e5a8c1f7-2b9d-4e63-8a0f-6d4c2b7e9f13"),
       DataType.json(Registration.class)
   );
+  /// A registration rejected as its client id is taken, by a client without its resource, which was free, e.g. of a
+  /// client imported before it had the resource
+  EventType<Registration, Registration> ClientIdTakenWithoutResource = EventType.of(
+      "Client id taken without resource",
+      UUID.fromString("3c9f2a6e-7d41-4b58-9e0a-5f1b8c2d4e67"),
+      DataType.json(Registration.class)
+  );
   /// A registration with a resource, which is checked before its client id is claimed, so that a resource taken
   /// doesn't take the client id. Never stored, as it chooses the transition of the outcome.
   EventType<Tuple2<RegistrationRequest, EntityId>, Void> ResourceRegistrationRequested = EventType.of(
@@ -416,6 +423,8 @@ public interface Clients {
     return onEvent(ClientIdClaimRequested).to(States.Accepted)
         .assembleInput()
         .trigger(ClientIdClaimed).with(d -> d.t1().registration().clientId()).on(ClientIds).identifiedBy(d -> newEntityId(d.t2()))
+        // The resource was free when it was checked, so the client of the client id doesn't have it
+        .when(d -> d.t2().isIdExists() && d.t1().t1().registration().resource() != null).then(clientIdTakenWithoutResource(), d -> d.t1().t1().registration())
         .when(d -> d.t2().isIdExists()).then(clientIdTaken(), d -> d.t1().t1().registration())
         .when(d -> d.t1().t1().registration().resource() != null).then(resourceClaimed(), Tuple2::t1)
         .otherwise(accepted(), Tuple2::t1);
@@ -444,6 +453,19 @@ public interface Clients {
     return onEvent(RegistrationRejected).to(States.Rejected)
         .assembleInput()
         .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", clientIdTaken(d.clientId()))).on(Request).identifiedBy(entityIdFromSession())
+        .output(Tuple2::t1);
+  }
+
+  /// The description of the error of a registration whose client id is taken by a client without its resource, by which
+  /// the import tells a client registered before without the resource it has now
+  static String clientIdTakenWithoutResource(String clientId, String resource) {
+    return clientIdTaken(clientId) + " by a client without the resource " + resource;
+  }
+
+  private static TransitionModel<Registration, Registration> clientIdTakenWithoutResource() {
+    return onEvent(ClientIdTakenWithoutResource).to(States.Rejected)
+        .assembleInput()
+        .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", clientIdTakenWithoutResource(d.clientId(), d.resource()))).on(Request).identifiedBy(entityIdFromSession())
         .output(Tuple2::t1);
   }
 

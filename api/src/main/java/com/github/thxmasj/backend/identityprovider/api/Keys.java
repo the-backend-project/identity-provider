@@ -23,6 +23,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.Date;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -156,6 +157,22 @@ final class Keys {
   /// the identity provider accepts its tokens whatever their audience.
   Optional<AccessToken> verify(String token) {
     return verifier.verify(token);
+  }
+
+  /// The claims of an access token for the identity provider itself, its UserInfo endpoint and client registration: a
+  /// valid one, as [#verify(String)] finds it, without an audience. A token for a resource is for that service alone,
+  /// as RFC 8707 and RFC 9068 expect, so it is refused here, even if its scopes would be enough.
+  Optional<AccessToken> verifyForIdentityProvider(String token) {
+    return verify(token).filter(_ -> hasNoAudience(token));
+  }
+
+  private static boolean hasNoAudience(String token) {
+    try {
+      List<String> audience = SignedJWT.parse(token).getJWTClaimsSet().getAudience();
+      return audience == null || audience.isEmpty();
+    } catch (ParseException e) {
+      return false;
+    }
   }
 
   /// Why a subject token is not one [#subjectToken(String)] accepts, for the event log: that it has expired, if it is

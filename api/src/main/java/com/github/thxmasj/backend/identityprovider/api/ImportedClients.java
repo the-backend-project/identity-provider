@@ -50,15 +50,18 @@ final class ImportedClients {
   /// @param defaultResource the resource its tokens are for when it names none, or null for none
   record ImportedClient(String clientId, String secretHash, String subject, String scope, String name, List<String> grantTypes, List<String> redirectUris, String resource, List<String> tokenExchangeTargets, String defaultResource) {}
 
-  /// The warnings for the imported clients whose default resource is the resource of no imported client. Their token
-  /// requests without a resource are refused, unless a client registered through `POST /clients` has it, which the
-  /// registration doesn't check, so that clients can be registered in any order.
-  static List<String> unknownDefaultResources(List<ImportedClient> clients) {
-    Set<String> resources = clients.stream().map(ImportedClient::resource).filter(Objects::nonNull).collect(Collectors.toSet());
+  /// The warnings for the imported clients whose default resource is the resource of no imported client, or one that a
+  /// client registered before was kept without. Their token requests without a resource are refused, unless a client
+  /// registered through `POST /clients` has it, which the registration doesn't check, so that clients can be registered
+  /// in any order.
+  ///
+  /// @param unregistered the resources of the clients which were registered before without them, and kept as they are
+  static List<String> unknownDefaultResources(List<ImportedClient> clients, Set<String> unregistered) {
+    Set<String> resources = clients.stream().map(ImportedClient::resource).filter(Objects::nonNull).filter(r -> !unregistered.contains(r)).collect(Collectors.toSet());
     return clients.stream()
         .filter(client -> client.defaultResource() != null && !resources.contains(client.defaultResource()))
         .map(client -> "the default_resource " + client.defaultResource() + " of imported client " + client.clientId()
-            + " is the resource of no imported client, so its token requests without a resource are refused unless a client registered through POST /clients has it")
+            + " is the resource of no imported client as registered, so its token requests without a resource are refused unless a client registered through POST /clients has it")
         .toList();
   }
 

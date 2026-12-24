@@ -23,6 +23,7 @@ import com.github.thxmasj.backend.identityprovider.api.ImportedClients.ImportedC
 import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -206,6 +207,8 @@ public final class IdentityProvider {
   /// configuration says now.
   static void importClients(StateMachine stateMachine, HttpInbox inbox, List<ImportedClient> clients) {
     int registered = 0;
+    // The resources of the configuration which no client registered before was kept without
+    var unregistered = new HashSet<String>();
     for (ImportedClient client : clients) {
       var body = new LinkedHashMap<String, Object>();
       body.put("client_id", client.clientId());
@@ -227,8 +230,15 @@ public final class IdentityProvider {
       // A client registered before, also with its resource, has its client id taken, while a resource taken is another
       // client's, which the client can't be imported with, see Clients
       boolean registeredBefore = response.statusCode() == 409 && isClientIdTaken(response, client.clientId());
+      boolean withoutResource = client.resource() != null && response.statusCode() == 409
+          && isError(response, Clients.clientIdTakenWithoutResource(client.clientId(), client.resource()));
       if (response.statusCode() == 201)
         registered++;
+      else if (withoutResource) {
+        unregistered.add(client.resource());
+        System.out.println("Warning: imported client " + name + " is already registered without the resource " + client.resource()
+            + " of the configuration, and is kept as is");
+      }
       else if (registeredBefore)
         System.out.println("Imported client " + name + " is already registered and is kept as is");
       else
@@ -238,7 +248,7 @@ public final class IdentityProvider {
     }
     if (!clients.isEmpty())
       System.out.println("Imported " + clients.size() + " clients, of which " + registered + " were registered now");
-    for (String warning : ImportedClients.unknownDefaultResources(clients))
+    for (String warning : ImportedClients.unknownDefaultResources(clients, unregistered))
       System.out.println("Warning: " + warning);
   }
 
@@ -258,9 +268,14 @@ public final class IdentityProvider {
   /// Whether the registration was refused as the client id is taken, by the description of its error, which the
   /// registration makes with [Clients#clientIdTaken(String)]
   private static boolean isClientIdTaken(HttpResponse<byte[]> response, String clientId) {
+    return isError(response, Clients.clientIdTaken(clientId));
+  }
+
+  /// Whether the description of the error of the response is the given one
+  private static boolean isError(HttpResponse<byte[]> response, String description) {
     try {
-      JsonNode description = DataType.objectMapper.readTree(response.body()).get("error_description");
-      return description != null && description.isString() && description.asString().equals(Clients.clientIdTaken(clientId));
+      JsonNode found = DataType.objectMapper.readTree(response.body()).get("error_description");
+      return found != null && found.isString() && found.asString().equals(description);
     } catch (JacksonException e) {
       return false;
     }

@@ -113,7 +113,8 @@ for a web app its authorization request, names none, as most clients of OAuth do
 registered, so that clients whose default resources are each other's can be registered, or imported, in any order: a
 token request for a default resource which is no client's is refused with `invalid_target`. Startup logs a warning for
 an imported client whose default resource is the resource of no imported client, as it is then a mistake unless a
-client registered through `POST /clients` has it.
+client registered through `POST /clients` has it. It also warns of an imported client registered before without the
+`resource` the configuration now gives it, which is kept as it is, and counts that resource as no client's.
 
 Not supported are other grant types, e.g. `refresh_token`, which are refused with `unsupported_grant_type`, the method
 `client_secret_post`, as a secret in the form is refused, public clients, of the method `none`, and keys a client
@@ -193,7 +194,7 @@ The entity types, with those of the [HTTP inbox](https://the-backend-project.git
 | `GET /authorize` | The [authorization endpoint](https://openid.net/specs/openid-connect-core-1_0.html#AuthorizationEndpoint), where users sign in to web apps, with an optional `idp_hint` naming the upstream provider (see [Several upstream providers](#several-upstream-providers)). Only if an upstream provider is configured. |
 | `GET /callback` | Where the upstream provider redirects users to after they signed in. Only if a single upstream provider is configured with `UPSTREAM_ISSUER`. |
 | `GET /callback/<id>` | Where the upstream provider `<id>` of `UPSTREAMS` redirects users to after they signed in. |
-| `GET /userinfo` | The [UserInfo endpoint](https://openid.net/specs/openid-connect-core-1_0.html#UserInfo), with the access token of a user, as a bearer token or by [DPoP](#dpop). Only if an upstream provider is configured. |
+| `GET /userinfo` | The [UserInfo endpoint](https://openid.net/specs/openid-connect-core-1_0.html#UserInfo), with the access token of a user, as a bearer token or by [DPoP](#dpop). The token must be for the identity provider itself, without an `aud`: a token for a resource is refused (see [Resource indicators](#resource-indicators)). Only if an upstream provider is configured. |
 | `GET /.well-known/jwks.json` | The public keys the tokens are signed with. |
 | `GET /.well-known/oauth-authorization-server` | The [authorization server metadata](https://www.rfc-editor.org/rfc/rfc8414). |
 | `GET /.well-known/openid-configuration` | The [OpenID provider metadata](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata), the same as the authorization server metadata. Only if an upstream provider is configured. |
@@ -428,7 +429,8 @@ An empty query is dropped too, as the same as none. The rest of the path and the
 URI whose normalized form is no URI, such as `x:/`, is no resource. A token request names one resource at most, as a
 token has one audience, and a resource which is invalid or of no client is refused with `invalid_target`. The
 parameter `audience` is only for a [token exchange](#token-exchange): a token request of another grant that has it is
-refused with `invalid_request`, rather than given a token for another audience.
+refused with `invalid_request`, rather than given a token for another audience, and so is an authorization request
+that has it.
 
 The `aud` of a token is its resource normalized. `AccessTokenVerifier` of the backend normalizes its configured
 audience and the `aud` of a token the same way before comparing them, so a service configured with
@@ -438,7 +440,10 @@ A token request without a resource gets a token for the `default_resource` of it
 [Clients](#clients)), unless it asks for the scope `client-registration` alone, so that a registrar with a default
 resource still gets tokens for registering clients. A request for `client-registration` with other scopes gets a token
 for the default resource, and is refused with `invalid_scope`, as a token for a resource never has that scope. Otherwise the token is for the identity provider itself, its UserInfo
-endpoint and client registration, and has no `aud`. A deployment which set `TOKEN_AUDIENCE`, the `aud` of every token for
+endpoint and client registration, and has no `aud`. These accept only tokens without an `aud`: a token for a resource is
+for that service alone, as RFC 8707 and RFC 9068 expect, and is refused there with 401, as an invalid token, whatever its scopes.
+So a web app with a resource, or a default resource, doesn't call the UserInfo endpoint with its access token, but reads
+the claims of the user from the ID token, which has the same ones. A deployment which set `TOKEN_AUDIENCE`, the `aud` of every token for
 no resource before there were resources, gives the clients its value as their `default_resource` instead, and registers
 the service it named as a client with that resource, as startup refuses `TOKEN_AUDIENCE`.
 
@@ -560,8 +565,8 @@ Of the scopes requested, the identity provider grants `openid`, `email` and `pro
 token is a JWT of type `JWT`, signed with RS256, with the claims `iss`, `sub`, `aud` (the client id), `exp`, `iat`,
 `auth_time`, `nonce` if the request had one, `email` and `email_verified` with the scope `email`, and `name` with the
 scope `profile`. The UserInfo endpoint responds with `sub` and the same `email`, `email_verified` and `name`. The access
-token is that of the client credentials grant, with the scopes granted, and is valid at the UserInfo endpoint, and at
-the service of its resource, if the authorization request had one.
+token is that of the client credentials grant, with the scopes granted. It is valid at the UserInfo endpoint if it is for
+no resource, or else only at the service of its resource.
 
 The claims of the user are those of the upstream provider's ID token: `sub`, `email`, `email_verified` and `name`.
 The `sub` of the user is the `sub` at the upstream provider, or with several, `<id>|<sub>` (see
