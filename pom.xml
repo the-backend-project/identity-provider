@@ -9,7 +9,7 @@
   <parent>
     <groupId>com.github.thxmasj.backend</groupId>
     <artifactId>backend-parent</artifactId>
-    <version>0.7.0</version>
+    <version>0.7.2</version>
     <relativePath/>
   </parent>
 
@@ -30,7 +30,7 @@
   </modules>
 
   <properties>
-    <backend.version>0.7.0</backend.version>
+    <backend.version>0.7.2</backend.version>
     <!-- An application, not a library -->
     <maven.deploy.skip>true</maven.deploy.skip>
   </properties>
