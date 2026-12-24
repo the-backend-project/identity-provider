@@ -144,7 +144,7 @@ public final class IdentityProvider {
   }
 
   static Keys keys(Config config, Clock clock) {
-    return new Keys(config.signingKeys(), config.issuer(), config.audience(), clock);
+    return new Keys(config.signingKeys(), config.issuer(), clock);
   }
 
   /// The upstream providers of the configuration, with their clients, which are discovered before serving, see
@@ -220,6 +220,8 @@ public final class IdentityProvider {
         body.put("resource", client.resource());
       if (!client.tokenExchangeTargets().isEmpty())
         body.put("token_exchange_targets", client.tokenExchangeTargets());
+      if (client.defaultResource() != null)
+        body.put("default_resource", client.defaultResource());
       HttpResponse<byte[]> response = register(stateMachine, inbox, "import", body, ImportedClients.Registrar, ImportedClients.secretHash(client));
       String name = client.clientId() + (client.name() != null ? " (" + client.name() + ")" : "");
       // A client registered before, also with its resource, has its client id taken, while a resource taken is another

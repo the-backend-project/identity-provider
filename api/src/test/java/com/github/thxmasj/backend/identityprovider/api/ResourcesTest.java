@@ -7,7 +7,6 @@ import com.github.thxmasj.backend.identityprovider.Tokens;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Instant;
-import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
@@ -26,14 +25,16 @@ public class ResourcesTest {
     assertThat(Clients.normalized("http://user@Orders_API:8080/mcp")).isEqualTo("http://user@orders_api:8080/mcp");
     assertThat(Clients.normalized("https://[::1]:443/mcp")).isEqualTo("https://[::1]/mcp");
     assertThat(Clients.normalized("https://[::1]:8443/mcp")).isEqualTo("https://[::1]:8443/mcp");
+    // An empty query is none, RFC 3986 section 6.2.3
+    assertThat(Clients.normalized("https://mcp.example.com/mcp?")).isEqualTo("https://mcp.example.com/mcp");
     // A client id is as it is
     assertThat(Clients.normalized("Orders-API")).isEqualTo("Orders-API");
   }
 
   @Test
   public void aSubjectTokenWhichHasExpiredIsToldFromOneWhichIsNotValid() {
-    var keys = new Keys(Keys.generate(), URI.create("https://idp.example.com"), null, Clock.systemUTC());
-    var otherKeys = new Keys(Keys.generate(), URI.create("https://idp.example.com"), null, Clock.systemUTC());
+    var keys = new Keys(Keys.generate(), URI.create("https://idp.example.com"), Clock.systemUTC());
+    var otherKeys = new Keys(Keys.generate(), URI.create("https://idp.example.com"), Clock.systemUTC());
     long now = Instant.now().getEpochSecond();
     String expired = keys.sign(new Tokens.IssuedToken(UUID.randomUUID().toString(), "a", "a", "x", now - 600, now - 300, null, null, "https://mcp.example.com", null));
     String expiredOfOthers = otherKeys.sign(new Tokens.IssuedToken(UUID.randomUUID().toString(), "a", "a", "x", now - 600, now - 300, null, null, "https://mcp.example.com", null));
@@ -45,23 +46,8 @@ public class ResourcesTest {
   }
 
   @Test
-  public void aClientCantHaveTheConfiguredAudience() {
-    List<String> exchange = List.of(Clients.TokenExchange);
-    assertThat(Inbox.configuredAudience("a", "https://api.example.com", List.of(), "https://api.example.com")).isNotNull();
-    assertThat(Inbox.configuredAudience("api", null, exchange, "api")).isNotNull();
-    // Unless it is a client of no token exchange, by its client id, or there is no configured audience
-    assertThat(Inbox.configuredAudience("api", null, List.of(Clients.ClientCredentials), "api")).isNull();
-    assertThat(Inbox.configuredAudience("a", "https://api.example.com", exchange, null)).isNull();
-    // Compared as resources are, normalized
-    assertThat(Inbox.configuredAudience("a", "https://API.example.com", List.of(), "https://api.example.com/")).isNotNull();
-    var keys = new Keys(Keys.generate(), URI.create("https://idp.example.com"), "https://api.example.com/", Clock.systemUTC());
-    assertThat(keys.isConfiguredAudience("HTTPS://api.example.com:443")).isTrue();
-    assertThat(keys.isConfiguredAudience("api")).isFalse();
-  }
-
-  @Test
-  public void theConfiguredAudienceIsNotAnAudienceOfASubjectToken() {
-    var keys = new Keys(Keys.generate(), URI.create("https://idp.example.com"), "https://api.example.com", Clock.systemUTC());
+  public void aTokenForNoResourceHasNoAudience() {
+    var keys = new Keys(Keys.generate(), URI.create("https://idp.example.com"), Clock.systemUTC());
     long now = Instant.now().getEpochSecond();
 
     Tokens.SubjectToken forNoResource = keys.subjectToken(keys.sign(new Tokens.IssuedToken(UUID.randomUUID().toString(), "a", "a", "x", now, now + 300, null, null, null, null))).orElseThrow();
@@ -69,9 +55,6 @@ public class ResourcesTest {
 
     assertThat(forNoResource.audience()).isEmpty();
     assertThat(forResource.audience()).containsExactly("https://mcp.example.com");
-    // Also when the configured audience is written otherwise than the resource it is
-    var slashed = new Keys(Keys.generate(), URI.create("https://idp.example.com"), "https://api.example.com/", Clock.systemUTC());
-    assertThat(slashed.subjectToken(slashed.sign(new Tokens.IssuedToken(UUID.randomUUID().toString(), "a", "a", "x", now, now + 300, null, null, null, null))).orElseThrow().audience()).isEmpty();
   }
 
 }

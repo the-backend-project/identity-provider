@@ -34,7 +34,7 @@ final class ImportedClients {
   static final String Mismatch = "(mismatch)";
 
   private static final Pattern bcryptHash = Pattern.compile("\\$2[aby]\\$(0[4-9]|[12][0-9]|3[01])\\$[./A-Za-z0-9]{53}");
-  private static final Set<String> fields = Set.of("client_id", "secret_hash", "subject", "scope", "client_name", "grant_types", "redirect_uris", "resource", "token_exchange_targets");
+  private static final Set<String> fields = Set.of("client_id", "secret_hash", "subject", "scope", "client_name", "grant_types", "redirect_uris", "resource", "token_exchange_targets", "default_resource");
 
   private ImportedClients() {}
 
@@ -46,7 +46,8 @@ final class ImportedClients {
   /// @param redirectUris the redirect URIs of the client, for the authorization code grant
   /// @param resource     the resource of the client, or null for none
   /// @param tokenExchangeTargets the targets of the client, for the token exchange grant
-  record ImportedClient(String clientId, String secretHash, String subject, String scope, String name, List<String> grantTypes, List<String> redirectUris, String resource, List<String> tokenExchangeTargets) {}
+  /// @param defaultResource the resource its tokens are for when it names none, or null for none
+  record ImportedClient(String clientId, String secretHash, String subject, String scope, String name, List<String> grantTypes, List<String> redirectUris, String resource, List<String> tokenExchangeTargets, String defaultResource) {}
 
   /// The clients of the environment variable CLIENTS_FILE, a path to a JSON array of clients, or of CLIENTS, the JSON
   /// array itself
@@ -113,6 +114,9 @@ final class ImportedClients {
     String resource = string(node, "resource", source);
     if (resource != null && !Clients.isValidResource(resource))
       throw new IllegalArgumentException(source + ": resource of " + clientId + " must be an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters");
+    String defaultResource = string(node, "default_resource", source);
+    if (defaultResource != null && !Clients.isValidResource(defaultResource))
+      throw new IllegalArgumentException(source + ": default_resource of " + clientId + " must be an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters");
     List<String> grantTypes = strings(node, "grant_types", source);
     List<String> redirectUris = strings(node, "redirect_uris", source);
     List<String> targets = strings(node, "token_exchange_targets", source);
@@ -122,7 +126,7 @@ final class ImportedClients {
     if (invalidGrant != null)
       throw new IllegalArgumentException(source + ": " + invalidGrant + ", for " + clientId);
     targets = targets != null ? targets.stream().map(Clients::normalized).distinct().toList() : List.of();
-    return new ImportedClient(clientId, secretHash, subject, scope != null ? scope : "", string(node, "client_name", source), grantTypes, redirectUris, Clients.normalized(resource), targets);
+    return new ImportedClient(clientId, secretHash, subject, scope != null ? scope : "", string(node, "client_name", source), grantTypes, redirectUris, Clients.normalized(resource), targets, Clients.normalized(defaultResource));
   }
 
   /// The strings of an array field, or null if it is absent or null

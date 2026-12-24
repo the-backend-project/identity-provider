@@ -408,10 +408,6 @@ final class Endpoints {
       return TokenEndpointRequest.refused(clientId, asserted, "invalid_request", "resource or audience is required");
     if (!Clients.isValidTarget(target))
       return TokenEndpointRequest.refused(clientId, asserted, "invalid_target", "audience must be a client id or an absolute URI without a fragment");
-    // A token for it would be taken for one for no resource by every service that accepts those, e.g. for a client
-    // whose client id it is, which no client of the token exchange grant may have
-    if (keys.isConfiguredAudience(target))
-      return TokenEndpointRequest.refused(clientId, asserted, "invalid_target", "The audience of the tokens for no resource is not a target");
     if (form.containsKey("scope") && !Scopes.isValid(form.get("scope")))
       return TokenEndpointRequest.refused(clientId, asserted, "invalid_scope", "scope must be a space separated list of scopes");
     Optional<Tokens.SubjectToken> verified = keys.subjectToken(subjectToken);
@@ -487,14 +483,10 @@ final class Endpoints {
   Validated<Clients.RegistrationRequest> registration(HttpRequest<byte[]> request) {
     String secret = Secrets.generate();
     Validated<Clients.Registration> registration = Inbox.registration(request, Secrets.hash(secret));
-    if (registration.isInvalid())
-      return invalid(registration.invalidReason());
-    Clients.Registration client = registration.validValue();
-    String configuredAudience = Inbox.configuredAudience(client.clientId(), client.resource(), client.grantTypes(), keys.audience());
-    if (configuredAudience != null)
-      return invalid(configuredAudience);
     // A client of private_key_jwt has no secret
-    return valid(new Clients.RegistrationRequest(client, client.secretHash() != null ? secret : null));
+    return registration.isInvalid() ?
+        invalid(registration.invalidReason()) :
+        valid(new Clients.RegistrationRequest(registration.validValue(), registration.validValue().secretHash() != null ? secret : null));
   }
 
   /// The client information response of RFC 7591 section 3.2.1, with the secret, which is not to be cached

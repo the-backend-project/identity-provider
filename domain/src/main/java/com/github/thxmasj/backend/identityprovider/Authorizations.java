@@ -143,6 +143,14 @@ public interface Authorizations {
       DataType.unknown(),
       DataType.none()
   );
+  /// An authorization request which names no resource, of a client with a default resource, for which it is. Never
+  /// stored, as it chooses the transition of the outcome, by whether the default resource is that of a client.
+  EventType<Tuple2<Request, UUID>, Void> AuthorizationForDefaultResourceRequested = EventType.of(
+      "Authorization for default resource requested",
+      UUID.fromString("348ef6e2-ed43-4248-8249-96518b2da329"),
+      DataType.unknown(),
+      DataType.none()
+  );
   EventType<Refusal, Refusal> AuthorizationErrorReturned = EventType.of(
       "Authorization error returned",
       UUID.fromString("f8c88b2c-e9c9-4067-98a0-7ff11b000568"),
@@ -206,6 +214,8 @@ public interface Authorizations {
                     returnError(),
                     d -> refusal(d.t1().t1(), "unauthorized_client", "The client may not use the authorization code grant")
                 )
+                // A request which names no resource is for the default resource of the client, if it has one
+                .when(d -> d.t1().t1().resource() == null && registration(d.t2()).defaultResource() != null).then(forDefaultResource(), d -> tuple(withResource(d.t1().t1(), registration(d.t2()).defaultResource()), d.t1().t2()))
                 .when(d -> d.t1().t1().resource() != null).then(forResource(), Tuple2::t1)
                 .otherwise(authorizationStarted(), d -> started(d.t1().t1()))
         ),
@@ -253,6 +263,23 @@ public interface Authorizations {
             d -> refusal(d.t1().t1(), "invalid_target", "The resource is unknown")
         )
         .otherwise(authorizationStarted(), d -> started(d.t1().t1()));
+  }
+
+  /// Starts a request for the default resource of the client, which must be that of a client
+  private static TransitionModel<Tuple2<Request, UUID>, Void> forDefaultResource() {
+    return onEvent(AuthorizationForDefaultResourceRequested).to(States.Authenticating)
+        .assembleInput()
+        .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(Clients.ResourceClaimed, d.t1().resource()))
+        // isRejected() marks a rejected read of an unknown resource as handled
+        .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
+            returnError(),
+            d -> refusal(d.t1().t1(), "invalid_target", "The default resource of the client is unknown")
+        )
+        .otherwise(authorizationStarted(), d -> started(d.t1().t1()));
+  }
+
+  private static Request withResource(Request request, String resource) {
+    return new Request(request.clientId(), request.redirectUri(), request.scope(), request.state(), request.nonce(), request.codeChallenge(), request.error(), request.errorDescription(), request.upstream(), resource);
   }
 
   /// A request with an invalid client or redirect URI, which is answered with an error page. As many of them may be

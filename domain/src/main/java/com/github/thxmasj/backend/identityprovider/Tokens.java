@@ -88,8 +88,8 @@ public interface Tokens {
   /// @param expiresAt in seconds since the epoch
   /// @param claims    the claims of the client, see [Registration#claims()], none for a token of a user
   /// @param jkt       the thumbprint of the key the token is bound to by DPoP, its `cnf.jkt`, or null for a bearer token
-  /// @param audience  the `aud` of the token, the resource or client id of the client it is for, or null for the
-  ///                  audience of the identity provider's configuration
+  /// @param audience  the `aud` of the token, the resource or client id of the client it is for, or null for none, as
+  ///                  a token for the identity provider itself has
   /// @param act       the actor of a token exchanged, its `act` of RFC 8693 section 4.1, or null
   record IssuedToken(String id, String clientId, String subject, String scope, long issuedAt, long expiresAt, Map<String, Object> claims, String jkt, String audience, Map<String, Object> act) {
 
@@ -452,15 +452,31 @@ public interface Tokens {
             refuse(),
             d -> new Refusal(d.t1().t1().clientId(), "invalid_scope", "The requested scope exceeds the scope of the client", null, d.t1().t1().assertion() != null)
         )
-        .when(d -> d.t1().t1().resource() != null).then(tokenForResource(lifetime), d -> d)
+        .when(d -> resource(d.t1().t1(), d.t2()) != null).then(tokenForResource(lifetime), d -> d)
         .otherwise(tokenIssued(TokenIssued, States.Issued), d -> issue(d.t1(), d.t2(), null, lifetime));
   }
 
-  /// Issues the token of the client credentials grant for a resource, which must be that of a client
+  /// The resource a token request is for: the one it names, or else the default resource of the client, unless it asks
+  /// for the registration scope, which is for the identity provider itself, so that a client with a default resource
+  /// can still get a token for registering clients
+  private static String resource(Request request, Registration client) {
+    if (request.resource() != null)
+      return request.resource();
+    if (request.scope() != null && Scopes.parse(request.scope()).contains(Clients.RegistrationScope))
+      return null;
+    return client.defaultResource();
+  }
+
+  /// Issues the token of the client credentials grant for a resource, the one it names or else the default resource of
+  /// the client, which must be that of a client
   private static TransitionModel<Tuple2<Tuple3<Request, UUID, ZonedDateTime>, Registration>, Void> tokenForResource(Duration lifetime) {
     return onEvent(TokenForResourceRequested).to(States.Issued)
         .assembleInput()
-        .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(Clients.ResourceClaimed, d.t1().t1().resource()))
+        .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(Clients.ResourceClaimed, resource(d.t1().t1(), d.t2())))
+        .when(d -> found(d.t2()) == null && d.t1().t1().t1().resource() == null).then(
+            refuse(),
+            d -> new Refusal(d.t1().t1().t1().clientId(), "invalid_target", "The default resource of the client is unknown", null, d.t1().t1().t1().assertion() != null)
+        )
         .when(d -> found(d.t2()) == null).then(
             refuse(),
             d -> unknownResource(d.t1().t1().t1().clientId(), d.t1().t1().t1().assertion())
@@ -471,7 +487,7 @@ public interface Tokens {
             refuse(),
             d -> new Refusal(d.t1().t1().t1().clientId(), "invalid_scope", "The scope " + Clients.RegistrationScope + " is not for a resource", null, d.t1().t1().t1().assertion() != null)
         )
-        .otherwise(tokenIssued(TokenIssued, States.Issued), d -> issue(d.t1().t1(), d.t1().t2(), d.t1().t1().t1().resource(), lifetime));
+        .otherwise(tokenIssued(TokenIssued, States.Issued), d -> issue(d.t1().t1(), d.t1().t2(), resource(d.t1().t1().t1(), d.t1().t2()), lifetime));
   }
 
   /// The refusal of a request for a resource which is not that of a client, RFC 8707 section 2

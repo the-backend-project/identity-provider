@@ -145,7 +145,7 @@ public class IdentityProviderTest {
     var upstreamConfig = new Config.Upstream(null, null, URI.create(upstream.issuer()), UpstreamStub.clientId, UpstreamStub.clientSecret, "openid email profile", true);
     inbox = Inbox.inbox(
         tokenLifetime,
-        signingKeys = new Keys(Keys.generate(), issuer, null, Clock.systemUTC()),
+        signingKeys = new Keys(Keys.generate(), issuer, Clock.systemUTC()),
         List.of(IdentityProvider.upstream(upstreamConfig, issuer)),
         importedClients.stream().collect(java.util.stream.Collectors.toMap(ImportedClient::clientId, ImportedClient::secretHash)),
         new JdkHttpClient()
@@ -577,7 +577,7 @@ public class IdentityProviderTest {
 
   @Test
   public void whenRegisteringWithInvalidTokenThenUnauthorized() throws Exception {
-    String forged = new Keys(Keys.generate(), issuer, null, Clock.systemUTC()).sign(new Tokens.IssuedToken(
+    String forged = new Keys(Keys.generate(), issuer, Clock.systemUTC()).sign(new Tokens.IssuedToken(
         UUID.randomUUID().toString(), adminId, adminId, Clients.RegistrationScope, Instant.now().getEpochSecond(), Instant.now().getEpochSecond() + 300, null, null, null, null
     ));
     var response = post("/clients", Map.of("Content-Type", "application/json", "Authorization", "Bearer " + forged), "{\"client_id\":\"x\",\"scope\":\"a\"}");
@@ -1307,6 +1307,52 @@ public class IdentityProviderTest {
     assertThat(claims(json(token("orders-caller", secret, "grant_type=client_credentials"))).getAudience()).isEmpty();
   }
 
+  /// A client with a default resource gets tokens for it when it names none, as most clients of OAuth don't, and still
+  /// a token for the identity provider itself for the registration scope
+  @Test
+  public void whenClientHasADefaultResourceThenItsTokensForNoResourceAreForIt() throws Exception {
+    String clientId = "defaulted-" + UUID.randomUUID();
+    var registration = new LinkedHashMap<String, Object>();
+    registration.put("client_id", clientId);
+    registration.put("scope", "a " + Clients.RegistrationScope);
+    registration.put("default_resource", "HTTPS://orders.example.com/api/");
+    HttpResponse<String> registered = register(registration);
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    assertThat(json(registered).get("default_resource").asString()).isEqualTo("https://orders.example.com/api");
+    String secret = json(registered).get("client_secret").asString();
+    ordersApi();
+
+    JsonNode defaulted = json(token(clientId, secret, "grant_type=client_credentials"));
+    JsonNode named = json(token(clientId, secret, "grant_type=client_credentials&resource=" + encode("https://never-registered.example.com")));
+    JsonNode forRegistering = json(token(clientId, secret, "grant_type=client_credentials&scope=" + Clients.RegistrationScope));
+
+    assertThat(claims(defaulted).getAudience()).containsExactly("https://orders.example.com/api");
+    assertThat(defaulted.get("scope").asString()).isEqualTo("a");
+    // A resource it names is not the default resource, and here not that of a client
+    assertThat(named.get("error").asString()).isEqualTo("invalid_target");
+    assertThat(named.get("error_description").asString()).isEqualTo("The resource is unknown");
+    assertThat(claims(forRegistering).getAudience()).isEmpty();
+    assertThat(forRegistering.get("scope").asString()).isEqualTo(Clients.RegistrationScope);
+  }
+
+  @Test
+  public void whenDefaultResourceIsUnknownThenInvalidTarget() throws Exception {
+    String clientId = "unknown-default-" + UUID.randomUUID();
+    HttpResponse<String> registered = register(Map.of("client_id", clientId, "scope", "a", "default_resource", "https://unregistered-default.example.com"));
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    String secret = json(registered).get("client_secret").asString();
+
+    HttpResponse<String> response = token(clientId, secret, "grant_type=client_credentials");
+
+    assertThat(response.statusCode()).isEqualTo(400);
+    assertThat(json(response).get("error").asString()).isEqualTo("invalid_target");
+    assertThat(json(response).get("error_description").asString()).isEqualTo("The default resource of the client is unknown");
+    var webApp = new LinkedHashMap<String, Object>(Map.of("client_id", clientId + "-web", "grant_types", List.of("authorization_code"), "redirect_uris", List.of(appRedirectUri.toString()), "default_resource", "https://unregistered-default.example.com"));
+    assertThat(register(webApp).statusCode()).isEqualTo(201);
+    assertRedirectedWithError(authorizeUri(clientId + "-web", appRedirectUri.toString(), "openid", "a-state", null), "invalid_target", "a-state");
+    assertThat(register(Map.of("client_id", clientId + "-invalid", "default_resource", "no-uri")).statusCode()).isEqualTo(400);
+  }
+
   @Test
   public void whenResourceIsUnknownOrInvalidThenInvalidTarget() throws Exception {
     String secret = register("unknown-resource-caller", "a");
@@ -1416,6 +1462,25 @@ public class IdentityProviderTest {
   }
 
   @Test
+  public void whenWebAppHasADefaultResourceThenTheUsersAccessTokenIsForIt() throws Exception {
+    assertThat(register(Map.of("client_id", "signin-default-api", "resource", "https://signin-default-api.example.com")).statusCode()).isEqualTo(201);
+    var webApp = Map.of("client_id", "default-webapp", "grant_types", List.of("authorization_code"), "redirect_uris", List.of(appRedirectUri.toString()), "default_resource", "https://signin-default-api.example.com");
+    HttpResponse<String> registered = register(webApp);
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    String secret = json(registered).get("client_secret").asString();
+    String verifier = "v".repeat(43);
+
+    String code = signIn(authorizeUri("default-webapp", appRedirectUri.toString(), "openid", "a-state", verifier), null);
+    HttpResponse<String> response = token("default-webapp", secret, redeemForm(code, verifier));
+
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    assertThat(claims(json(response)).getAudience()).containsExactly("https://signin-default-api.example.com");
+    // The token request may name it too, as it is the resource of the authorization request
+    String another = signIn(authorizeUri("default-webapp", appRedirectUri.toString(), "openid", "a-state", verifier), null);
+    assertThat(token("default-webapp", secret, redeemForm(another, verifier) + "&resource=" + encode("https://signin-default-api.example.com")).statusCode()).isEqualTo(200);
+  }
+
+  @Test
   public void whenResourceOfCodeRedemptionDiffersThenInvalidTarget() throws Exception {
     assertThat(register(Map.of("client_id", "differing-api", "resource", "https://differing-api.example.com")).statusCode()).isEqualTo(201);
     String secret = registerWebApp("differing-webapp");
@@ -1495,7 +1560,7 @@ public class IdentityProviderTest {
   public void whenSubjectTokenIsInvalidOrNotForTheClientThenInvalidRequest() throws Exception {
     assertThat(register(Map.of("client_id", "guarded-app", "scope", "a")).statusCode()).isEqualTo(201);
     String secret = registerExchanger("guarded-mcp", "https://guarded-mcp.example.com", List.of("guarded-app"));
-    String forged = new Keys(Keys.generate(), issuer, null, Clock.systemUTC()).sign(new Tokens.IssuedToken(
+    String forged = new Keys(Keys.generate(), issuer, Clock.systemUTC()).sign(new Tokens.IssuedToken(
         UUID.randomUUID().toString(), adminId, adminId, "a", Instant.now().getEpochSecond(), Instant.now().getEpochSecond() + 300, null, null, "https://guarded-mcp.example.com", null
     ));
     for (String subjectToken : List.of(

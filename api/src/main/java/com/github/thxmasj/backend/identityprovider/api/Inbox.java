@@ -335,7 +335,8 @@ public interface Inbox {
   /// `private_key_jwt` registers its public keys, `jwks`, and gets no secret. A client with `dpop_bound_access_tokens`
   /// `true`, RFC 9449 section 5.2, gets only access tokens bound by DPoP. A client which is a service may have a
   /// `resource`, the `aud` of the tokens for it, and a client of the token exchange grant has the
-  /// `token_exchange_targets` it may exchange tokens for.
+  /// `token_exchange_targets` it may exchange tokens for. A client may have a `default_resource`, the resource of a
+  /// client, which its tokens are for when it names none.
   ///
   /// @param registeredBy the client id of the client registering the client
   /// @param secretHash   the hash of the secret of the client
@@ -372,6 +373,9 @@ public interface Inbox {
     JsonNode resource = optional(body, "resource");
     if (resource != null && (!resource.isString() || !Clients.isValidResource(resource.asString())))
       return invalid("resource must be an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters");
+    JsonNode defaultResource = optional(body, "default_resource");
+    if (defaultResource != null && (!defaultResource.isString() || !Clients.isValidResource(defaultResource.asString())))
+      return invalid("default_resource must be an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters");
     List<String> grantTypes = strings(optional(body, "grant_types"));
     List<String> redirectUris = strings(optional(body, "redirect_uris"));
     List<String> targets = strings(optional(body, "token_exchange_targets"));
@@ -434,24 +438,9 @@ public interface Inbox {
         claimValues,
         dpopBound != null && dpopBound.asBoolean(),
         resource != null ? Clients.normalized(resource.asString()) : null,
-        targets
+        targets,
+        defaultResource != null ? Clients.normalized(defaultResource.asString()) : null
     ));
-  }
-
-  /// Why a client can't have its client id or resource, if it is the configured audience, `TOKEN_AUDIENCE`, or null if
-  /// it can, compared as resources are, normalized. A resource that is the configured audience would not tell the tokens for the client from the tokens for
-  /// no resource, and a client of the token exchange grant could exchange none of the tokens sent to it, as the token
-  /// exchange leaves the configured audience out of the audience of a subject token (see [Keys#subjectToken(String)]).
-  ///
-  /// @param audience the configured audience, or null if there is none
-  static String configuredAudience(String clientId, String resource, List<String> grantTypes, String audience) {
-    if (audience == null)
-      return null;
-    if (Clients.normalized(audience).equals(Clients.normalized(resource)))
-      return "resource may not be the audience of the tokens for no resource, " + audience;
-    if (audience.equals(clientId) && grantTypes != null && grantTypes.contains(Clients.TokenExchange))
-      return "A client of the token exchange grant may not have the audience of the tokens for no resource, " + audience + ", as its client id";
-    return null;
   }
 
   /// The member of a registration, or null if it is absent or null, as many clients of dynamic client registration send

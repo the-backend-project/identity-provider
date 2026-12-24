@@ -41,7 +41,9 @@ import java.util.regex.Pattern;
 ///
 /// A client which is also a service that receives tokens may have a resource, a unique absolute URI, as the resource
 /// indicators of RFC 8707 name it. A token for a client, its target, has the resource of the client as its `aud`, or
-/// its client id if it has none.
+/// its client id if it has none. A client may have a default resource, the resource of a client, which its tokens are
+/// for when it names none, as most clients of OAuth don't. A token for no resource is for the identity provider itself,
+/// and has no `aud`.
 ///
 /// A client authenticates to the token endpoint with the method it is registered with: with its secret by HTTP Basic,
 /// `client_secret_basic`, or with a JWT signed with its private key, `private_key_jwt`, whose public keys it registers
@@ -93,6 +95,9 @@ public interface Clients {
   ///                     null for its client id
   /// @param tokenExchangeTargets the targets the client may exchange tokens for, by their resources or client ids, none
   ///                             without the token exchange grant
+  /// @param defaultResource the resource of a client, which the tokens of the client are for when its token request or
+  ///                        authorization request names none, or null for none. Clients registered before there was one
+  ///                        have none.
   record Registration(
       String clientId,
       String subject,
@@ -106,7 +111,8 @@ public interface Clients {
       Map<String, Object> claims,
       boolean dpopBoundAccessTokens,
       String resource,
-      List<String> tokenExchangeTargets
+      List<String> tokenExchangeTargets,
+      String defaultResource
   ) {
 
     public Registration {
@@ -120,7 +126,7 @@ public interface Clients {
 
     /// The registration on behalf of the client
     public Registration registeredBy(String clientId) {
-      return new Registration(clientId(), subject, secretHash, scopes, clientId, grantTypes, redirectUris, tokenEndpointAuthMethod, jwks, claims, dpopBoundAccessTokens, resource, tokenExchangeTargets);
+      return new Registration(clientId(), subject, secretHash, scopes, clientId, grantTypes, redirectUris, tokenEndpointAuthMethod, jwks, claims, dpopBoundAccessTokens, resource, tokenExchangeTargets, defaultResource);
     }
 
     /// The `sub` of the client's tokens: its subject, or its client id if it has none
@@ -266,8 +272,8 @@ public interface Clients {
   /// A target as it is registered and looked up: a client id as it is, and a resource normalized, so that a
   /// resource names the same client however a client of the service writes it. The scheme and the host are lower case,
   /// as they don't tell URIs apart, RFC 3986 section 6.2.2.1, a default port is dropped, and so is a trailing slash, as
-  /// the MCP authorization spec asks of the canonical URI of a server. The path, the query and an opaque URI are
-  /// otherwise as given. Anything else, which is not a resource, is as it is too, to be refused as it is.
+  /// the MCP authorization spec asks of the canonical URI of a server, and an empty query, as RFC 3986 section 6.2.3
+  /// says it is the same as none. The path, the query and an opaque URI are otherwise as given. Anything else, which is not a resource, is as it is too, to be refused as it is.
   static String normalized(String target) {
     if (target == null || isValidClientId(target) || !isValidResource(target))
       return target;
@@ -281,7 +287,7 @@ public interface Clients {
     return scheme + ":"
         + (uri.getRawAuthority() != null ? "//" + normalizedAuthority(scheme, uri.getRawAuthority()) : "")
         + path
-        + (uri.getRawQuery() != null ? "?" + uri.getRawQuery() : "");
+        + (uri.getRawQuery() != null && !uri.getRawQuery().isEmpty() ? "?" + uri.getRawQuery() : "");
   }
 
   /// The authority of a resource with its host in lower case and without a default port. It is taken apart here, not
@@ -509,6 +515,8 @@ public interface Clients {
       response.put("resource", registration.resource());
     if (!registration.tokenExchangeTargets().isEmpty())
       response.put("token_exchange_targets", registration.tokenExchangeTargets());
+    if (registration.defaultResource() != null)
+      response.put("default_resource", registration.defaultResource());
     if (secret != null) {
       response.put("client_secret", secret);
       // The secret does not expire, RFC 7591 section 3.2.1

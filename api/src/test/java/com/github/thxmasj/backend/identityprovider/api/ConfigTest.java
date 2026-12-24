@@ -99,18 +99,18 @@ public class ConfigTest {
           {"client_id": "a", "secret_hash": "%s", "subject": "https://wallet.example.com/provider/example", "scope": "x y", "client_name": "A"},
           {"client_id": "b", "secret_hash": "%s", "scope": ""},
           {"client_id": "c", "secret_hash": "%s", "subject": null},
-          {"client_id": "d", "secret_hash": "%s", "grant_types": ["authorization_code"], "redirect_uris": ["https://app.example.com/callback"]},
+          {"client_id": "d", "secret_hash": "%s", "grant_types": ["authorization_code"], "redirect_uris": ["https://app.example.com/callback"], "default_resource": "HTTPS://api.example.com/"},
           {"client_id": "e", "secret_hash": "%s", "resource": "https://mcp.example.com/mcp", "grant_types": ["urn:ietf:params:oauth:grant-type:token-exchange"], "token_exchange_targets": ["orders", "https://api.example.com"]}
         ]
         """.formatted(hash, hash.replace("$2a$", "$2b$"), hash.replace("$2a$", "$2y$"), hash, hash);
     var inline = Config.forServing(clients(json)).clients();
     var clientCredentials = List.of(Clients.ClientCredentials);
     assertThat(inline).containsExactly(
-        new ImportedClient("a", hash, "https://wallet.example.com/provider/example", "x y", "A", clientCredentials, List.of(), null, List.of()),
-        new ImportedClient("b", hash.replace("$2a$", "$2b$"), null, "", null, clientCredentials, List.of(), null, List.of()),
-        new ImportedClient("c", hash.replace("$2a$", "$2y$"), null, "", null, clientCredentials, List.of(), null, List.of()),
-        new ImportedClient("d", hash, null, "", null, List.of(Clients.AuthorizationCode), List.of("https://app.example.com/callback"), null, List.of()),
-        new ImportedClient("e", hash, null, "", null, List.of(Clients.TokenExchange), List.of(), "https://mcp.example.com/mcp", List.of("orders", "https://api.example.com"))
+        new ImportedClient("a", hash, "https://wallet.example.com/provider/example", "x y", "A", clientCredentials, List.of(), null, List.of(), null),
+        new ImportedClient("b", hash.replace("$2a$", "$2b$"), null, "", null, clientCredentials, List.of(), null, List.of(), null),
+        new ImportedClient("c", hash.replace("$2a$", "$2y$"), null, "", null, clientCredentials, List.of(), null, List.of(), null),
+        new ImportedClient("d", hash, null, "", null, List.of(Clients.AuthorizationCode), List.of("https://app.example.com/callback"), null, List.of(), "https://api.example.com"),
+        new ImportedClient("e", hash, null, "", null, List.of(Clients.TokenExchange), List.of(), "https://mcp.example.com/mcp", List.of("orders", "https://api.example.com"), null)
     );
     Path file = Files.createTempFile("clients", ".json");
     try {
@@ -147,6 +147,7 @@ public class ConfigTest {
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"no-uri\"}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"https://x.example.com\"}, {\"client_id\": \"b\", \"secret_hash\": \"%s\", \"resource\": \"HTTPS://x.example.com/\"}]".formatted(hash, hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"https://mcp.example.com/#fragment\"}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"default_resource\": \"no-uri\"}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"grant_types\": [\"urn:ietf:params:oauth:grant-type:token-exchange\"]}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"token_exchange_targets\": [\"orders\"]}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\"}, {\"client_id\": \"a\", \"secret_hash\": \"%s\"}]".formatted(hash, hash)
@@ -155,18 +156,9 @@ public class ConfigTest {
   }
 
   @Test
-  public void whenImportedClientHasTheConfiguredAudienceThenFails() {
-    String exchange = "urn:ietf:params:oauth:grant-type:token-exchange";
-    for (String json : List.of(
-        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"HTTPS://API.example.com/\"}]".formatted(hash),
-        "[{\"client_id\": \"api\", \"secret_hash\": \"%s\", \"grant_types\": [\"%s\"], \"token_exchange_targets\": [\"b\"]}]".formatted(hash, exchange)
-    ))
-      assertThatThrownBy(() -> Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "CLIENTS", json, "TOKEN_AUDIENCE", json.contains("resource") ? "https://api.example.com" : "api")))
-          .as(json)
-          .hasMessageContaining("audience of the tokens for no resource");
-    // A client of no token exchange may have it as its client id, as before resources
-    String api = "[{\"client_id\": \"api\", \"secret_hash\": \"%s\"}]".formatted(hash);
-    assertThat(Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "CLIENTS", api, "TOKEN_AUDIENCE", "api")).clients()).hasSize(1);
+  public void whenTokenAudienceIsSetThenFails() {
+    assertThatThrownBy(() -> Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "TOKEN_AUDIENCE", "api")))
+        .hasMessageContaining("default_resource");
   }
 
   @Test

@@ -25,7 +25,6 @@ import java.util.stream.Stream;
 /// @param signingKeys     a JWK set with the private keys. The first key signs the tokens, and the public keys of all
 ///                        are published, so a new key can be published before it is used.
 /// @param tokenLifetime   how long an access token is valid
-/// @param audience        the `aud` of the access tokens, if any
 /// @param bootstrapClient a client registered at startup, which can register other clients
 /// @param clients         the clients imported at startup, with the BCrypt hashes of their secrets
 /// @param upstreams       the OpenID Connect providers users sign in with, none if users can't sign in
@@ -39,7 +38,6 @@ public record Config(
     URI issuer,
     String signingKeys,
     Duration tokenLifetime,
-    String audience,
     BootstrapClient bootstrapClient,
     List<ImportedClient> clients,
     List<Upstream> upstreams,
@@ -89,6 +87,9 @@ public record Config(
     String signingKeys = env.get("SIGNING_KEYS");
     if (signingKeys == null || signingKeys.isBlank())
       throw new IllegalArgumentException("Environment variable SIGNING_KEYS is required");
+    // Refused rather than ignored, so that the tokens of a deployment which had it don't lose their audience unseen
+    if (env.containsKey("TOKEN_AUDIENCE"))
+      throw new IllegalArgumentException("Environment variable TOKEN_AUDIENCE is no longer supported: give the clients a default_resource instead");
     return new Config(
         Integer.parseInt(env.getOrDefault("PORT", "8080")),
         database,
@@ -97,9 +98,8 @@ public record Config(
         issuer(env.get("ISSUER")),
         signingKeys,
         Duration.ofSeconds(Long.parseLong(env.getOrDefault("TOKEN_LIFETIME_SECONDS", "300"))),
-        env.get("TOKEN_AUDIENCE"),
         bootstrapClient(env),
-        importedClients(env, env.get("TOKEN_AUDIENCE")),
+        importedClients(env),
         upstreams(env),
         upstreamTimeout(env)
     );
@@ -181,16 +181,11 @@ public record Config(
     return timeout;
   }
 
-  private static List<ImportedClient> importedClients(Map<String, String> env, String audience) {
+  private static List<ImportedClient> importedClients(Map<String, String> env) {
     List<ImportedClient> clients = ImportedClients.fromEnvironment(env);
     String bootstrapId = env.get("BOOTSTRAP_CLIENT_ID");
     if (clients.stream().anyMatch(client -> client.clientId().equals(bootstrapId)))
       throw new IllegalArgumentException("The bootstrap client " + bootstrapId + " can't also be imported");
-    for (ImportedClient client : clients) {
-      String configuredAudience = Inbox.configuredAudience(client.clientId(), client.resource(), client.grantTypes(), audience);
-      if (configuredAudience != null)
-        throw new IllegalArgumentException("Imported client " + client.clientId() + ": " + configuredAudience);
-    }
     return clients;
   }
 

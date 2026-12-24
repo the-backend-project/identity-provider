@@ -69,7 +69,7 @@ public class SeveralUpstreamsTest {
     );
     HttpInbox inbox = Inbox.inbox(
         Duration.ofMinutes(5),
-        new Keys(Keys.generate(), issuer, null, Clock.systemUTC()),
+        new Keys(Keys.generate(), issuer, Clock.systemUTC()),
         upstreams.stream().map(upstream -> IdentityProvider.upstream(upstream, issuer)).toList(),
         Map.of(),
         new JdkHttpClient()

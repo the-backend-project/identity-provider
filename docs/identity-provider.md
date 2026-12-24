@@ -105,10 +105,13 @@ A client which is a service that receives tokens may have a `resource`, the URI 
 [resource indicators](#resource-indicators) of RFC 8707 do, e.g. the URL of an MCP server. It is unique: a
 registration with the resource of another client is refused with 409, without taking its client id, also when the
 other client is registered at the same time, and one with the resource and client id of a client registered before
-as a client id taken. A resource can't be `TOKEN_AUDIENCE`, which would not tell the tokens
-for the client from those for no resource, nor can the client id of a client of the token exchange grant, which could
-then exchange none of the tokens sent to it (see [Token exchange](#token-exchange)): such a registration is refused
-with 400, and such an imported client fails startup.
+as a client id taken.
+
+A client may have a `default_resource`, the resource of a client, which its tokens are for when its token request, or
+for a web app its authorization request, names none, as most clients of OAuth don't (see
+[Resource indicators](#resource-indicators)). It is normalized as a resource is, and isn't checked when the client is
+registered, so that clients whose default resources are each other's can be registered, or imported, in any order: a
+token request for a default resource which is no client's is refused with `invalid_target`.
 
 Not supported are other grant types, e.g. `refresh_token`, which are refused with `unsupported_grant_type`, the method
 `client_secret_post`, as a secret in the form is refused, public clients, of the method `none`, and keys a client
@@ -184,7 +187,7 @@ The entity types, with those of the [HTTP inbox](https://the-backend-project.git
 | Endpoint | Description |
 |---|---|
 | `POST /token` | The [token endpoint](https://www.rfc-editor.org/rfc/rfc6749#section-3.2), where clients authenticated with HTTP Basic or a client assertion (see [Clients](#clients)) get tokens of the `client_credentials`, `authorization_code` and token exchange grants. See the token requests below. |
-| `POST /clients` | Registers a client, e.g. `{"client_id": "orders", "scope": "orders:read orders:write"}`, with an optional `subject`, `grant_types`, `redirect_uris`, `token_endpoint_auth_method`, `jwks`, `claims`, `dpop_bound_access_tokens`, `resource` and `token_exchange_targets` (see below). A member which is `null` is taken as absent, as many clients send every member they know. Without a `scope` the client has no scopes. Requires an access token with the scope `client-registration`, as a bearer token or by [DPoP](#dpop). Responds with the client's generated `client_secret`, which is shown only this once, unless the client authenticates with `private_key_jwt`, and with its `subject`, `jwks`, `claims`, `dpop_bound_access_tokens`, `resource` and `token_exchange_targets` if it has them. |
+| `POST /clients` | Registers a client, e.g. `{"client_id": "orders", "scope": "orders:read orders:write"}`, with an optional `subject`, `grant_types`, `redirect_uris`, `token_endpoint_auth_method`, `jwks`, `claims`, `dpop_bound_access_tokens`, `resource`, `token_exchange_targets` and `default_resource` (see below). A member which is `null` is taken as absent, as many clients send every member they know. Without a `scope` the client has no scopes. Requires an access token with the scope `client-registration`, as a bearer token or by [DPoP](#dpop). Responds with the client's generated `client_secret`, which is shown only this once, unless the client authenticates with `private_key_jwt`, and with its `subject`, `jwks`, `claims`, `dpop_bound_access_tokens`, `resource`, `token_exchange_targets` and `default_resource` if it has them. |
 | `GET /authorize` | The [authorization endpoint](https://openid.net/specs/openid-connect-core-1_0.html#AuthorizationEndpoint), where users sign in to web apps, with an optional `idp_hint` naming the upstream provider (see [Several upstream providers](#several-upstream-providers)). Only if an upstream provider is configured. |
 | `GET /callback` | Where the upstream provider redirects users to after they signed in. Only if a single upstream provider is configured with `UPSTREAM_ISSUER`. |
 | `GET /callback/<id>` | Where the upstream provider `<id>` of `UPSTREAMS` redirects users to after they signed in. |
@@ -225,7 +228,7 @@ responses of RFC 6749 section 5.2 (see [Clients](#clients)).
 
 Access tokens are JWTs as profiled by [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068): of type `at+jwt`, signed with
 RS256, and with the claims `iss`, `sub`, `client_id`, `scope`, `jti`, `iat`, `exp`, `aud`, the resource the token is for
-(see [Resource indicators](#resource-indicators)) or else `TOKEN_AUDIENCE` if configured, `act` for a token exchanged,
+(see [Resource indicators](#resource-indicators)), if it is for one, `act` for a token exchanged,
 and the claims of the client (see [Claims of a client](#claims-of-a-client)). The [`AccessTokenSupplier`](https://the-backend-project.github.io/backend/http/#access-tokens-of-a-client) of the http-outbox module
 gets tokens from the identity provider as from any other, with a secret or `private_key_jwt`, and bound by DPoP if it
 is built so.
@@ -418,13 +421,21 @@ accepts only the tokens for it. Resources are normalized where they are register
 the MCP authorization spec asks of the canonical URI of a server: the scheme and the host are lower case, a default
 port is dropped, and so are trailing slashes, so that `HTTPS://MCP.example.com:443/mcp/` is `https://mcp.example.com/mcp`,
 also for a host name with an underscore, as many service names in Docker have, e.g. `http://orders_api/mcp`.
-The rest of the path and the query are compared as they are. A token request names one resource at most, as a token has one audience, and a
-resource which is invalid or of no client is refused with `invalid_target`. A token request without a resource gets a
-token with the `aud` of `TOKEN_AUDIENCE`, if it is configured, as before there were resources.
+An empty query is dropped too, as the same as none. The rest of the path and the query are compared as they are. A
+token request names one resource at most, as a token has one audience, and a resource which is invalid or of no client
+is refused with `invalid_target`.
+
+A token request without a resource gets a token for the `default_resource` of its client, if it has one (see
+[Clients](#clients)), unless it asks for the scope `client-registration`, so that a registrar with a default resource
+still gets tokens for registering clients. Otherwise the token is for the identity provider itself, its UserInfo
+endpoint and client registration, and has no `aud`. A deployment which set `TOKEN_AUDIENCE`, the `aud` of every token for
+no resource before there were resources, gives the clients its value as their `default_resource` instead, and registers
+the service it named as a client with that resource, as startup refuses `TOKEN_AUDIENCE`.
 
 The client credentials grant takes `resource` at the token endpoint. The authorization code grant takes it on the
 authorization request, where an invalid or unknown one is told the web app with `invalid_target`, and the code
-redemption may give it again, the same one, or it is refused with `invalid_target` and the code is used up. The ID
+redemption may give it again, the same one, or it is refused with `invalid_target` and the code is used up. An
+authorization request without a resource is for the `default_resource` of the web app, if it has one. The ID
 token is for the client, whatever the resource. Any client may get a token for any resource, with its own scopes: a
 resource only says which service the token is for, not what the client may do there. The scope `client-registration`
 is the exception: it is for the identity provider alone, and the service could register clients with it, so a token
@@ -447,13 +458,10 @@ the MCP authorization spec forbids. The service is a client with the grant
 by their resources or client ids, which the grant requires. The token request, authenticated as any other, has:
 
 - `subject_token`: an access token the identity provider issued, which must be valid and have the resource or client id
-  of the client in its `aud`, so that a service only exchanges the tokens sent to it. `TOKEN_AUDIENCE` doesn't count,
-  as every token for no resource has it, and no client of the grant may have it as its client id or resource.
+  of the client in its `aud`, so that a service only exchanges the tokens sent to it.
 - `subject_token_type`: `urn:ietf:params:oauth:token-type:access_token`, the only type supported.
 - The target, as `resource`, its resource, or `audience`, its resource or client id, one of the two. A target of no
-  client, or not one of the client's `token_exchange_targets`, is refused with `invalid_target`, and so is
-  `TOKEN_AUDIENCE`, which a client of another grant may have as its client id: a token for it would be taken for a
-  token for no resource by every service that accepts those.
+  client, or not one of the client's `token_exchange_targets`, is refused with `invalid_target`.
 - `scope`, optionally: some of the scopes of the subject token, or it is refused with `invalid_scope`. Without it, the
   token gets all of them. The scope `client-registration` is never exchanged, as a client registers clients as itself:
   it is left out of a token without `scope`, and asking for it is an `invalid_scope`, as is exchanging a subject token
@@ -478,7 +486,7 @@ services the request came through. A token has 5 actors at most, so a subject to
 growing the token without bound:
 
 ```json
-{"sub": "upstream-ada", "client_id": "mcp-server", "aud": "https://orders.example.com", "scope": "openid orders:read", "act": {"sub": "mcp-server"}, "...": "..."}
+{"sub": "upstream-ada", "client_id": "mcp-server", "aud": "https://orders.example.com", "scope": "openid email", "act": {"sub": "mcp-server"}, "...": "..."}
 ```
 
 The response is the access token response, with `issued_token_type`, `urn:ietf:params:oauth:token-type:access_token`.
@@ -745,7 +753,7 @@ The identity provider is configured by environment variables:
 | `ISSUER` | Required to serve. The URL the identity provider is reached at, which is the `iss` of its tokens, e.g. `https://idp.example.com`. |
 | `SIGNING_KEYS` | Required to serve. A JWK set with private RSA keys with key ids. The first key signs, and the public keys of all are published. To rotate, add the new key last, wait for the services to have fetched it, then move it first, and remove the old key once its tokens have expired. Services verifying the tokens with `AccessTokenVerifier.fetchingKeys` fetch the keys again in the background when they see a token signed with a key they don't know, at most every 30 seconds, and refuse that token, so publishing the key before signing with it avoids refused tokens. |
 | `TOKEN_LIFETIME_SECONDS` | How long the tokens are valid, access tokens and ID tokens. Default 300. |
-| `TOKEN_AUDIENCE` | The `aud` of the tokens for no resource (see [Resource indicators](#resource-indicators)). Default none. No client may have it as its resource, nor a client of the token exchange grant as its client id (see [Clients](#clients)), compared as resources are, normalized, so `https://api.example.com/` is the resource `https://api.example.com`. Tokens have it as it is written. |
+| `TOKEN_AUDIENCE` | No longer supported, and startup fails if it is set: give the clients a `default_resource` instead (see [Resource indicators](#resource-indicators)). |
 | `BOOTSTRAP_CLIENT_ID`, `BOOTSTRAP_CLIENT_SECRET` | A client registered at startup with the scope `client-registration`, so the first clients can be registered. The secret must have at least 32 characters. If the client id is taken, e.g. by an earlier start, the registered client is kept as is. |
 | `CLIENTS_FILE` | The path of a JSON file with clients to import at startup, see [Imported clients](#imported-clients) and below. |
 | `CLIENTS` | The JSON of `CLIENTS_FILE` itself, for when that is easier to provide. At most one of the two may be set. |
@@ -815,6 +823,7 @@ The clients to import are a JSON array:
 | `redirect_uris` | Optional. The redirect URIs of the client, as for a registration. Required for `authorization_code`. |
 | `resource` | Optional. The resource of the client, as for a registration. |
 | `token_exchange_targets` | Optional. The targets of the client, as for a registration. Required for the token exchange grant. |
+| `default_resource` | Optional. The resource the client's tokens are for when it names none, as for a registration. |
 | `client_name` | Optional. Only logged. |
 
 Startup fails if the JSON is invalid, a field is unknown or invalid, a client id or a resource is repeated, the resource

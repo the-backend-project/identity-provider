@@ -36,11 +36,10 @@ final class Keys {
   private final JWKSet keys;
   private final RSAKey signingKey;
   private final URI issuer;
-  private final String audience;
   private final AccessTokenVerifier verifier;
   private final Clock clock;
 
-  Keys(String jwkSet, URI issuer, String audience, Clock clock) {
+  Keys(String jwkSet, URI issuer, Clock clock) {
     try {
       this.keys = JWKSet.parse(jwkSet);
     } catch (ParseException e) {
@@ -54,19 +53,8 @@ final class Keys {
     }
     this.signingKey = (RSAKey) keys.getKeys().getFirst();
     this.issuer = issuer;
-    this.audience = audience;
     this.verifier = new AccessTokenVerifier(keys.toPublicJWKSet().toString(), issuer, null, clock);
     this.clock = clock;
-  }
-
-  /// The `aud` of the access tokens for no resource, or null if they have none
-  String audience() {
-    return audience;
-  }
-
-  /// Whether the target, a resource or a client id, is the configured audience, as a resource normalized
-  boolean isConfiguredAudience(String target) {
-    return audience != null && Clients.normalized(audience).equals(Clients.normalized(target));
   }
 
   /// A JWK set with a new private key, for the `generate-key` command
@@ -95,7 +83,7 @@ final class Keys {
 
   /// The access token, with the claims of its client, which are never those the identity provider sets, see
   /// [com.github.thxmasj.backend.identityprovider.Clients#reservedClaims]. Its `aud` is the resource or client id of the
-  /// client it is for, or the configured audience, if any, for a token for none.
+  /// client it is for, and a token for none, which is for the identity provider itself, has no `aud`.
   String sign(Tokens.IssuedToken token) {
     var claims = new JWTClaimsSet.Builder();
     token.claims().forEach(claims::claim);
@@ -109,8 +97,6 @@ final class Keys {
         .expirationTime(Date.from(Instant.ofEpochSecond(token.expiresAt())));
     if (token.audience() != null)
       claims.audience(token.audience());
-    else if (audience != null)
-      claims.audience(audience);
     // Bound to the key of the client by DPoP, RFC 9449 section 6.1
     if (token.jkt() != null)
       claims.claim("cnf", Map.of("jkt", token.jkt()));
@@ -196,10 +182,8 @@ final class Keys {
   }
 
   /// The claims of the subject token of a token exchange, if it is an access token issued by this identity provider
-  /// which is valid, as [#verify(String)] finds it, whatever its audience, which the token exchange checks. The
-  /// configured audience is left out of its audience, as every token for no resource has it, so that a client whose
-  /// client id or resource it is can't exchange them all. A token bound by DPoP has the thumbprint of its key, so that
-  /// the token exchange can bind the token it issues too.
+  /// which is valid, as [#verify(String)] finds it, whatever its audience, which the token exchange checks. A token
+  /// bound by DPoP has the thumbprint of its key, so that the token exchange can bind the token it issues too.
   Optional<Tokens.SubjectToken> subjectToken(String token) {
     Optional<AccessToken> verified = verify(token);
     if (verified.isEmpty())
@@ -216,7 +200,7 @@ final class Keys {
           claims.getSubject(),
           claims.getStringClaim("client_id"),
           claims.getStringClaim("scope"),
-          claims.getAudience().stream().filter(aud -> !isConfiguredAudience(aud)).toList(),
+          claims.getAudience(),
           claims.getExpirationTime().toInstant().getEpochSecond(),
           claims.getJSONObjectClaim("act"),
           clientClaims,
