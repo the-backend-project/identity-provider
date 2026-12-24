@@ -37,7 +37,8 @@ import java.util.regex.Pattern;
 ///
 /// A client has the grant types it may use: the client credentials grant, to get tokens for itself, the
 /// authorization code grant, to sign users in with OpenID Connect at the redirect URIs it has registered, and the token
-/// exchange grant of RFC 8693, to exchange the tokens sent to it for tokens for the targets it has registered.
+/// exchange grant of RFC 8693, to exchange the tokens sent to it for tokens for the targets it has registered: services
+/// named by their resources, which needn't be clients, or clients named by their client ids or resources.
 ///
 /// A client which is also a service that receives tokens may have a resource, a unique absolute URI, as the resource
 /// indicators of RFC 8707 name it. A token for a client, its target, has the resource of the client as its `aud`, or
@@ -93,7 +94,8 @@ public interface Clients {
   ///                              section 5.2, so that its token requests without a DPoP proof are refused
   /// @param resource     the resource of the client, a unique absolute URI, which is the `aud` of the tokens for it, or
   ///                     null for its client id
-  /// @param tokenExchangeTargets the targets the client may exchange tokens for, by their resources or client ids, none
+  /// @param tokenExchangeTargets the targets the client may exchange tokens for, by resources, which needn't be those of
+  ///                             clients, or by the client ids of clients, none
   ///                             without the token exchange grant
   /// @param defaultResource the resource of a client, which the tokens of the client are for when its token request or
   ///                        authorization request names none, or null for none. Clients registered before there was one

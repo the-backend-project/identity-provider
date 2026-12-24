@@ -1575,6 +1575,26 @@ public class IdentityProviderTest {
     }
   }
 
+  /// The API behind an MCP server needn't be registered: the MCP server's registration names it by its resource, which
+  /// the token exchanged is for
+  @Test
+  public void whenTargetIsAResourceOfNoClientThenTheTokenIsForIt() throws Exception {
+    HttpResponse<String> registered = register(Map.of("client_id", "fronting-mcp", "scope", "a", "resource", "https://fronting-mcp.example.com", "grant_types", List.of(exchangeType), "token_exchange_targets", List.of("HTTPS://Unregistered-API.example.com/")));
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    assertThat(json(registered).get("token_exchange_targets").get(0).asString()).isEqualTo("https://unregistered-api.example.com");
+    String secret = json(registered).get("client_secret").asString();
+    String subjectToken = subjectToken("https://fronting-mcp.example.com", "a");
+
+    HttpResponse<String> response = exchange("fronting-mcp", secret, subjectToken, "audience=" + encode("https://unregistered-api.example.com:443"));
+    HttpResponse<String> other = exchange("fronting-mcp", secret, subjectToken, "resource=" + encode("https://another-unregistered-api.example.com"));
+
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    assertThat(claims(json(response)).getAudience()).containsExactly("https://unregistered-api.example.com");
+    assertThat(other.statusCode()).isEqualTo(400);
+    assertThat(json(other).get("error").asString()).isEqualTo("invalid_target");
+    assertThat(json(other).get("error_description").asString()).isEqualTo("The client may not exchange tokens for the target");
+  }
+
   @Test
   public void whenTargetIsUnknownOrNotOfTheClientThenInvalidTarget() throws Exception {
     assertThat(register(Map.of("client_id", "allowed-app", "scope", "a")).statusCode()).isEqualTo(201);

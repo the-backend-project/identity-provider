@@ -148,8 +148,8 @@ public interface Tokens {
   ///
   /// @param subjectToken        the subject token, or null if it is invalid
   /// @param invalidSubjectToken why the subject token is invalid, for the event log only, or null if it is valid
-  /// @param target              the client the token is for, by its resource or client id, the `resource` or
-  ///                            `audience` of the request
+  /// @param target              the service the token is for, by a resource or the client id of a client, the
+  ///                            `resource` or `audience` of the request
   /// @param scope               the requested scope, or null for all the scopes of the subject token
   /// @param proof               the DPoP proof of the request, or null for a bearer token
   record ExchangeRequest(
@@ -502,8 +502,10 @@ public interface Tokens {
 
   /// Exchanges the subject token of an authenticated client for a token for the target, RFC 8693 section 2. The subject
   /// token must have been issued for the client, by its resource or client id in its `aud`, so that a service only
-  /// exchanges the tokens sent to it, and the target must be a client, one of the targets of the client. A subject token
-  /// which is invalid or not issued for the client is `invalid_request`, section 2.2.2.
+  /// exchanges the tokens sent to it, and the target must be one of the targets of the client: a resource, which needn't
+  /// be that of a client, so that a service behind the client, e.g. the API behind an MCP server, needn't be registered,
+  /// or a client, by its client id or resource. A subject token which is invalid or not issued for the client is
+  /// `invalid_request`, section 2.2.2.
   private static TransitionModel<Tuple2<Tuple3<ExchangeRequest, UUID, ZonedDateTime>, Registration>, Void> exchange(Duration lifetime) {
     return onEvent(TokenExchangeAuthenticated).to(States.Exchanged)
         .assembleInput()
@@ -547,15 +549,25 @@ public interface Tokens {
             refuse(),
             d -> exchangeRefusal(d.t1().t1(), "invalid_request", "The subject token was exchanged too many times", "The subject token has " + maxActors + " actors")
         )
-        .when(d -> d.t3() == null).then(
-            refuse(),
-            d -> exchangeRefusal(d.t1().t1(), "invalid_target", "The target is unknown", null)
-        )
-        .when(d -> d.t2().tokenExchangeTargets().stream().noneMatch(d.t3()::isNamedBy)).then(
+        .when(d -> !isTargetOf(d.t2(), d.t1().t1().target(), d.t3())).then(
             refuse(),
             d -> exchangeRefusal(d.t1().t1(), "invalid_target", "The client may not exchange tokens for the target", null)
         )
-        .otherwise(tokenIssued(TokenExchanged, States.Exchanged), d -> exchanged(d.t1(), d.t2(), d.t3(), lifetime));
+        // A target named by a client id is a client, which is the only way to tell its audience
+        .when(d -> d.t3() == null && Clients.isValidClientId(d.t1().t1().target())).then(
+            refuse(),
+            d -> exchangeRefusal(d.t1().t1(), "invalid_target", "The target is unknown", null)
+        )
+        .otherwise(tokenIssued(TokenExchanged, States.Exchanged), d -> exchanged(d.t1(), d.t2(), d.t3() != null ? d.t3().audience() : d.t1().t1().target(), lifetime));
+  }
+
+  /// Whether the target is one of the targets of the client: as it is named, or, if it is a client, by its client id or
+  /// resource, so that a client of the target may be named either way
+  ///
+  /// @param client the client of the target, or null if it is no client's
+  private static boolean isTargetOf(Registration exchanger, String target, Registration client) {
+    return exchanger.tokenExchangeTargets().contains(target)
+        || client != null && exchanger.tokenExchangeTargets().stream().anyMatch(client::isNamedBy);
   }
 
   /// The most actors a token exchanged has, the client exchanging it and those of the exchanges before it, so that a
@@ -574,12 +586,14 @@ public interface Tokens {
     return new Refusal(request.clientId(), error, description, reason, request.assertion() != null);
   }
 
-  /// The token for the target of a token exchange: of the subject and with the claims of the subject token, for the
+  /// The token for the target of a token exchange, with its audience: of the subject and with the claims of the subject token, for the
   /// client which exchanged it, with the scope requested or all those of the subject token but the registration scope,
   /// which is never exchanged, and expiring with the
   /// subject token at the latest. Its actor is the client, with the actor of the subject token, if any, as its actor,
   /// RFC 8693 section 4.1.
-  private static IssuedToken exchanged(Tuple3<ExchangeRequest, UUID, ZonedDateTime> request, Registration client, Registration target, Duration lifetime) {
+  ///
+  /// @param audience the resource of the target, or its client id if it is a client without one
+  private static IssuedToken exchanged(Tuple3<ExchangeRequest, UUID, ZonedDateTime> request, Registration client, String audience, Duration lifetime) {
     SubjectToken subjectToken = request.t1().subjectToken();
     String scope = request.t1().scope() != null ?
         Scopes.format(Scopes.parse(request.t1().scope())) :
@@ -598,7 +612,7 @@ public interface Tokens {
         Math.min(issuedAt + lifetime.toSeconds(), subjectToken.expiresAt()),
         subjectToken.claims(),
         jkt(request.t1().proof()),
-        target.audience(),
+        audience,
         act
     );
   }

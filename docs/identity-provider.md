@@ -425,6 +425,11 @@ An empty query is dropped too, as the same as none. The rest of the path and the
 token request names one resource at most, as a token has one audience, and a resource which is invalid or of no client
 is refused with `invalid_target`.
 
+The `aud` of a token is its resource normalized, so a service checks it against its resource in that form:
+`AccessTokenVerifier` compares it exactly, and a service configured with `https://orders.example.com/` would refuse
+the tokens for `https://orders.example.com` (see
+[the-backend-project/backend#618](https://github.com/the-backend-project/backend/issues/618)).
+
 A token request without a resource gets a token for the `default_resource` of its client, if it has one (see
 [Clients](#clients)), unless it asks for the scope `client-registration`, so that a registrar with a default resource
 still gets tokens for registering clients. Otherwise the token is for the identity provider itself, its UserInfo
@@ -446,7 +451,7 @@ An MCP server is registered with its URL as its resource, and the MCP clients, w
 tokens for it:
 
 ```json
-{"client_id": "mcp-server", "resource": "https://mcp.example.com/mcp", "grant_types": ["urn:ietf:params:oauth:grant-type:token-exchange"], "token_exchange_targets": ["orders-api"]}
+{"client_id": "mcp-server", "resource": "https://mcp.example.com/mcp", "grant_types": ["urn:ietf:params:oauth:grant-type:token-exchange"], "token_exchange_targets": ["https://orders.example.com"]}
 ```
 
 ### Token exchange
@@ -455,13 +460,16 @@ A service that a token was sent to, such as an MCP server, may exchange it for a
 by the token exchange grant of [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693), rather than pass the token on, which
 the MCP authorization spec forbids. The service is a client with the grant
 `urn:ietf:params:oauth:grant-type:token-exchange`, and the targets it may exchange tokens for, `token_exchange_targets`,
-by their resources or client ids, which the grant requires. The token request, authenticated as any other, has:
+which the grant requires: services by their resources, absolute URIs normalized as resources are, or clients by their
+client ids. A resource needn't be that of a client, so the services behind an MCP server, e.g. the APIs it calls, need
+no registration: whoever registers the MCP server names them. A client can also be named by its resource. The token
+request, authenticated as any other, has:
 
 - `subject_token`: an access token the identity provider issued, which must be valid and have the resource or client id
   of the client in its `aud`, so that a service only exchanges the tokens sent to it.
 - `subject_token_type`: `urn:ietf:params:oauth:token-type:access_token`, the only type supported.
-- The target, as `resource`, its resource, or `audience`, its resource or client id, one of the two. A target of no
-  client, or not one of the client's `token_exchange_targets`, is refused with `invalid_target`.
+- The target, as `resource`, its resource, or `audience`, its resource or client id, one of the two. A target which is
+  not one of the client's `token_exchange_targets`, or a client id of no client, is refused with `invalid_target`.
 - `scope`, optionally: some of the scopes of the subject token, or it is refused with `invalid_scope`. Without it, the
   token gets all of them. The scope `client-registration` is never exchanged, as a client registers clients as itself:
   it is left out of a token without `scope`, and asking for it is an `invalid_scope`, as is exchanging a subject token
@@ -473,11 +481,11 @@ POST /token HTTP/1.1
 Authorization: Basic bWNwLXNlcnZlcjouLi4=
 Content-Type: application/x-www-form-urlencoded
 
-grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token=eyJ...&subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&audience=orders-api
+grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token=eyJ...&subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&resource=https%3A%2F%2Forders.example.com
 ```
 
 The token is of the `sub` of the subject token, for the client which exchanged it, its `client_id`, with the target as
-its `aud`, the resource of the target or else its client id, and the claims of the client of the subject token, if any.
+its `aud`, the resource of the target, normalized, or else the client id of a client without one, and the claims of the client of the subject token, if any.
 It expires with the subject token at the latest. Its `act`, the actor of [RFC 8693 section
 4.1](https://www.rfc-editor.org/rfc/rfc8693#section-4.1), names the client which exchanged it by its `sub`, with the
 `act` of the subject token, if it was exchanged before, inside, so that the target, and its event log, sees which
