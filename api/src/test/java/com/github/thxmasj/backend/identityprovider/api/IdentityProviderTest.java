@@ -1493,13 +1493,12 @@ public class IdentityProviderTest {
       System.setOut(stdout);
     }
     assertThat(out.toString(UTF_8))
-        .contains("imported client imported-plain is already registered otherwise than configured, and is kept as is: resource none, not https://imported-plain.example.com as configured")
-        .contains("imported client imported-kept is already registered otherwise than configured, and is kept as is: resource https://imported-kept.example.com, not none as configured")
-        // Scopes in another order are the same, while every field that differs is named
-        .contains("imported client imported-changed is already registered otherwise than configured, and is kept as is: "
-            + "grant_types client_credentials, not client_credentials urn:ietf:params:oauth:grant-type:token-exchange as configured; "
-            + "token_exchange_targets none, not https://imported-kept.example.com as configured; "
+        .contains("imported client imported-plain is already registered with other resources than configured, and is kept as is: resource none, not https://imported-plain.example.com as configured")
+        .contains("imported client imported-kept is already registered with other resources than configured, and is kept as is: resource https://imported-kept.example.com, not none as configured")
+        // Only the resources are compared, as the refusal gives no more of the client
+        .contains("imported client imported-changed is already registered with other resources than configured, and is kept as is: "
             + "default_resource https://imported-kept.example.com, not https://imported-unknown.example.com as configured")
+        .doesNotContain("grant_types")
         .contains("the default_resource https://imported-plain.example.com of imported client imported-defaulted")
         // The resource imported-kept is registered with is a client's
         .doesNotContain("of imported client imported-defaulted-kept")
@@ -1514,8 +1513,7 @@ public class IdentityProviderTest {
     assertThat(json(response).get("taken").asString()).isEqualTo("client_id");
     assertThat(json(response).get("registered_client").get("client_id").asString()).isEqualTo("imported-kept");
     assertThat(json(response).get("registered_client").get("resource").asString()).isEqualTo("https://imported-kept.example.com");
-    assertThat(json(response).get("registered_client").get("grant_types").get(0).asString()).isEqualTo("client_credentials");
-    assertThat(json(response).get("registered_client").has("client_secret")).isFalse();
+    assertThat(json(response).get("registered_client").propertyNames()).containsExactly("client_id", "resource");
     assertThat(json(register(Map.of("client_id", "imported-plain"))).get("registered_client").has("resource")).isFalse();
   }
 
@@ -1538,8 +1536,8 @@ public class IdentityProviderTest {
       System.setOut(stdout);
     }
     assertThat(out.toString(UTF_8))
-        .contains("imported client swapped-a is already registered otherwise than configured, and is kept as is: resource https://swapped-a.example.com, not https://swapped-b.example.com as configured")
-        .contains("imported client swapped-b is already registered otherwise than configured, and is kept as is: resource https://swapped-b.example.com, not https://swapped-a.example.com as configured");
+        .contains("imported client swapped-a is already registered with other resources than configured, and is kept as is: resource https://swapped-a.example.com, not https://swapped-b.example.com as configured")
+        .contains("imported client swapped-b is already registered with other resources than configured, and is kept as is: resource https://swapped-b.example.com, not https://swapped-a.example.com as configured");
     // A taken client id comes before a taken resource, while a free client id with a taken resource is refused for it
     assertThat(json(register(Map.of("client_id", "swapped-a", "resource", "https://swapped-b.example.com"))).get("error_description").asString())
         .isEqualTo(Clients.clientIdTaken("swapped-a", "https://swapped-a.example.com"));

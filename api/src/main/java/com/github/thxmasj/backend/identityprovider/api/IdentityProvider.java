@@ -204,7 +204,7 @@ public final class IdentityProvider {
   }
 
   /// Registers the imported clients whose client ids are not taken. A registered client is kept as is, whatever the
-  /// configuration says now, and a warning is logged of each field it is registered with otherwise.
+  /// configuration says now, and a warning is logged if it is registered with another resource or default resource.
   static void importClients(StateMachine stateMachine, HttpInbox inbox, List<ImportedClient> clients) {
     int registered = 0;
     // The imported clients as they are registered, now or before
@@ -241,7 +241,7 @@ public final class IdentityProvider {
         if (differences.isEmpty())
           System.out.println("Imported client " + name + " is already registered and is kept as is");
         else
-          System.out.println("Warning: imported client " + name + " is already registered otherwise than configured, and is kept as is: "
+          System.out.println("Warning: imported client " + name + " is already registered with other resources than configured, and is kept as is: "
               + String.join("; ", differences));
       }
       else

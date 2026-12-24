@@ -488,10 +488,10 @@ public interface Clients {
   String Taken = "taken";
   String TakenClientIdValue = "client_id";
   String TakenResourceValue = "resource";
-  /// The member of the response to a registration whose client id is taken with the client that has it, by the members
-  /// of its client information response (RFC 7591 section 3.2.1) that an imported client can have: `client_id`,
-  /// `subject`, `scope`, `grant_types`, `redirect_uris`, `resource`, `token_exchange_targets` and `default_resource`,
-  /// those that are absent left out. Only a registrar sees it, and none of it is secret.
+  /// The member of the response to a registration whose client id is taken with the client that has it: its
+  /// `client_id`, and its `resource` and `default_resource` if it has them, named as in its client information response
+  /// (RFC 7591 section 3.2.1). Only a registrar sees it. Resources are no secret, as clients send them in token
+  /// requests, while the rest of the client, such as its scopes, isn't given away.
   String RegisteredClient = "registered_client";
 
   private static TransitionModel<TakenClientId, TakenClientId> clientIdTaken() {
@@ -509,16 +509,8 @@ public interface Clients {
     client.put("client_id", clientId);
     if (registered == null)
       return client;
-    if (registered.subject() != null)
-      client.put("subject", registered.subject());
-    client.put("scope", Scopes.format(registered.scopes()));
-    client.put("grant_types", registered.grantTypes());
-    if (!registered.redirectUris().isEmpty())
-      client.put("redirect_uris", registered.redirectUris());
     if (registered.resource() != null)
       client.put("resource", registered.resource());
-    if (!registered.tokenExchangeTargets().isEmpty())
-      client.put("token_exchange_targets", registered.tokenExchangeTargets());
     if (registered.defaultResource() != null)
       client.put("default_resource", registered.defaultResource());
     return client;

@@ -51,70 +51,29 @@ final class ImportedClients {
   record ImportedClient(String clientId, String secretHash, String subject, String scope, String name, List<String> grantTypes, List<String> redirectUris, String resource, List<String> tokenExchangeTargets, String defaultResource) {}
 
   /// The client as it is registered, by the member `registered_client` of the refusal of its registration as its client
-  /// id is taken (see [Clients#RegisteredClient]), with its secret hash and name from the configuration, which aren't
-  /// in it
+  /// id is taken (see [Clients#RegisteredClient]): its resource and default resource, and the rest as configured, which
+  /// the refusal doesn't give
   static ImportedClient asRegistered(ImportedClient client, JsonNode registered) {
-    List<String> grantTypes = textList(registered.get("grant_types"));
-    return new ImportedClient(
-        client.clientId(),
-        client.secretHash(),
-        text(registered.get("subject")),
-        Objects.requireNonNullElse(text(registered.get("scope")), ""),
-        client.name(),
-        grantTypes.isEmpty() ? List.of(Clients.ClientCredentials) : grantTypes,
-        textList(registered.get("redirect_uris")),
-        text(registered.get("resource")),
-        textList(registered.get("token_exchange_targets")),
-        text(registered.get("default_resource"))
-    );
+    return new ImportedClient(client.clientId(), client.secretHash(), client.subject(), client.scope(), client.name(), client.grantTypes(),
+        client.redirectUris(), text(registered.get("resource")), client.tokenExchangeTargets(), text(registered.get("default_resource")));
   }
 
-  /// The differences of a client registered before from the configuration, which are kept as registered, e.g.
-  /// `resource https://a.example.com, not https://b.example.com as configured`, in the order of the fields
+  /// The differences of the resource and the default resource of a client registered before from the configuration,
+  /// which are kept as registered, e.g. `resource https://a.example.com, not https://b.example.com as configured`
   static List<String> differences(ImportedClient registered, ImportedClient configured) {
     var differences = new ArrayList<String>();
-    difference(differences, "subject", registered.subject(), configured.subject());
-    difference(differences, "scope", Set.copyOf(Scopes.parse(registered.scope())), Set.copyOf(Scopes.parse(configured.scope())), registered.scope(), configured.scope());
-    difference(differences, "grant_types", Set.copyOf(registered.grantTypes()), Set.copyOf(configured.grantTypes()), registered.grantTypes(), configured.grantTypes());
-    difference(differences, "redirect_uris", Set.copyOf(registered.redirectUris()), Set.copyOf(configured.redirectUris()), registered.redirectUris(), configured.redirectUris());
     difference(differences, "resource", registered.resource(), configured.resource());
-    difference(differences, "token_exchange_targets", Set.copyOf(registered.tokenExchangeTargets()), Set.copyOf(configured.tokenExchangeTargets()), registered.tokenExchangeTargets(), configured.tokenExchangeTargets());
     difference(differences, "default_resource", registered.defaultResource(), configured.defaultResource());
     return differences;
   }
 
   private static void difference(List<String> differences, String field, String registered, String configured) {
-    difference(differences, field, registered, configured, registered, configured);
-  }
-
-  /// Adds the difference of the field if the values compared differ, with the values shown
-  private static void difference(List<String> differences, String field, Object registered, Object configured, Object registeredShown, Object configuredShown) {
     if (!Objects.equals(registered, configured))
-      differences.add(field + " " + shown(registeredShown) + ", not " + shown(configuredShown) + " as configured");
-  }
-
-  private static String shown(Object value) {
-    return switch (value) {
-      case null -> "none";
-      case String string when string.isEmpty() -> "none";
-      case List<?> list when list.isEmpty() -> "none";
-      case List<?> list -> String.join(" ", list.stream().map(String::valueOf).toList());
-      default -> value.toString();
-    };
+      differences.add(field + " " + Objects.requireNonNullElse(registered, "none") + ", not " + Objects.requireNonNullElse(configured, "none") + " as configured");
   }
 
   private static String text(JsonNode node) {
     return node != null && node.isString() ? node.asString() : null;
-  }
-
-  private static List<String> textList(JsonNode node) {
-    if (node == null || !node.isArray())
-      return List.of();
-    var strings = new ArrayList<String>();
-    for (JsonNode element : node)
-      if (element.isString())
-        strings.add(element.asString());
-    return List.copyOf(strings);
   }
 
   /// The warnings for the imported clients whose default resource is the resource of no imported client, as they are
