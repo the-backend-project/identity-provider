@@ -1504,6 +1504,35 @@ public class IdentityProviderTest {
   }
 
   @Test
+  public void whenTheResourcesOfTwoImportedClientsAreSwappedThenBothAreKeptWithAWarning() throws Exception {
+    IdentityProvider.importClients(stateMachine, inbox, ImportedClients.parse("""
+        [{"client_id": "swapped-a", "secret_hash": "%s", "resource": "https://swapped-a.example.com"},
+         {"client_id": "swapped-b", "secret_hash": "%s", "resource": "https://swapped-b.example.com"}]
+        """.formatted(legacyHash, legacyHash), "test"));
+    var swapped = ImportedClients.parse("""
+        [{"client_id": "swapped-a", "secret_hash": "%s", "resource": "https://swapped-b.example.com"},
+         {"client_id": "swapped-b", "secret_hash": "%s", "resource": "https://swapped-a.example.com"}]
+        """.formatted(legacyHash, legacyHash), "test");
+    var out = new ByteArrayOutputStream();
+    var stdout = System.out;
+    System.setOut(new PrintStream(out, true, UTF_8));
+    try {
+      IdentityProvider.importClients(stateMachine, inbox, swapped);
+    } finally {
+      System.setOut(stdout);
+    }
+    assertThat(out.toString(UTF_8))
+        .contains("imported client swapped-a is already registered with the resource https://swapped-a.example.com, not the resource https://swapped-b.example.com")
+        .contains("imported client swapped-b is already registered with the resource https://swapped-b.example.com, not the resource https://swapped-a.example.com");
+    // A taken client id comes before a taken resource, while a free client id with a taken resource is refused for it
+    assertThat(json(register(Map.of("client_id", "swapped-a", "resource", "https://swapped-b.example.com"))).get("error_description").asString())
+        .isEqualTo(Clients.clientIdTaken("swapped-a", "https://swapped-a.example.com"));
+    assertThat(json(register(Map.of("client_id", "swapped-c", "resource", "https://swapped-b.example.com"))).get("error_description").asString())
+        .isEqualTo("Resource https://swapped-b.example.com is taken");
+    assertThat(register(Map.of("client_id", "swapped-c")).statusCode()).isEqualTo(201);
+  }
+
+  @Test
   public void whenUserSignsInForResourceThenTheAccessTokenIsForIt() throws Exception {
     assertThat(register(Map.of("client_id", "signin-api", "resource", "https://signin-api.example.com")).statusCode()).isEqualTo(201);
     String secret = registerWebApp("resource-webapp");

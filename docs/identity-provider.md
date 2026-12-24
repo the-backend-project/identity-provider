@@ -104,8 +104,9 @@ use its grant types, and is otherwise refused with `unauthorized_client`:
 A client which is a service that receives tokens may have a `resource`, the URI the tokens for it name it by, as the
 [resource indicators](#resource-indicators) of RFC 8707 do, e.g. the URL of an MCP server. It is unique: a
 registration with the resource of another client is refused with 409, without taking its client id, also when the
-other client is registered at the same time, and one with the resource and client id of a client registered before
-as a client id taken. A registration whose client id is taken is refused with 409, and its `error_description` names
+other client is registered at the same time. A taken client id comes first: a registration whose client id and
+resource are both taken, by the same client or by two, is refused as a client id taken. A registration whose client
+id is taken is refused with 409, and its `error_description` names
 the resource of the client that has the client id, if it has one, e.g. `Client id orders is taken, by the client of
 the resource https://orders.example.com`, so that the import can tell which resource a client registered before has.
 
@@ -849,8 +850,9 @@ The clients to import are a JSON array:
 | `client_name` | Optional. Only logged. |
 
 Startup fails if the JSON is invalid, a field is unknown or invalid, a client id or a resource is repeated, the resource
-of a client is another client's, or a client id is that of
-the bootstrap client. A client whose client id is taken, e.g. by an earlier start, is kept as is and logged: changing
+of a client not registered yet is another client's, or a client id is that of
+the bootstrap client. A client whose client id is taken, e.g. by an earlier start, is kept as is and logged, also if
+its resource is now another client's, e.g. as the resources of two clients were swapped in the configuration: changing
 the subject, scope or secret hash of an imported client has no effect once it is registered, and a changed secret hash
 locks the client out, as the token endpoint verifies secrets against the hash in the configuration. Likewise, a client id taken by
 a client registered through `POST /clients` must not be imported, as the token endpoint would no longer accept its

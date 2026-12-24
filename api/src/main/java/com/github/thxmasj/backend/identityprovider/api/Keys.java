@@ -153,8 +153,9 @@ final class Keys {
     }
   }
 
-  /// The claims of an access token issued by this identity provider, if it is valid. The audience is not checked, as
-  /// the identity provider accepts its tokens whatever their audience.
+  /// The claims of an access token issued by this identity provider, if it is valid. The audience is not checked here:
+  /// the callers check it as they need, as [#verifyForIdentityProvider(String)] does, and the token exchange, which
+  /// checks a subject token's audience against the exchanging client.
   Optional<AccessToken> verify(String token) {
     return verifier.verify(token);
   }

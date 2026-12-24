@@ -220,8 +220,8 @@ public interface Clients {
       DataType.unknown(),
       DataType.none()
   );
-  /// A registration whose client id is taken, which looks up the client that has it, for its resource. Never stored,
-  /// as it chooses the transition of the outcome.
+  /// A registration whose client id or resource is taken, which looks up the client that has its client id, for its
+  /// resource. Never stored, as it chooses the transition of the outcome.
   EventType<Registration, Void> TakenClientIdLookUpRequested = EventType.of(
       "Taken client id look-up requested",
       UUID.fromString("6d1a8e3f-2c47-4b9e-a5f0-7e3b9c1d2a86"),
@@ -410,15 +410,14 @@ public interface Clients {
   }
 
   /// Checks that the resource of a registration is not taken before its client id is claimed, so that a registration
-  /// refused for its resource doesn't take the client id. The resource is claimed once the client id is. A resource
-  /// taken by a client of the same client id is a client id taken, e.g. of a client imported again.
+  /// refused for its resource doesn't take the client id. The resource is claimed once the client id is. A taken
+  /// resource looks up the client id too, as a client id taken comes first, see [#takenClientIdLookedUp()].
   private static TransitionModel<Tuple2<RegistrationRequest, EntityId>, Void> resourceChecked() {
     return onEvent(ResourceRegistrationRequested).to(States.Accepted)
         .assembleInput()
         .trigger(ClientLookedUp).on(Client).identifiedBy(d -> idEvent(ResourceClaimed, d.t1().registration().resource()))
         .map(d -> tuple(d.t1(), found(d.t2())))
-        .when(d -> d.t2() != null && d.t2().clientId().equals(d.t1().t1().registration().clientId())).then(clientIdTaken(), d -> new TakenClientId(d.t1().t1().registration(), d.t2().resource()))
-        .when(d -> d.t2() != null).then(resourceTaken(), d -> d.t1().t1().registration())
+        .when(d -> d.t2() != null).then(takenClientIdLookedUp(), d -> d.t1().t1().registration())
         .otherwise(clientIdClaimed(), Tuple2::t1);
   }
 
@@ -444,12 +443,16 @@ public interface Clients {
         .otherwise(accepted(), Tuple2::t1);
   }
 
-  /// Looks up the client that has the client id of a registration, for the resource it has, which the rejection names
+  /// Looks up the client that has the client id of a registration whose client id or resource is taken, for the
+  /// resource it has, which the rejection names. A client id taken comes before a resource taken, so that a client
+  /// registered before is told apart by its client id whatever its resource, e.g. by the import of clients whose
+  /// resources were swapped in the configuration. Without a client of the client id, the resource was taken.
   private static TransitionModel<Registration, Void> takenClientIdLookedUp() {
     return onEvent(TakenClientIdLookUpRequested).to(States.Accepted)
         .assembleInput()
         .trigger(ClientLookedUp).on(Client).identifiedBy(d -> idEvent(ClientIdClaimed, d.clientId()))
         .map(d -> tuple(d.t1(), found(d.t2())))
+        .when(d -> d.t2() == null && d.t1().resource() != null).then(resourceTaken(), Tuple2::t1)
         .otherwise(clientIdTaken(), d -> new TakenClientId(d.t1(), d.t2() != null ? d.t2().resource() : null));
   }
 

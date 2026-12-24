@@ -85,6 +85,12 @@
       "allDeclaredConstructors": true
     },
     {
+      "type": "com.github.thxmasj.backend.identityprovider.Clients$TakenClientId",
+      "allDeclaredFields": true,
+      "allDeclaredMethods": true,
+      "allDeclaredConstructors": true
+    },
+    {
       "type": "com.github.thxmasj.backend.identityprovider.Replies$Redirect",
       "allDeclaredFields": true,
       "allDeclaredMethods": true,
