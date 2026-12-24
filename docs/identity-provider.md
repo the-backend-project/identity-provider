@@ -103,8 +103,9 @@ use its grant types, and is otherwise refused with `unauthorized_client`:
 
 A client which is a service that receives tokens may have a `resource`, the URI the tokens for it name it by, as the
 [resource indicators](#resource-indicators) of RFC 8707 do, e.g. the URL of an MCP server. It is unique: a
-registration with the resource of another client is refused with 409, and one with the resource and client id of a
-client registered before as a client id taken. A resource can't be `TOKEN_AUDIENCE`, which would not tell the tokens
+registration with the resource of another client is refused with 409, without taking its client id, also when the
+other client is registered at the same time, and one with the resource and client id of a client registered before
+as a client id taken. A resource can't be `TOKEN_AUDIENCE`, which would not tell the tokens
 for the client from those for no resource, nor can the client id of a client of the token exchange grant, which could
 then exchange none of the tokens sent to it (see [Token exchange](#token-exchange)): such a registration is refused
 with 400, and such an imported client fails startup.

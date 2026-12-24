@@ -88,6 +88,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
@@ -1326,6 +1327,33 @@ public class IdentityProviderTest {
     assertThat(second.statusCode()).as(second.body()).isEqualTo(409);
     assertThat(json(second).get("error_description").asString()).isEqualTo("Resource https://taken.example.com is taken");
     assertThat(register(Map.of("client_id", "second-of-resource")).statusCode()).isEqualTo(201);
+  }
+
+  /// Registrations of the same resource at the same time: one gets the resource, and the others are refused, without
+  /// taking their client ids, also when one finds the resource taken only as it stores its changes
+  /// (the-backend-project/identity-provider#27)
+  @Test
+  public void whenResourceIsRegisteredByOthersAtTheSameTimeThenTheClientIdsOfTheRefusedAreNotTaken() throws Exception {
+    for (int round = 0; round < 5; round++) {
+      String resource = "https://raced-" + round + ".example.com";
+      List<String> clientIds = List.of("raced-a-" + round, "raced-b-" + round, "raced-c-" + round);
+      var registrations = clientIds.stream()
+          .map(clientId -> CompletableFuture.supplyAsync(() -> {
+            try {
+              return register(Map.of("client_id", clientId, "resource", resource));
+            } catch (IOException | InterruptedException e) {
+              throw new IllegalStateException(e);
+            }
+          }))
+          .toList();
+      List<Integer> statuses = registrations.stream().map(CompletableFuture::join).map(HttpResponse::statusCode).toList();
+
+      assertThat(statuses).as(resource).containsOnlyOnce(201).containsOnly(201, 409);
+      for (int i = 0; i < clientIds.size(); i++) {
+        if (statuses.get(i) == 409)
+          assertThat(register(Map.of("client_id", clientIds.get(i))).statusCode()).as(clientIds.get(i)).isEqualTo(201);
+      }
+    }
   }
 
   @Test
