@@ -85,6 +85,12 @@
       "allDeclaredConstructors": true
     },
     {
+      "type": "com.github.thxmasj.backend.identityprovider.Clients$TakenClientId",
+      "allDeclaredFields": true,
+      "allDeclaredMethods": true,
+      "allDeclaredConstructors": true
+    },
+    {
       "type": "com.github.thxmasj.backend.identityprovider.Replies$Redirect",
       "allDeclaredFields": true,
       "allDeclaredMethods": true,
@@ -115,6 +121,12 @@
       "allDeclaredConstructors": true
     },
     {
+      "type": "com.github.thxmasj.backend.identityprovider.Tokens$ExchangeRequest",
+      "allDeclaredFields": true,
+      "allDeclaredMethods": true,
+      "allDeclaredConstructors": true
+    },
+    {
       "type": "com.github.thxmasj.backend.identityprovider.Tokens$IdToken",
       "allDeclaredFields": true,
       "allDeclaredMethods": true,
@@ -134,6 +146,12 @@
     },
     {
       "type": "com.github.thxmasj.backend.identityprovider.Tokens$Request",
+      "allDeclaredFields": true,
+      "allDeclaredMethods": true,
+      "allDeclaredConstructors": true
+    },
+    {
+      "type": "com.github.thxmasj.backend.identityprovider.Tokens$SubjectToken",
       "allDeclaredFields": true,
       "allDeclaredMethods": true,
       "allDeclaredConstructors": true

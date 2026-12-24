@@ -2,7 +2,9 @@
 
 An OAuth 2.0 authorization server for the
 [client credentials grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.4) and the
-[authorization code grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.1), and an
+[authorization code grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.1), with
+[resource indicators](https://www.rfc-editor.org/rfc/rfc8707) and
+[token exchange](https://www.rfc-editor.org/rfc/rfc8693) for a service calling another on behalf of the user, and an
 [OpenID Connect](https://openid.net/specs/openid-connect-core-1_0.html) provider for web apps to sign users in with.
 Users sign in with an upstream OpenID Connect provider, e.g. Microsoft Entra ID, or choose one of several, e.g.
 Microsoft or Google, so they keep their single sign-on and no passwords are kept here. Clients get access tokens to

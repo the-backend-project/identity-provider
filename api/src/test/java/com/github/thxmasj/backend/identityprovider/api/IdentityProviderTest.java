@@ -3,6 +3,7 @@ package com.github.thxmasj.backend.identityprovider.api;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.github.thxmasj.backend.core.DataType;
 import com.github.thxmasj.backend.core.EntityType;
@@ -65,7 +66,9 @@ import com.nimbusds.openid.connect.sdk.UserInfoRequest;
 import com.nimbusds.openid.connect.sdk.UserInfoResponse;
 import com.nimbusds.openid.connect.sdk.op.OIDCProviderMetadata;
 import com.nimbusds.openid.connect.sdk.validators.IDTokenValidator;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.net.ServerSocket;
 import java.math.BigInteger;
 import java.net.URI;
@@ -87,6 +90,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
@@ -125,6 +129,8 @@ public class IdentityProviderTest {
   private static String adminToken;
   private static String partnerHash;
   private static List<ImportedClient> importedClients;
+  /// The keys of the identity provider, to sign tokens it doesn't issue, e.g. of tokens issued before a change
+  private static Keys signingKeys;
 
   @BeforeAll
   public static void setUp() throws Exception {
@@ -141,7 +147,7 @@ public class IdentityProviderTest {
     var upstreamConfig = new Config.Upstream(null, null, URI.create(upstream.issuer()), UpstreamStub.clientId, UpstreamStub.clientSecret, "openid email profile", true);
     inbox = Inbox.inbox(
         tokenLifetime,
-        new Keys(Keys.generate(), issuer, null, Clock.systemUTC()),
+        signingKeys = new Keys(Keys.generate(), issuer, Clock.systemUTC()),
         List.of(IdentityProvider.upstream(upstreamConfig, issuer)),
         importedClients.stream().collect(java.util.stream.Collectors.toMap(ImportedClient::clientId, ImportedClient::secretHash)),
         new JdkHttpClient()
@@ -573,8 +579,8 @@ public class IdentityProviderTest {
 
   @Test
   public void whenRegisteringWithInvalidTokenThenUnauthorized() throws Exception {
-    String forged = new Keys(Keys.generate(), issuer, null, Clock.systemUTC()).sign(new Tokens.IssuedToken(
-        UUID.randomUUID().toString(), adminId, adminId, Clients.RegistrationScope, Instant.now().getEpochSecond(), Instant.now().getEpochSecond() + 300, null, null
+    String forged = new Keys(Keys.generate(), issuer, Clock.systemUTC()).sign(new Tokens.IssuedToken(
+        UUID.randomUUID().toString(), adminId, adminId, Clients.RegistrationScope, Instant.now().getEpochSecond(), Instant.now().getEpochSecond() + 300, null, null, null, null
     ));
     var response = post("/clients", Map.of("Content-Type", "application/json", "Authorization", "Bearer " + forged), "{\"client_id\":\"x\",\"scope\":\"a\"}");
     assertThat(response.statusCode()).isEqualTo(401);
@@ -1283,6 +1289,656 @@ public class IdentityProviderTest {
   @Test
   public void whenHealthRequestedThenOk() throws Exception {
     assertThat(get("/health").statusCode()).isEqualTo(200);
+  }
+
+  // Resource indicators, RFC 8707, and token exchange, RFC 8693
+
+  private static final String exchangeType = "urn:ietf:params:oauth:grant-type:token-exchange";
+  private static final String accessTokenType = "urn:ietf:params:oauth:token-type:access_token";
+
+  @Test
+  public void whenClientRegisteredWithResourceThenTokensForTheResourceHaveItAsAudience() throws Exception {
+    HttpResponse<String> registered = register(Map.of("client_id", "orders-v1", "resource", "https://orders.example.com/v1"));
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    assertThat(json(registered).get("resource").asString()).isEqualTo("https://orders.example.com/v1");
+    String secret = register("orders-caller", "orders:read");
+
+    JsonNode response = json(token("orders-caller", secret, "grant_type=client_credentials&resource=" + encode("https://orders.example.com/v1")));
+
+    assertThat(claims(response).getAudience()).containsExactly("https://orders.example.com/v1");
+    assertThat(claims(json(token("orders-caller", secret, "grant_type=client_credentials"))).getAudience()).isEmpty();
+  }
+
+  /// A client with a default resource gets tokens for it when it names none, as most clients of OAuth don't, and still
+  /// a token for the identity provider itself for the registration scope
+  @Test
+  public void whenClientHasADefaultResourceThenItsTokensForNoResourceAreForIt() throws Exception {
+    String clientId = "defaulted-" + UUID.randomUUID();
+    var registration = new LinkedHashMap<String, Object>();
+    registration.put("client_id", clientId);
+    registration.put("scope", "a " + Clients.RegistrationScope);
+    registration.put("default_resource", "HTTPS://orders.example.com/api/");
+    HttpResponse<String> registered = register(registration);
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    assertThat(json(registered).get("default_resource").asString()).isEqualTo("https://orders.example.com/api");
+    String secret = json(registered).get("client_secret").asString();
+    ordersApi();
+
+    JsonNode defaulted = json(token(clientId, secret, "grant_type=client_credentials"));
+    JsonNode named = json(token(clientId, secret, "grant_type=client_credentials&resource=" + encode("https://never-registered.example.com")));
+    JsonNode forRegistering = json(token(clientId, secret, "grant_type=client_credentials&scope=" + Clients.RegistrationScope));
+
+    assertThat(claims(defaulted).getAudience()).containsExactly("https://orders.example.com/api");
+    assertThat(defaulted.get("scope").asString()).isEqualTo("a");
+    // A resource it names is not the default resource, and here not that of a client
+    assertThat(named.get("error").asString()).isEqualTo("invalid_target");
+    assertThat(named.get("error_description").asString()).isEqualTo("The resource is unknown");
+    assertThat(claims(forRegistering).getAudience()).isEmpty();
+    assertThat(forRegistering.get("scope").asString()).isEqualTo(Clients.RegistrationScope);
+    // A registrar of the registration scope alone asks for it without scope too
+    String registrar = "defaulted-registrar-" + UUID.randomUUID();
+    HttpResponse<String> registeredRegistrar = register(Map.of("client_id", registrar, "scope", Clients.RegistrationScope, "default_resource", "https://orders.example.com/api"));
+    JsonNode registrarToken = json(token(registrar, json(registeredRegistrar).get("client_secret").asString(), "grant_type=client_credentials"));
+    assertThat(claims(registrarToken).getAudience()).isEmpty();
+    assertThat(registrarToken.get("scope").asString()).isEqualTo(Clients.RegistrationScope);
+    // With other scopes, the token is for the default resource, which can't have the registration scope
+    HttpResponse<String> mixed = token(clientId, secret, "grant_type=client_credentials&scope=" + encode("a " + Clients.RegistrationScope));
+    assertThat(mixed.statusCode()).isEqualTo(400);
+    assertThat(json(mixed).get("error").asString()).isEqualTo("invalid_scope");
+  }
+
+  @Test
+  public void whenDefaultResourceIsUnknownThenInvalidTarget() throws Exception {
+    String clientId = "unknown-default-" + UUID.randomUUID();
+    HttpResponse<String> registered = register(Map.of("client_id", clientId, "scope", "a", "default_resource", "https://unregistered-default.example.com"));
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    String secret = json(registered).get("client_secret").asString();
+
+    HttpResponse<String> response = token(clientId, secret, "grant_type=client_credentials");
+
+    assertThat(response.statusCode()).isEqualTo(400);
+    assertThat(json(response).get("error").asString()).isEqualTo("invalid_target");
+    assertThat(json(response).get("error_description").asString()).isEqualTo("The default resource of the client is unknown");
+    var webApp = new LinkedHashMap<String, Object>(Map.of("client_id", clientId + "-web", "grant_types", List.of("authorization_code"), "redirect_uris", List.of(appRedirectUri.toString()), "default_resource", "https://unregistered-default.example.com"));
+    assertThat(register(webApp).statusCode()).isEqualTo(201);
+    assertRedirectedWithError(authorizeUri(clientId + "-web", appRedirectUri.toString(), "openid", "a-state", null), "invalid_target", "a-state");
+    assertThat(register(Map.of("client_id", clientId + "-invalid", "default_resource", "no-uri")).statusCode()).isEqualTo(400);
+  }
+
+  @Test
+  public void whenResourceIsUnknownOrInvalidThenInvalidTarget() throws Exception {
+    String secret = register("unknown-resource-caller", "a");
+    for (String resource : List.of("https://unknown.example.com", "https://orders.example.com/#fragment", "orders-api", "relative/path", "x:/")) {
+      HttpResponse<String> response = token("unknown-resource-caller", secret, "grant_type=client_credentials&resource=" + encode(resource));
+      assertThat(response.statusCode()).as(resource).isEqualTo(400);
+      assertThat(json(response).get("error").asString()).as(resource).isEqualTo("invalid_target");
+    }
+    HttpResponse<String> several = token("unknown-resource-caller", secret, "grant_type=client_credentials&resource=https%3A%2F%2Fa.example.com&resource=https%3A%2F%2Fb.example.com");
+    assertThat(several.statusCode()).isEqualTo(400);
+    assertThat(json(several).get("error").asString()).isEqualTo("invalid_request");
+  }
+
+  @Test
+  public void whenAudienceIsGivenOutsideATokenExchangeThenInvalidRequest() throws Exception {
+    String secret = register("audience-caller", "a");
+    HttpResponse<String> response = token("audience-caller", secret, "grant_type=client_credentials&audience=" + encode("https://orders.example.com"));
+    assertThat(response.statusCode()).isEqualTo(400);
+    assertThat(json(response).get("error").asString()).isEqualTo("invalid_request");
+    HttpResponse<String> code = token("audience-caller", secret, "grant_type=authorization_code&code=a-code&redirect_uri=" + encode("https://app.example.com/cb") + "&audience=orders-api");
+    assertThat(code.statusCode()).isEqualTo(400);
+    assertThat(json(code).get("error").asString()).isEqualTo("invalid_request");
+  }
+
+  @Test
+  public void whenResourceIsTakenThenConflictAndTheClientIdIsNotTaken() throws Exception {
+    assertThat(register(Map.of("client_id", "first-of-resource", "resource", "https://taken.example.com")).statusCode()).isEqualTo(201);
+
+    HttpResponse<String> second = register(Map.of("client_id", "second-of-resource", "resource", "https://taken.example.com"));
+
+    assertThat(second.statusCode()).as(second.body()).isEqualTo(409);
+    assertThat(json(second).get("error_description").asString()).isEqualTo("Resource https://taken.example.com is taken");
+    assertThat(register(Map.of("client_id", "second-of-resource")).statusCode()).isEqualTo(201);
+  }
+
+  /// Registrations of the same resource at the same time: one gets the resource, and the others are refused, without
+  /// taking their client ids, also when one finds the resource taken only as it stores its changes
+  /// (the-backend-project/identity-provider#27)
+  @Test
+  public void whenResourceIsRegisteredByOthersAtTheSameTimeThenTheClientIdsOfTheRefusedAreNotTaken() throws Exception {
+    for (int round = 0; round < 5; round++) {
+      String resource = "https://raced-" + round + ".example.com";
+      List<String> clientIds = List.of("raced-a-" + round, "raced-b-" + round, "raced-c-" + round);
+      var registrations = clientIds.stream()
+          .map(clientId -> CompletableFuture.supplyAsync(() -> {
+            try {
+              return register(Map.of("client_id", clientId, "resource", resource));
+            } catch (IOException | InterruptedException e) {
+              throw new IllegalStateException(e);
+            }
+          }))
+          .toList();
+      List<Integer> statuses = registrations.stream().map(CompletableFuture::join).map(HttpResponse::statusCode).toList();
+
+      assertThat(statuses).as(resource).containsOnlyOnce(201).containsOnly(201, 409);
+      for (int i = 0; i < clientIds.size(); i++) {
+        if (statuses.get(i) == 409)
+          assertThat(register(Map.of("client_id", clientIds.get(i))).statusCode()).as(clientIds.get(i)).isEqualTo(201);
+      }
+    }
+  }
+
+  @Test
+  public void whenResourceOrTargetsAreInvalidThenBadRequest() throws Exception {
+    for (Map<String, Object> invalid : List.<Map<String, Object>>of(
+        Map.of("client_id", "invalid-resource", "resource", "not a uri"),
+        Map.of("client_id", "invalid-resource", "resource", "relative"),
+        Map.of("client_id", "invalid-resource", "resource", "https://example.com/#fragment"),
+        // Its normalized form, x:, is no URI
+        Map.of("client_id", "invalid-resource", "resource", "x:/"),
+        Map.of("client_id", "invalid-resource", "default_resource", "https:/"),
+        Map.of("client_id", "invalid-resource", "resource", 42),
+        Map.of("client_id", "invalid-resource", "grant_types", List.of(exchangeType)),
+        Map.of("client_id", "invalid-resource", "token_exchange_targets", List.of("orders-api")),
+        Map.of("client_id", "invalid-resource", "grant_types", List.of(exchangeType), "token_exchange_targets", List.of("not a target")),
+        Map.of("client_id", "invalid-resource", "grant_types", List.of(exchangeType), "token_exchange_targets", "orders-api")
+    ))
+      assertThat(register(invalid).statusCode()).as(invalid.toString()).isEqualTo(400);
+  }
+
+  @Test
+  public void whenResourceIsRegisteredThenItIsNormalized() throws Exception {
+    HttpResponse<String> registered = register(Map.of("client_id", "normalized-api", "resource", "HTTPS://Normalized.Example.com:443/mcp/"));
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    assertThat(json(registered).get("resource").asString()).isEqualTo("https://normalized.example.com/mcp");
+    String secret = register("normalized-caller", "a");
+
+    JsonNode response = json(token("normalized-caller", secret, "grant_type=client_credentials&resource=" + encode("https://NORMALIZED.example.com/mcp/")));
+
+    assertThat(claims(response).getAudience()).containsExactly("https://normalized.example.com/mcp");
+    assertThat(register(Map.of("client_id", "normalized-again", "resource", "https://normalized.example.com/mcp")).statusCode()).isEqualTo(409);
+  }
+
+  @Test
+  public void whenImportedClientsHaveResourcesThenATakenResourceFailsTheImportAndAClientImportedBeforeIsKept() {
+    var mcp = ImportedClients.parse("[{\"client_id\": \"imported-mcp\", \"secret_hash\": \"" + legacyHash + "\", \"resource\": \"https://imported-mcp.example.com\"}]", "test");
+    IdentityProvider.importClients(stateMachine, inbox, mcp);
+    assertThatNoException().isThrownBy(() -> IdentityProvider.importClients(stateMachine, inbox, mcp));
+
+    var other = ImportedClients.parse("[{\"client_id\": \"imported-other\", \"secret_hash\": \"" + legacyHash + "\", \"resource\": \"https://imported-mcp.example.com\"}]", "test");
+
+    assertThatThrownBy(() -> IdentityProvider.importClients(stateMachine, inbox, other)).hasMessageContaining("Resource https://imported-mcp.example.com is taken");
+  }
+
+  @Test
+  public void whenAClientImportedBeforeHasAnotherResourceThenTheImportWarnsOfItAndJudgesDefaultResourcesByTheRegistered() throws Exception {
+    IdentityProvider.importClients(stateMachine, inbox, ImportedClients.parse("""
+        [{"client_id": "imported-plain", "secret_hash": "%s"},
+         {"client_id": "imported-kept", "secret_hash": "%s", "resource": "https://imported-kept.example.com"},
+         {"client_id": "imported-changed", "secret_hash": "%s", "scope": "a b", "default_resource": "https://imported-kept.example.com"}]
+        """.formatted(legacyHash, legacyHash, legacyHash), "test"));
+    // imported-plain has got a resource, and imported-kept has lost its own, in the configuration
+    var now = ImportedClients.parse("""
+        [{"client_id": "imported-plain", "secret_hash": "%s", "resource": "https://imported-plain.example.com"},
+         {"client_id": "imported-kept", "secret_hash": "%s"},
+         {"client_id": "imported-defaulted", "secret_hash": "%s", "default_resource": "https://imported-plain.example.com"},
+         {"client_id": "imported-defaulted-kept", "secret_hash": "%s", "default_resource": "https://imported-kept.example.com"},
+         {"client_id": "imported-changed", "secret_hash": "%s", "scope": "b a", "default_resource": "https://imported-unknown.example.com", "grant_types": ["client_credentials", "urn:ietf:params:oauth:grant-type:token-exchange"], "token_exchange_targets": ["https://imported-kept.example.com"]}]
+        """.formatted(legacyHash, legacyHash, legacyHash, legacyHash, legacyHash), "test");
+    var out = new ByteArrayOutputStream();
+    var stdout = System.out;
+    System.setOut(new PrintStream(out, true, UTF_8));
+    try {
+      IdentityProvider.importClients(stateMachine, inbox, now);
+    } finally {
+      System.setOut(stdout);
+    }
+    assertThat(out.toString(UTF_8))
+        .contains("imported client imported-plain is already registered with other resources than configured, and is kept as is: resource none, not https://imported-plain.example.com as configured")
+        .contains("imported client imported-kept is already registered with other resources than configured, and is kept as is: resource https://imported-kept.example.com, not none as configured")
+        // Only the resources are compared, as the refusal gives no more of the client
+        .contains("imported client imported-changed is already registered with other resources than configured, and is kept as is: "
+            + "default_resource https://imported-kept.example.com, not https://imported-unknown.example.com as configured")
+        .doesNotContain("grant_types")
+        .contains("the default_resource https://imported-plain.example.com of imported client imported-defaulted")
+        // The resource imported-kept is registered with is a client's
+        .doesNotContain("of imported client imported-defaulted-kept")
+        // Judged by the default resource imported-changed is registered with, not the one configured
+        .doesNotContain("of imported client imported-changed");
+    // A registration answers with the resource of the client of the client id
+    HttpResponse<String> response = register(Map.of("client_id", "imported-kept", "resource", "https://imported-other.example.com"));
+    assertThat(response.statusCode()).isEqualTo(409);
+    assertThat(json(response).get("error_description").asString()).isEqualTo(Clients.clientIdTaken("imported-kept", "https://imported-kept.example.com"));
+    assertThat(json(register(Map.of("client_id", "imported-plain"))).get("error_description").asString()).isEqualTo(Clients.clientIdTaken("imported-plain", null));
+    // and says it for programs in members of its own
+    assertThat(json(response).get("taken").asString()).isEqualTo("client_id");
+    assertThat(json(response).get("registered_client").get("client_id").asString()).isEqualTo("imported-kept");
+    assertThat(json(response).get("registered_client").get("resource").asString()).isEqualTo("https://imported-kept.example.com");
+    assertThat(json(response).get("registered_client").propertyNames()).containsExactly("client_id", "resource");
+    assertThat(json(register(Map.of("client_id", "imported-plain"))).get("registered_client").has("resource")).isFalse();
+  }
+
+  @Test
+  public void whenTheResourcesOfTwoImportedClientsAreSwappedThenBothAreKeptWithAWarning() throws Exception {
+    IdentityProvider.importClients(stateMachine, inbox, ImportedClients.parse("""
+        [{"client_id": "swapped-a", "secret_hash": "%s", "resource": "https://swapped-a.example.com"},
+         {"client_id": "swapped-b", "secret_hash": "%s", "resource": "https://swapped-b.example.com"}]
+        """.formatted(legacyHash, legacyHash), "test"));
+    var swapped = ImportedClients.parse("""
+        [{"client_id": "swapped-a", "secret_hash": "%s", "resource": "https://swapped-b.example.com"},
+         {"client_id": "swapped-b", "secret_hash": "%s", "resource": "https://swapped-a.example.com"}]
+        """.formatted(legacyHash, legacyHash), "test");
+    var out = new ByteArrayOutputStream();
+    var stdout = System.out;
+    System.setOut(new PrintStream(out, true, UTF_8));
+    try {
+      IdentityProvider.importClients(stateMachine, inbox, swapped);
+    } finally {
+      System.setOut(stdout);
+    }
+    assertThat(out.toString(UTF_8))
+        .contains("imported client swapped-a is already registered with other resources than configured, and is kept as is: resource https://swapped-a.example.com, not https://swapped-b.example.com as configured")
+        .contains("imported client swapped-b is already registered with other resources than configured, and is kept as is: resource https://swapped-b.example.com, not https://swapped-a.example.com as configured");
+    // A taken client id comes before a taken resource, while a free client id with a taken resource is refused for it
+    assertThat(json(register(Map.of("client_id", "swapped-a", "resource", "https://swapped-b.example.com"))).get("error_description").asString())
+        .isEqualTo(Clients.clientIdTaken("swapped-a", "https://swapped-a.example.com"));
+    var resourceTaken = json(register(Map.of("client_id", "swapped-c", "resource", "https://swapped-b.example.com")));
+    assertThat(resourceTaken.get("error_description").asString()).isEqualTo("Resource https://swapped-b.example.com is taken");
+    assertThat(resourceTaken.get("taken").asString()).isEqualTo("resource");
+    assertThat(resourceTaken.has("registered_client")).isFalse();
+    assertThat(register(Map.of("client_id", "swapped-c")).statusCode()).isEqualTo(201);
+  }
+
+  @Test
+  public void whenUserSignsInForResourceThenTheAccessTokenIsForIt() throws Exception {
+    assertThat(register(Map.of("client_id", "signin-api", "resource", "https://signin-api.example.com")).statusCode()).isEqualTo(201);
+    String secret = registerWebApp("resource-webapp");
+    String verifier = "v".repeat(43);
+
+    String code = signIn(authorizeUri("resource-webapp", appRedirectUri.toString(), "openid", "a-state", verifier), "https://signin-api.example.com");
+    HttpResponse<String> response = token("resource-webapp", secret, redeemForm(code, verifier) + "&resource=" + encode("https://signin-api.example.com"));
+
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    assertThat(claims(json(response)).getAudience()).containsExactly("https://signin-api.example.com");
+    // The ID token is for the client, whatever the resource
+    assertThat(SignedJWT.parse(json(response).get("id_token").asString()).getJWTClaimsSet().getAudience()).containsExactly("resource-webapp");
+    // Without a resource in the token request, the token is for that of the authorization request
+    String another = signIn(authorizeUri("resource-webapp", appRedirectUri.toString(), "openid", "a-state", verifier), "https://signin-api.example.com");
+    assertThat(claims(json(token("resource-webapp", secret, redeemForm(another, verifier)))).getAudience()).containsExactly("https://signin-api.example.com");
+    // A token for a resource is for that service alone, and not for the UserInfo endpoint
+    assertThat(userInfo(json(response).get("access_token").asString()).statusCode()).isEqualTo(401);
+  }
+
+  @Test
+  public void whenWebAppHasADefaultResourceThenTheUsersAccessTokenIsForIt() throws Exception {
+    assertThat(register(Map.of("client_id", "signin-default-api", "resource", "https://signin-default-api.example.com")).statusCode()).isEqualTo(201);
+    var webApp = Map.of("client_id", "default-webapp", "grant_types", List.of("authorization_code"), "redirect_uris", List.of(appRedirectUri.toString()), "default_resource", "https://signin-default-api.example.com");
+    HttpResponse<String> registered = register(webApp);
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    String secret = json(registered).get("client_secret").asString();
+    String verifier = "v".repeat(43);
+
+    String code = signIn(authorizeUri("default-webapp", appRedirectUri.toString(), "openid", "a-state", verifier), null);
+    HttpResponse<String> response = token("default-webapp", secret, redeemForm(code, verifier));
+
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    assertThat(claims(json(response)).getAudience()).containsExactly("https://signin-default-api.example.com");
+    // The token request may name it too, as it is the resource of the authorization request
+    String another = signIn(authorizeUri("default-webapp", appRedirectUri.toString(), "openid", "a-state", verifier), null);
+    assertThat(token("default-webapp", secret, redeemForm(another, verifier) + "&resource=" + encode("https://signin-default-api.example.com")).statusCode()).isEqualTo(200);
+  }
+
+  @Test
+  public void whenResourceOfCodeRedemptionDiffersThenInvalidTarget() throws Exception {
+    assertThat(register(Map.of("client_id", "differing-api", "resource", "https://differing-api.example.com")).statusCode()).isEqualTo(201);
+    String secret = registerWebApp("differing-webapp");
+    String verifier = "v".repeat(43);
+    String code = signIn(authorizeUri("differing-webapp", appRedirectUri.toString(), "openid", "a-state", verifier), null);
+
+    HttpResponse<String> response = token("differing-webapp", secret, redeemForm(code, verifier) + "&resource=" + encode("https://differing-api.example.com"));
+
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
+    assertThat(json(response).get("error").asString()).isEqualTo("invalid_target");
+  }
+
+  @Test
+  public void whenAuthorizationIsForUnknownOrInvalidResourceThenClientIsRedirectedWithInvalidTarget() throws Exception {
+    registerWebApp("unknown-resource-webapp");
+    for (String resource : List.of("https://unknown.example.com", "no-uri"))
+      assertRedirectedWithError(
+          URI.create(authorizeUri("unknown-resource-webapp", appRedirectUri.toString(), "openid", "a-state", null) + "&resource=" + encode(resource)),
+          "invalid_target",
+          "a-state"
+      );
+    // audience is for the token exchange only
+    assertRedirectedWithError(
+        URI.create(authorizeUri("unknown-resource-webapp", appRedirectUri.toString(), "openid", "a-state", null) + "&audience=" + encode("https://orders.example.com")),
+        "invalid_request",
+        "a-state"
+    );
+  }
+
+  /// An MCP server, a client with the resource that MCP clients get the user's tokens for, exchanges a user's token
+  /// for a token for the application behind it
+  @Test
+  public void whenServiceExchangesUsersTokenThenItGetsTokenForTargetOnBehalfOfTheUser() throws Exception {
+    assertThat(register(Map.of("client_id", "mcp-app", "resource", "https://mcp-app.example.com")).statusCode()).isEqualTo(201);
+    String mcpSecret = registerExchanger("mcp-server", "https://mcp.example.com/mcp", List.of("mcp-app"));
+    String webSecret = registerWebApp("mcp-client");
+    String verifier = "v".repeat(43);
+    String code = signIn(authorizeUri("mcp-client", appRedirectUri.toString(), "openid email", "a-state", verifier), "https://mcp.example.com/mcp");
+    JsonNode userTokens = json(token("mcp-client", webSecret, redeemForm(code, verifier)));
+    String subjectToken = userTokens.get("access_token").asString();
+    userCredentials.add(subjectToken);
+
+    HttpResponse<String> response = exchange("mcp-server", mcpSecret, subjectToken, "audience=mcp-app");
+
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    JsonNode body = json(response);
+    assertThat(body.get("issued_token_type").asString()).isEqualTo(accessTokenType);
+    assertThat(body.get("token_type").asString()).isEqualTo("Bearer");
+    assertThat(body.get("scope").asString()).isEqualTo("openid email");
+    JWTClaimsSet subject = claims(userTokens);
+    JWTClaimsSet exchanged = claims(body);
+    assertThat(exchanged.getSubject()).isEqualTo(subject.getSubject());
+    assertThat(exchanged.getAudience()).containsExactly("https://mcp-app.example.com");
+    assertThat(exchanged.getStringClaim("client_id")).isEqualTo("mcp-server");
+    assertThat(exchanged.getJSONObjectClaim("act")).isEqualTo(Map.of("sub", "mcp-server"));
+    assertThat(exchanged.getExpirationTime()).isBeforeOrEqualTo(subject.getExpirationTime());
+    // The target named by its resource
+    assertThat(claims(json(exchange("mcp-server", mcpSecret, subjectToken, "resource=" + encode("https://mcp-app.example.com")))).getAudience())
+        .containsExactly("https://mcp-app.example.com");
+    // Some of the scopes of the subject token
+    assertThat(json(exchange("mcp-server", mcpSecret, subjectToken, "audience=mcp-app&scope=openid")).get("scope").asString()).isEqualTo("openid");
+    assertThat(eventLog()).doesNotContain(subjectToken).doesNotContain(body.get("access_token").asString());
+  }
+
+  @Test
+  public void whenExchangedTokenIsExchangedAgainThenItsActorIsNested() throws Exception {
+    assertThat(register(Map.of("client_id", "ledger", "scope", "a")).statusCode()).isEqualTo(201);
+    String hopSecret = registerExchanger("hop", null, List.of("ledger"));
+    String frontSecret = registerExchanger("front", "https://front.example.com", List.of("hop"));
+
+    JsonNode first = json(exchange("front", frontSecret, subjectToken("https://front.example.com", "a"), "audience=hop"));
+    assertThat(claims(first).getAudience()).containsExactly("hop");
+    HttpResponse<String> second = exchange("hop", hopSecret, first.get("access_token").asString(), "audience=ledger");
+
+    assertThat(second.statusCode()).as(second.body()).isEqualTo(200);
+    JWTClaimsSet claims = claims(json(second));
+    assertThat(claims.getAudience()).containsExactly("ledger");
+    assertThat(claims.getStringClaim("client_id")).isEqualTo("hop");
+    assertThat(claims.getJSONObjectClaim("act")).isEqualTo(Map.of("sub", "hop", "act", Map.of("sub", "front")));
+  }
+
+  @Test
+  public void whenSubjectTokenIsInvalidOrNotForTheClientThenInvalidRequest() throws Exception {
+    assertThat(register(Map.of("client_id", "guarded-app", "scope", "a")).statusCode()).isEqualTo(201);
+    String secret = registerExchanger("guarded-mcp", "https://guarded-mcp.example.com", List.of("guarded-app"));
+    String forged = new Keys(Keys.generate(), issuer, Clock.systemUTC()).sign(new Tokens.IssuedToken(
+        UUID.randomUUID().toString(), adminId, adminId, "a", Instant.now().getEpochSecond(), Instant.now().getEpochSecond() + 300, null, null, "https://guarded-mcp.example.com", null
+    ));
+    for (String subjectToken : List.of(
+        "not-a-token",
+        forged,
+        subjectToken(ordersApi(), "a"),
+        json(token(adminId, adminSecret, "grant_type=client_credentials")).get("access_token").asString()
+    )) {
+      HttpResponse<String> response = exchange("guarded-mcp", secret, subjectToken, "audience=guarded-app");
+      assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
+      assertThat(json(response).get("error").asString()).isEqualTo("invalid_request");
+    }
+  }
+
+  /// The API behind an MCP server needn't be registered: the MCP server's registration names it by its resource, which
+  /// the token exchanged is for
+  @Test
+  public void whenTargetIsAResourceOfNoClientThenTheTokenIsForIt() throws Exception {
+    HttpResponse<String> registered = register(Map.of("client_id", "fronting-mcp", "scope", "a", "resource", "https://fronting-mcp.example.com", "grant_types", List.of(exchangeType), "token_exchange_targets", List.of("HTTPS://Unregistered-API.example.com/")));
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    assertThat(json(registered).get("token_exchange_targets").get(0).asString()).isEqualTo("https://unregistered-api.example.com");
+    String secret = json(registered).get("client_secret").asString();
+    String subjectToken = subjectToken("https://fronting-mcp.example.com", "a");
+
+    HttpResponse<String> response = exchange("fronting-mcp", secret, subjectToken, "audience=" + encode("https://unregistered-api.example.com:443"));
+    HttpResponse<String> other = exchange("fronting-mcp", secret, subjectToken, "resource=" + encode("https://another-unregistered-api.example.com"));
+
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    assertThat(claims(json(response)).getAudience()).containsExactly("https://unregistered-api.example.com");
+    assertThat(other.statusCode()).isEqualTo(400);
+    assertThat(json(other).get("error").asString()).isEqualTo("invalid_target");
+    assertThat(json(other).get("error_description").asString()).isEqualTo("The client may not exchange tokens for the target");
+  }
+
+  @Test
+  public void whenTargetIsUnknownOrNotOfTheClientThenInvalidTarget() throws Exception {
+    assertThat(register(Map.of("client_id", "allowed-app", "scope", "a")).statusCode()).isEqualTo(201);
+    assertThat(register(Map.of("client_id", "other-app", "resource", "https://other-app.example.com")).statusCode()).isEqualTo(201);
+    String secret = registerExchanger("limited-mcp", "https://limited-mcp.example.com", List.of("allowed-app", "unregistered-app"));
+    String subjectToken = subjectToken("https://limited-mcp.example.com", "a");
+    for (String target : List.of("audience=unregistered-app", "audience=other-app", "resource=" + encode("https://other-app.example.com"), "audience=not%20a%20target", "audience=allowed-app&resource=" + encode("https://other-app.example.com"))) {
+      HttpResponse<String> response = exchange("limited-mcp", secret, subjectToken, target);
+      assertThat(response.statusCode()).as(target).isEqualTo(400);
+      assertThat(json(response).get("error").asString()).as(target).isEqualTo("invalid_target");
+    }
+    // An audience too long to be a resource is told of the limit
+    HttpResponse<String> tooLong = exchange("limited-mcp", secret, subjectToken, "audience=" + encode("https://limited.example.com/" + "a".repeat(Clients.maxResourceLength)));
+    assertThat(json(tooLong).get("error_description").asString()).contains("of at most " + Clients.maxResourceLength + " characters");
+    assertThat(exchange("limited-mcp", secret, subjectToken, "audience=allowed-app").statusCode()).isEqualTo(200);
+  }
+
+  @Test
+  public void whenScopeExceedsSubjectTokenThenInvalidScope() throws Exception {
+    assertThat(register(Map.of("client_id", "scoped-app", "scope", "a")).statusCode()).isEqualTo(201);
+    String secret = registerExchanger("scoped-mcp", "https://scoped-mcp.example.com", List.of("scoped-app"));
+
+    HttpResponse<String> response = exchange("scoped-mcp", secret, subjectToken("https://scoped-mcp.example.com", "a"), "audience=scoped-app&scope=a%20b");
+
+    assertThat(response.statusCode()).isEqualTo(400);
+    assertThat(json(response).get("error").asString()).isEqualTo("invalid_scope");
+  }
+
+  /// A token for registering clients is for the identity provider alone: a service a token for it is sent to could
+  /// register clients with it
+  @Test
+  public void whenTokenIsForAResourceThenItHasNoRegistrationScope() throws Exception {
+    String clientId = "registrar-" + UUID.randomUUID();
+    String secret = register(clientId, "a " + Clients.RegistrationScope);
+
+    HttpResponse<String> all = token(clientId, secret, "grant_type=client_credentials&resource=" + encode(ordersApi()));
+    HttpResponse<String> registration = token(clientId, secret, "grant_type=client_credentials&resource=" + encode(ordersApi()) + "&scope=" + Clients.RegistrationScope);
+
+    assertThat(all.statusCode()).as(all.body()).isEqualTo(200);
+    assertThat(json(all).get("scope").asString()).isEqualTo("a");
+    // A token for a resource is refused at registration whatever its scopes
+    assertThat(registration(UUID.randomUUID().toString(), "a", null, json(all).get("access_token").asString()).statusCode()).isEqualTo(401);
+    assertThat(registration.statusCode()).isEqualTo(400);
+    assertThat(json(registration).get("error").asString()).isEqualTo("invalid_scope");
+    // For no resource it has
+    assertThat(json(token(clientId, secret, "grant_type=client_credentials")).get("scope").asString()).isEqualTo("a " + Clients.RegistrationScope);
+  }
+
+  /// A subject token with the registration scope, as one for a resource issued before it had none, is exchanged
+  /// without it, and one of that scope alone not at all
+  @Test
+  public void whenSubjectTokenHasTheRegistrationScopeThenItIsNotExchanged() throws Exception {
+    assertThat(register(Map.of("client_id", "registrar-target", "scope", "a")).statusCode()).isEqualTo(201);
+    String secret = registerExchanger("registrar-mcp", "https://registrar-mcp.example.com", List.of("registrar-target"));
+    String subjectToken = signed("a " + Clients.RegistrationScope, "https://registrar-mcp.example.com", null);
+    String registrationOnly = signed(Clients.RegistrationScope, "https://registrar-mcp.example.com", null);
+
+    HttpResponse<String> all = exchange("registrar-mcp", secret, subjectToken, "audience=registrar-target");
+    HttpResponse<String> registration = exchange("registrar-mcp", secret, subjectToken, "audience=registrar-target&scope=" + Clients.RegistrationScope);
+    HttpResponse<String> none = exchange("registrar-mcp", secret, registrationOnly, "audience=registrar-target");
+
+    assertThat(all.statusCode()).as(all.body()).isEqualTo(200);
+    assertThat(json(all).get("scope").asString()).isEqualTo("a");
+    // A token for a resource is refused at registration whatever its scopes
+    assertThat(registration(UUID.randomUUID().toString(), "a", null, json(all).get("access_token").asString()).statusCode()).isEqualTo(401);
+    for (HttpResponse<String> refused : List.of(registration, none)) {
+      assertThat(refused.statusCode()).as(refused.body()).isEqualTo(400);
+      assertThat(json(refused).get("error").asString()).isEqualTo("invalid_scope");
+    }
+  }
+
+  @Test
+  public void whenSubjectTokenHasTheMostActorsThenItIsNotExchanged() throws Exception {
+    assertThat(register(Map.of("client_id", "chained-app", "scope", "a")).statusCode()).isEqualTo(201);
+    String secret = registerExchanger("chained-mcp", "https://chained-mcp.example.com", List.of("chained-app"));
+    Map<String, Object> act = null;
+    for (int i = 1; i < Tokens.maxActors; i++)
+      act = act == null ? Map.of("sub", "actor-" + i) : Map.of("sub", "actor-" + i, "act", act);
+
+    HttpResponse<String> last = exchange("chained-mcp", secret, signed("a", "https://chained-mcp.example.com", act), "audience=chained-app");
+    HttpResponse<String> tooMany = exchange("chained-mcp", secret, signed("a", "https://chained-mcp.example.com", Map.of("sub", "actor-0", "act", act)), "audience=chained-app");
+
+    assertThat(last.statusCode()).as(last.body()).isEqualTo(200);
+    assertThat(tooMany.statusCode()).as(tooMany.body()).isEqualTo(400);
+    assertThat(json(tooMany).get("error").asString()).isEqualTo("invalid_request");
+    assertThat(json(tooMany).get("error_description").asString()).isEqualTo("The subject token was exchanged too many times");
+  }
+
+  /// An access token of a client signed with the keys of the identity provider, as one it issued, for the resource
+  private static String signed(String scope, String resource, Map<String, Object> act) {
+    long now = Instant.now().getEpochSecond();
+    String clientId = "subject-" + UUID.randomUUID();
+    return signingKeys.sign(new Tokens.IssuedToken(UUID.randomUUID().toString(), clientId, clientId, scope, now, now + 300, null, null, resource, act));
+  }
+
+  @Test
+  public void whenClientMayNotExchangeTokensThenUnauthorizedClient() throws Exception {
+    String secret = register("non-exchanger", "a");
+
+    HttpResponse<String> response = exchange("non-exchanger", secret, subjectToken(ordersApi(), "a"), "audience=orders-api");
+
+    assertThat(response.statusCode()).isEqualTo(400);
+    assertThat(json(response).get("error").asString()).isEqualTo("unauthorized_client");
+  }
+
+  @Test
+  public void whenTokenExchangeIsInvalidThenInvalidRequest() throws Exception {
+    String secret = registerExchanger("malformed-mcp", "https://malformed-mcp.example.com", List.of("orders-api"));
+    String subjectToken = subjectToken("https://malformed-mcp.example.com", "a");
+    for (String form : List.of(
+        "grant_type=" + encode(exchangeType) + "&subject_token_type=" + encode(accessTokenType) + "&audience=orders-api",
+        "grant_type=" + encode(exchangeType) + "&subject_token=" + subjectToken + "&audience=orders-api",
+        "grant_type=" + encode(exchangeType) + "&subject_token=" + subjectToken + "&subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aid_token&audience=orders-api",
+        "grant_type=" + encode(exchangeType) + "&subject_token=" + subjectToken + "&subject_token_type=" + encode(accessTokenType),
+        "grant_type=" + encode(exchangeType) + "&subject_token=" + subjectToken + "&subject_token_type=" + encode(accessTokenType) + "&audience=orders-api&actor_token=" + subjectToken + "&actor_token_type=" + encode(accessTokenType),
+        "grant_type=" + encode(exchangeType) + "&subject_token=" + subjectToken + "&subject_token_type=" + encode(accessTokenType) + "&audience=orders-api&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Arefresh_token"
+    )) {
+      HttpResponse<String> response = token("malformed-mcp", secret, form);
+      assertThat(response.statusCode()).as(form).isEqualTo(400);
+      assertThat(json(response).get("error").asString()).as(form).isEqualTo("invalid_request");
+    }
+    assertThat(eventLog()).doesNotContain(subjectToken);
+  }
+
+  @Test
+  public void whenTokenIsExchangedWithDPoPProofThenItIsBoundToItsKey() throws Exception {
+    assertThat(register(Map.of("client_id", "bound-app", "scope", "a")).statusCode()).isEqualTo(201);
+    String secret = registerExchanger("bound-mcp", "https://bound-mcp.example.com", List.of("bound-app"));
+    String form = exchangeForm(subjectToken("https://bound-mcp.example.com", "a"), "audience=bound-app");
+
+    HttpResponse<String> response = dpopToken("bound-mcp", secret, form, tokenProof(dpopKey));
+
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    assertThat(json(response).get("token_type").asString()).isEqualTo("DPoP");
+    assertThat(jkt(json(response))).isEqualTo(dpopKey.computeThumbprint().toString());
+  }
+
+  @Test
+  public void whenTokenBoundByDPoPIsExchangedThenAProofIsRequiredAndTheTokenIsBoundToItsKey() throws Exception {
+    assertThat(register(Map.of("client_id", "sender-app", "scope", "a")).statusCode()).isEqualTo(201);
+    String secret = registerExchanger("sender-mcp", "https://sender-mcp.example.com", List.of("sender-app"));
+    String subject = "subject-" + UUID.randomUUID();
+    HttpResponse<String> bound = dpopToken(subject, register(subject, "a"), "grant_type=client_credentials&resource=" + encode("https://sender-mcp.example.com"), tokenProof(ecKey()));
+    assertThat(bound.statusCode()).as(bound.body()).isEqualTo(200);
+    String form = exchangeForm(json(bound).get("access_token").asString(), "audience=sender-app");
+
+    HttpResponse<String> withoutProof = token("sender-mcp", secret, form);
+    HttpResponse<String> withProof = dpopToken("sender-mcp", secret, form, tokenProof(dpopKey));
+
+    assertThat(withoutProof.statusCode()).as(withoutProof.body()).isEqualTo(400);
+    assertThat(json(withoutProof).get("error").asString()).isEqualTo("invalid_dpop_proof");
+    assertThat(withProof.statusCode()).as(withProof.body()).isEqualTo(200);
+    assertThat(jkt(json(withProof))).isEqualTo(dpopKey.computeThumbprint().toString());
+  }
+
+  @Test
+  public void whenUserInfoIsRequestedWithExchangedTokenThenRefused() throws Exception {
+    assertThat(register(Map.of("client_id", "userinfo-app", "scope", "a")).statusCode()).isEqualTo(201);
+    String secret = registerExchanger("userinfo-mcp", "https://userinfo-mcp.example.com", List.of("userinfo-app"));
+    String exchanged = json(exchange("userinfo-mcp", secret, subjectToken("https://userinfo-mcp.example.com", "openid"), "audience=userinfo-app")).get("access_token").asString();
+
+    assertThat(userInfo(exchanged).statusCode()).isEqualTo(401);
+  }
+
+  @Test
+  public void whenMetadataRequestedThenItHasTheTokenExchangeGrant() throws Exception {
+    assertThat(json(get("/.well-known/openid-configuration")).get("grant_types_supported").toString()).contains(exchangeType);
+  }
+
+  /// The resource of a client which no exchanger in the tests may exchange tokens for, registered once
+  private static String ordersApi() throws IOException, InterruptedException {
+    HttpResponse<String> response = register(Map.of("client_id", "orders-api", "resource", "https://orders.example.com/api"));
+    assertThat(response.statusCode()).as(response.body()).isIn(201, 409);
+    return "https://orders.example.com/api";
+  }
+
+  private static String encode(String value) {
+    return URLEncoder.encode(value, UTF_8);
+  }
+
+  private static HttpResponse<String> register(Map<String, Object> registration) throws IOException, InterruptedException {
+    return post("/clients", Map.of("Content-Type", "application/json", "Authorization", "Bearer " + adminToken), DataType.objectMapper.writeValueAsString(registration));
+  }
+
+  /// Registers a client of the token exchange grant, with the scope a and openid, and returns its secret
+  ///
+  /// @param resource the resource of the client, or null for none
+  private static String registerExchanger(String clientId, String resource, List<String> targets) throws IOException, InterruptedException {
+    var registration = new LinkedHashMap<String, Object>();
+    registration.put("client_id", clientId);
+    registration.put("scope", "a openid");
+    if (resource != null)
+      registration.put("resource", resource);
+    registration.put("grant_types", List.of(Clients.ClientCredentials, exchangeType));
+    registration.put("token_exchange_targets", targets);
+    HttpResponse<String> response = register(registration);
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(201);
+    assertThat(json(response).get("token_exchange_targets").toString()).isEqualTo(DataType.objectMapper.writeValueAsString(targets));
+    return json(response).get("client_secret").asString();
+  }
+
+  /// An access token of a client of the scopes for the resource, the subject token of a token exchange
+  private static String subjectToken(String resource, String scope) throws IOException, InterruptedException {
+    String clientId = "subject-" + UUID.randomUUID();
+    String secret = register(clientId, scope);
+    HttpResponse<String> response = token(clientId, secret, "grant_type=client_credentials&resource=" + encode(resource));
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    return json(response).get("access_token").asString();
+  }
+
+  private static String exchangeForm(String subjectToken, String target) {
+    return "grant_type=" + encode(exchangeType) + "&subject_token=" + subjectToken + "&subject_token_type=" + encode(accessTokenType) + "&" + target;
+  }
+
+  private static HttpResponse<String> exchange(String clientId, String secret, String subjectToken, String target) throws IOException, InterruptedException {
+    return token(clientId, secret, exchangeForm(subjectToken, target));
+  }
+
+  /// Signs the user in by the authorization request, with the resource, if any, and returns the code the client gets
+  private static String signIn(URI authorizeUri, String resource) throws IOException, InterruptedException {
+    URI uri = resource != null ? URI.create(authorizeUri + "&resource=" + encode(resource)) : authorizeUri;
+    Landing landing = browse(uri);
+    assertThat(landing.location()).as(() -> landing.page().body()).isNotNull();
+    Map<String, String> parameters = Form.parse(landing.location().getRawQuery().getBytes(UTF_8));
+    assertThat(parameters).containsKey("code");
+    userCredentials.add(parameters.get("code"));
+    return parameters.get("code");
+  }
+
+  private static String redeemForm(String code, String verifier) {
+    return "grant_type=authorization_code&code=" + code + "&redirect_uri=" + encode(appRedirectUri.toString()) + "&code_verifier=" + verifier;
   }
 
   // Access tokens bound by DPoP, RFC 9449
