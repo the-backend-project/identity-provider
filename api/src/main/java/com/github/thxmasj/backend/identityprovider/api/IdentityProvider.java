@@ -229,8 +229,8 @@ public final class IdentityProvider {
       HttpResponse<byte[]> response = register(stateMachine, inbox, "import", body, ImportedClients.Registrar, ImportedClients.secretHash(client));
       String name = client.clientId() + (client.name() != null ? " (" + client.name() + ")" : "");
       // A client registered before has its client id taken, and the refusal says which resource it has, while a
-      // resource taken is another client's, which the client can't be imported with, see Clients
-      Optional<Optional<String>> registeredBefore = response.statusCode() == 409 ? takenClientIdResource(response, client.clientId()) : Optional.empty();
+      // resource taken with a free client id is another client's, which the client can't be imported with, see Clients
+      Optional<Optional<String>> registeredBefore = response.statusCode() == 409 ? takenClientIdResource(response) : Optional.empty();
       if (response.statusCode() == 201) {
         registered++;
         if (client.resource() != null)
@@ -272,24 +272,21 @@ public final class IdentityProvider {
 
 
   /// The resource of the client that has the client id, if the registration was refused as the client id is taken:
-  /// empty inside if that client has none. It is read from the description of the error, which the registration makes
-  /// with [Clients#clientIdTaken(String, String)].
-  private static Optional<Optional<String>> takenClientIdResource(HttpResponse<byte[]> response, String clientId) {
-    String description;
+  /// empty inside if that client has none. It is read from the members [Clients#Taken] and [Clients#RegisteredClient]
+  /// of the response.
+  private static Optional<Optional<String>> takenClientIdResource(HttpResponse<byte[]> response) {
+    JsonNode body;
     try {
-      JsonNode found = DataType.objectMapper.readTree(response.body()).get("error_description");
-      if (found == null || !found.isString())
-        return Optional.empty();
-      description = found.asString();
+      body = DataType.objectMapper.readTree(response.body());
     } catch (JacksonException e) {
       return Optional.empty();
     }
-    String taken = Clients.clientIdTaken(clientId, null);
-    if (description.equals(taken))
-      return Optional.of(Optional.empty());
-    if (description.startsWith(taken + Clients.takenByResource))
-      return Optional.of(Optional.of(description.substring((taken + Clients.takenByResource).length())));
-    return Optional.empty();
+    JsonNode taken = body.get(Clients.Taken);
+    if (taken == null || !Clients.TakenClientIdValue.equals(taken.asString()))
+      return Optional.empty();
+    JsonNode resource = body.path(Clients.RegisteredClient).get("resource");
+    return Optional.of(Optional.ofNullable(resource != null && resource.isString() ? resource.asString() : null));
   }
+
 
 }

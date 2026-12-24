@@ -1501,6 +1501,11 @@ public class IdentityProviderTest {
     assertThat(response.statusCode()).isEqualTo(409);
     assertThat(json(response).get("error_description").asString()).isEqualTo(Clients.clientIdTaken("imported-kept", "https://imported-kept.example.com"));
     assertThat(json(register(Map.of("client_id", "imported-plain"))).get("error_description").asString()).isEqualTo(Clients.clientIdTaken("imported-plain", null));
+    // and says it for programs in members of its own
+    assertThat(json(response).get("taken").asString()).isEqualTo("client_id");
+    assertThat(json(response).get("registered_client").get("client_id").asString()).isEqualTo("imported-kept");
+    assertThat(json(response).get("registered_client").get("resource").asString()).isEqualTo("https://imported-kept.example.com");
+    assertThat(json(register(Map.of("client_id", "imported-plain"))).get("registered_client").has("resource")).isFalse();
   }
 
   @Test
@@ -1527,8 +1532,10 @@ public class IdentityProviderTest {
     // A taken client id comes before a taken resource, while a free client id with a taken resource is refused for it
     assertThat(json(register(Map.of("client_id", "swapped-a", "resource", "https://swapped-b.example.com"))).get("error_description").asString())
         .isEqualTo(Clients.clientIdTaken("swapped-a", "https://swapped-a.example.com"));
-    assertThat(json(register(Map.of("client_id", "swapped-c", "resource", "https://swapped-b.example.com"))).get("error_description").asString())
-        .isEqualTo("Resource https://swapped-b.example.com is taken");
+    var resourceTaken = json(register(Map.of("client_id", "swapped-c", "resource", "https://swapped-b.example.com")));
+    assertThat(resourceTaken.get("error_description").asString()).isEqualTo("Resource https://swapped-b.example.com is taken");
+    assertThat(resourceTaken.get("taken").asString()).isEqualTo("resource");
+    assertThat(resourceTaken.has("registered_client")).isFalse();
     assertThat(register(Map.of("client_id", "swapped-c")).statusCode()).isEqualTo(201);
   }
 

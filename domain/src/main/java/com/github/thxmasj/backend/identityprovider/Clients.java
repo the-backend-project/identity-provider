@@ -460,28 +460,44 @@ public interface Clients {
   record TakenClientId(Registration registration, String resource) {}
 
   /// The description of the error of a registration whose client id is taken, with the resource of the client that has
-  /// it, if any, by which the import tells a client registered before, and its resource, from one that can't be
-  /// registered. A resource is no secret, as a client sends it in token requests, and only a registrar sees it.
+  /// it, if any. A resource is no secret, as a client sends it in token requests, and only a registrar sees it.
   ///
   /// @param resource the resource of the client that has the client id, or null if it has none
   static String clientIdTaken(String clientId, String resource) {
-    return "Client id " + clientId + " is taken" + (resource != null ? takenByResource + resource : "");
+    return "Client id " + clientId + " is taken" + (resource != null ? ", by the client of the resource " + resource : "");
   }
 
-  /// What the description of [#clientIdTaken(String, String)] has before the resource of the client
-  String takenByResource = ", by the client of the resource ";
+  /// The member of the response to a refused registration that names the id that is taken, [#TakenClientIdValue] or
+  /// [#TakenResourceValue], for a caller such as the import, which tells a client registered before by it
+  String Taken = "taken";
+  String TakenClientIdValue = "client_id";
+  String TakenResourceValue = "resource";
+  /// The member of the response to a registration whose client id is taken with the client that has it: its
+  /// `client_id` and its `resource`, if any, named as in the client information response of RFC 7591
+  String RegisteredClient = "registered_client";
 
   private static TransitionModel<TakenClientId, TakenClientId> clientIdTaken() {
     return onEvent(ClientIdTaken).to(States.Rejected)
         .assembleInput()
-        .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", clientIdTaken(d.registration().clientId(), d.resource()))).on(Request).identifiedBy(entityIdFromSession())
+        .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", clientIdTaken(d.registration().clientId(), d.resource()), Map.of(
+            Taken, TakenClientIdValue,
+            RegisteredClient, registeredClient(d.registration().clientId(), d.resource())
+        ))).on(Request).identifiedBy(entityIdFromSession())
         .output(Tuple2::t1);
+  }
+
+  private static Map<String, String> registeredClient(String clientId, String resource) {
+    var client = new LinkedHashMap<String, String>();
+    client.put("client_id", clientId);
+    if (resource != null)
+      client.put("resource", resource);
+    return client;
   }
 
   private static TransitionModel<Registration, Registration> resourceTaken() {
     return onEvent(ResourceTaken).to(States.Rejected)
         .assembleInput()
-        .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", "Resource " + d.resource() + " is taken")).on(Request).identifiedBy(entityIdFromSession())
+        .trigger(Replies.ReplyCreated).with(d -> Reply.error(409, "invalid_client_metadata", "Resource " + d.resource() + " is taken", Map.of(Taken, TakenResourceValue))).on(Request).identifiedBy(entityIdFromSession())
         .output(Tuple2::t1);
   }
 

@@ -108,7 +108,12 @@ other client is registered at the same time. A taken client id comes first: a re
 resource are both taken, by the same client or by two, is refused as a client id taken. A registration whose client
 id is taken is refused with 409, and its `error_description` names
 the resource of the client that has the client id, if it has one, e.g. `Client id orders is taken, by the client of
-the resource https://orders.example.com`, so that the import can tell which resource a client registered before has.
+the resource https://orders.example.com`. For programs, such as the import, a refusal for a taken id says which in the
+member `taken`, `client_id` or `resource`, beside `error` and `error_description`, as OAuth lets an error response have
+other members, and a taken client id has the member `registered_client` with the `client_id` and, if it has one,
+the `resource` of the client that has it, e.g. `{"error": "invalid_client_metadata", "error_description": "...",
+"taken": "client_id", "registered_client": {"client_id": "orders", "resource": "https://orders.example.com"}}`. Neither
+RFC 7591 nor RFC 7592 has a way to say this: their only error code for it is `invalid_client_metadata`.
 
 A client may have a `default_resource`, the resource of a client, which its tokens are for when its token request, or
 for a web app its authorization request, names none, as most clients of OAuth don't (see
