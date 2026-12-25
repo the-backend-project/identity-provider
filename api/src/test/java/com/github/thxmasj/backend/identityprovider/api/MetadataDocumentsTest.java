@@ -35,6 +35,9 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -139,6 +142,25 @@ public class MetadataDocumentsTest {
 
     assertThat(documents.fetches(cached)).isEqualTo(1);
     assertThat(documents.fetches(uncached)).isEqualTo(2);
+  }
+
+  /// A response with `Expires` and no `Date` is cached until `Expires`, from when it was received, RFC 9110 section
+  /// 6.6.1, so an `Expires` in the past is fetched again at once, and one ahead is not
+  @Test
+  public void whenTheDocumentExpiresWithoutADateThenItIsCachedUntilItExpires() throws Exception {
+    String expired = "https://trusted.example.com/expired.json";
+    documents.serveWithHeaders(expired, document(expired, "Expired", List.of(appRedirectUri.toString()), Map.of()), "Expires", "Thu, 01 Jan 1970 00:00:00 GMT");
+    String later = "https://trusted.example.com/later.json";
+    String inAnHour = DateTimeFormatter.RFC_1123_DATE_TIME.format(ZonedDateTime.now(ZoneOffset.UTC).plusHours(1));
+    documents.serveWithHeaders(later, document(later, "Later", List.of(appRedirectUri.toString()), Map.of()), "Expires", inAnHour);
+
+    code(browse(authorizeUri(expired, appRedirectUri.toString())));
+    code(browse(authorizeUri(expired, appRedirectUri.toString())));
+    code(browse(authorizeUri(later, appRedirectUri.toString())));
+    code(browse(authorizeUri(later, appRedirectUri.toString())));
+
+    assertThat(documents.fetches(expired)).isEqualTo(2);
+    assertThat(documents.fetches(later)).isEqualTo(1);
   }
 
   /// A client changed by its document is as the document says when it is fetched again: a redirect URI it no longer has
@@ -446,6 +468,13 @@ public class MetadataDocumentsTest {
 
     void serve(String url, String document, String cacheControl) {
       serve(url, 200, document, cacheControl);
+    }
+
+    /// A document with the headers given beside `Content-Type`, as names and values
+    void serveWithHeaders(String url, String body, String... headers) {
+      var all = new java.util.ArrayList<String>(List.of("Content-Type", "application/json"));
+      all.addAll(List.of(headers));
+      responses.put(url, new com.github.thxmasj.backend.http.HttpResponse<>(200, "", Headers.of(all.toArray(String[]::new)), body.getBytes(UTF_8)));
     }
 
     void serve(String url, int status, String body, String cacheControl) {

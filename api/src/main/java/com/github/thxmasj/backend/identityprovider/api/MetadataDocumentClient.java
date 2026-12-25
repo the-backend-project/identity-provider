@@ -41,6 +41,9 @@ final class MetadataDocumentClient implements HttpClient {
   private final java.net.http.HttpClient client = java.net.http.HttpClient.newBuilder()
       .connectTimeout(timeout)
       .followRedirects(java.net.http.HttpClient.Redirect.NEVER)
+      // Never through a proxy, e.g. of https.proxyHost, which would resolve the host again itself, past the check of
+      // its addresses
+      .proxy(java.net.http.HttpClient.Builder.NO_PROXY)
       .build();
   /// Whether `http` URLs of the loopback are fetched too, for tests only
   private final boolean loopback;

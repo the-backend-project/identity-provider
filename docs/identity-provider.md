@@ -229,7 +229,8 @@ outbox request, so a request is never sent twice, also if the transition is calc
   characters.
 - The host must resolve to public addresses only, not to loopback, private, link-local or other reserved addresses,
   nor IPv6 addresses outside global unicast (2000::/3) or embedding such an IPv4 address, so that the identity
-  provider can't be made to call the services next to it. Redirects aren't followed, the whole response, its body
+  provider can't be made to call the services next to it. The document is never fetched through a proxy, e.g. of the
+  JVM's `https.proxyHost`, which would resolve the host again itself. Redirects aren't followed, the whole response, its body
   included, must come within 5 seconds, and a document of more than 5 KB is refused as soon as it is seen to be.
 - The document must be a JSON object, with `client_id` the URL itself, and `redirect_uris`, which follow the rules of
   the redirect URIs of a public client (see [Clients](#clients)). `grant_types` defaults to `["authorization_code"]`,
@@ -238,8 +239,9 @@ outbox request, so a request is never sent twice, also if the transition is calc
   read otherwise than it says. `token_endpoint_auth_method` is `none`, the default, or `private_key_jwt`
   with the keys in `jwks`, for a client which keeps a key; `jwks_uri`, `client_secret` and `client_secret_*` methods
   are refused. `dpop_bound_access_tokens` is allowed. Other members are ignored.
-- The document is kept as long as its `Cache-Control` `max-age` or `Expires` header says, for at most an hour, and
-  5 minutes if the response says neither. With `no-store` or `no-cache` it is fetched again at every authorization
+- The document is kept as long as its `Cache-Control` `max-age` or `Expires` header says, `Expires` from the
+  response's `Date`, or from when it was received if it has none, for at most an hour, and 5 minutes if the response
+  says neither. With `no-store` or `no-cache` it is fetched again at every authorization
   request. A document changed since it was last fetched changes the client.
 
 A document which is invalid, or can't be fetched, is refused with an error page and a warning in the event log,
@@ -1142,6 +1144,13 @@ and a stub upstream provider.
   again by the connection, so a host whose name server answers with a public address first and a private one next (DNS
   rebinding) could have the identity provider fetch from a private address. Pinning the address checked is not done
   yet. The response isn't shown to anyone, only validated as a document, which limits what such a fetch reveals.
+- Fetching Client ID Metadata Documents has no rate limit. With `CLIENT_ID_METADATA_DOCUMENTS=any`, anyone can make
+  the identity provider fetch any number of URLs, one for each `GET /authorize` with another client id, and of any
+  host, so that it may be used to send requests to a third party. Each stores a `Metadata document fetch` and its
+  outbox request, and each URL with a valid document a `Client` and the id event of its client id, which are never
+  removed, so the event log can be made to grow without bound. A document refused or unavailable isn't cached, and is
+  fetched again at the next request. Limiting the fetches, per host and overall, and caching failures for a while, are
+  not done yet. With `trusted`, only the documents of the hosts trusted are fetched.
 - The keys of a client of a Client ID Metadata Document are those in its document, `jwks`: `jwks_uri` is not
   supported. The token endpoint uses the document as it was last fetched, and doesn't fetch it again when it has
   expired, so a client whose document no longer exists can redeem its codes and refresh its tokens until the refresh

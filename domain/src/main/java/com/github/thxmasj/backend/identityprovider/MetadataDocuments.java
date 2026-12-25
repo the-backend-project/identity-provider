@@ -331,13 +331,16 @@ public final class MetadataDocuments {
   /// now if it has neither. A document of `no-store` or `no-cache` is fetched again the next time it is needed. Its
   /// client is still as it says until then, as the token endpoint uses the document a client was last fetched with.
   static long expiresAt(long now, Received received) {
-    Long lifetime = lifetime(received);
+    Long lifetime = lifetime(received, now);
     long seconds = lifetime != null ? lifetime : DefaultCacheLifetime.toSeconds();
     return now + Math.clamp(seconds, 0, MaxCacheLifetime.toSeconds());
   }
 
   /// The seconds a response may be cached for by its caching headers, or null if it has none, RFC 9111 section 4.2.1
-  private static Long lifetime(Received received) {
+  ///
+  /// @param now when the response was received, in seconds since the epoch, which stands for its `Date` if it has none
+  ///            or an invalid one, RFC 9110 section 6.6.1
+  private static Long lifetime(Received received, long now) {
     if (received.cacheControl() != null) {
       Long maxAge = null;
       for (String directive : received.cacheControl().toLowerCase(Locale.ROOT).split(",")) {
@@ -361,17 +364,25 @@ public final class MetadataDocuments {
     }
     if (received.expires() != null) {
       try {
-        ZonedDateTime expires = ZonedDateTime.parse(received.expires(), DateTimeFormatter.RFC_1123_DATE_TIME);
-        if (received.date() == null)
-          return null;
-        ZonedDateTime date = ZonedDateTime.parse(received.date(), DateTimeFormatter.RFC_1123_DATE_TIME);
-        return Duration.between(date, expires).toSeconds() - age(received);
+        long expires = ZonedDateTime.parse(received.expires(), DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond();
+        return expires - date(received, now) - age(received);
       } catch (DateTimeParseException e) {
         // An invalid Expires is a time in the past, RFC 9111 section 5.3
         return 0L;
       }
     }
     return null;
+  }
+
+  /// The `Date` of the response, in seconds since the epoch, or when it was received if it has none or an invalid one
+  private static long date(Received received, long now) {
+    if (received.date() == null)
+      return now;
+    try {
+      return ZonedDateTime.parse(received.date(), DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond();
+    } catch (DateTimeParseException e) {
+      return now;
+    }
   }
 
   private static long age(Received received) {
@@ -382,6 +393,12 @@ public final class MetadataDocuments {
     }
   }
 
+  /// Whether the character is a control character, or a format character, e.g. a bidirectional override such as U+202E,
+  /// which could make the consent page read otherwise than it says
+  private static boolean isControl(int codePoint) {
+    return Character.isISOControl(codePoint) || Character.getType(codePoint) == Character.FORMAT;
+  }
+
   /// The registration of the client of a Client ID Metadata Document, section 4.1, with the metadata of RFC 7591, or why
   /// it is invalid. Members it doesn't know are ignored, RFC 7591 section 2, and so is `scope`, as a document can't give
   /// its client scopes: its tokens have the scopes the sign-in of the user grants.
@@ -389,12 +406,6 @@ public final class MetadataDocuments {
   /// @param clientId  the client id, the URL the document was fetched from
   /// @param body      the document
   /// @param expiresAt when the document is to be fetched again, in seconds since the epoch
-  /// Whether the character is a control character, or a format character, e.g. a bidirectional override such as U+202E,
-  /// which could make the consent page read otherwise than it says
-  private static boolean isControl(int codePoint) {
-    return Character.isISOControl(codePoint) || Character.getType(codePoint) == Character.FORMAT;
-  }
-
   static Validated<Registration> registration(String clientId, String body, long expiresAt) {
     if (body == null || body.isEmpty())
       return Validated.invalid("The document is empty");
