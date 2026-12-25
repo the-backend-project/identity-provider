@@ -2385,7 +2385,8 @@ public class IdentityProviderTest {
   }
 
   /// A code redeemed again, RFC 6749 section 4.1.2: one of the two redeeming it may have stolen it, so the refresh
-  /// tokens issued for it are revoked. A code of another client revokes nothing, as for a refresh token.
+  /// tokens issued for it are revoked. A code of another client, or without its code verifier, revokes nothing, so
+  /// that a used code alone, e.g. from the browser's history, doesn't sign the user out.
   @Test
   public void whenCodeRedeemedWithRefreshTokenIsRedeemedAgainThenItsRefreshTokensAreRevoked() throws Exception {
     String secret = registerRefreshingWebApp("replayed-code-app");
@@ -2397,6 +2398,7 @@ public class IdentityProviderTest {
     String refreshToken = json(redeemed).get("refresh_token").asString();
 
     assertInvalidGrant(redeem("replaying-other-app", otherSecret, code, verifier));
+    assertInvalidGrant(redeem("replayed-code-app", secret, code, Secrets.generate()));
     HttpResponse<String> refreshed = refresh("replayed-code-app", secret, refreshForm(refreshToken));
     assertThat(refreshed.statusCode()).as(refreshed.body()).isEqualTo(200);
 
@@ -2540,6 +2542,35 @@ public class IdentityProviderTest {
     assertInvalidRefreshToken(kept(publicDPoPToken(used, tokenProof(dpopKey))));
     String latest = refreshForm(json(again).get("refresh_token").asString()) + "&client_id=dpop-reused-native-app";
     assertInvalidRefreshToken(kept(publicDPoPToken(latest, tokenProof(dpopKey))));
+  }
+
+  /// A code whose refresh tokens are bound to a key revokes them, redeemed again, only with a proof of the key
+  @Test
+  public void whenCodeOfBoundRefreshTokensIsRedeemedAgainWithoutTheKeyThenNothingIsRevoked() throws Exception {
+    HttpResponse<String> registered = register(Map.of(
+        "client_id", "dpop-replayed-native-app",
+        "token_endpoint_auth_method", Clients.None,
+        "grant_types", List.of(Clients.AuthorizationCode, Clients.RefreshToken),
+        "redirect_uris", List.of("http://127.0.0.1/callback")
+    ));
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    String redirectUri = "http://127.0.0.1:51010/callback";
+    String verifier = "dpop-replayed-native-verifier-" + "x".repeat(40);
+    String code = signInAt("dpop-replayed-native-app", redirectUri, verifier).get("code");
+    String redeem = publicRedeemForm("dpop-replayed-native-app", code, redirectUri, verifier);
+    HttpResponse<String> redeemed = kept(publicDPoPToken(redeem, tokenProof(dpopKey)));
+    assertThat(redeemed.statusCode()).as(redeemed.body()).isEqualTo(200);
+
+    assertInvalidGrant(publicToken(redeem));
+    assertInvalidGrant(publicDPoPToken(redeem, tokenProof(ecKey())));
+    String form = refreshForm(json(redeemed).get("refresh_token").asString()) + "&client_id=dpop-replayed-native-app";
+    HttpResponse<String> refreshed = kept(publicDPoPToken(form, tokenProof(dpopKey)));
+    assertThat(refreshed.statusCode()).as(refreshed.body()).isEqualTo(200);
+
+    // With the key, it revokes them
+    assertInvalidGrant(publicDPoPToken(redeem, tokenProof(dpopKey)));
+    String next = refreshForm(json(refreshed).get("refresh_token").asString()) + "&client_id=dpop-replayed-native-app";
+    assertInvalidRefreshToken(kept(publicDPoPToken(next, tokenProof(dpopKey))));
   }
 
   /// A public client without DPoP has refresh tokens that are only rotated, which OAuth 2.1 section 4.3.1 allows

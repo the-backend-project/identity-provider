@@ -14,6 +14,7 @@ import static com.github.thxmasj.backend.identityprovider.Clients.ClientIdClaime
 
 import com.github.thxmasj.backend.core.DataType;
 import com.github.thxmasj.backend.core.EntityType;
+import com.github.thxmasj.backend.core.EventLog;
 import com.github.thxmasj.backend.core.EventType;
 import com.github.thxmasj.backend.core.IdEntityType;
 import com.github.thxmasj.backend.core.Severity;
@@ -233,11 +234,11 @@ public interface Authorizations {
   /// What a code redeemed with a refresh token was issued for, looked up by a token request which redeems the code
   /// again. The tokens issued for the code are revoked then, RFC 6749 section 4.1.2, as one of the two clients redeeming
   /// it may have stolen it.
-  EventType.NotStored<Void, Granted> RedeemedCodeLookedUp = EventType.notStored(
+  EventType.NotStored<Void, Family> RedeemedCodeLookedUp = EventType.notStored(
       "Redeemed code looked up",
       UUID.fromString("7d2f4b8e-3a61-4c95-8e07-b5c1d9a6f243"),
       DataType.none(),
-      DataType.json(Granted.class)
+      DataType.json(Family.class)
   );
   /// The family looked up by a token request refreshing with one of its refresh tokens, which checks it before it uses
   /// the refresh token up, so that a client can't use up the refresh tokens of another
@@ -336,13 +337,8 @@ public interface Authorizations {
         ),
         States.Redeemed, List.of(),
         States.Refreshable, List.of(
-            onEvent(RefreshTokenLookedUp).toSelf()
-                .assemble((_, log) -> new Family(
-                    new Granted(log.one(AuthorizationStarted), log.one(UserAuthenticated)),
-                    log.lastIfExists(TokenRefreshed).orElseGet(() -> log.one(CodeRedeemedWithRefreshToken))
-                ))
-                .output(d -> d),
-            onEvent(RedeemedCodeLookedUp).toSelf().assemble((_, log) -> new Granted(log.one(AuthorizationStarted), log.one(UserAuthenticated))).output(d -> d),
+            onEvent(RefreshTokenLookedUp).toSelf().assemble((_, log) -> family(log)).output(d -> d),
+            onEvent(RedeemedCodeLookedUp).toSelf().assemble((_, log) -> family(log)).output(d -> d),
             rotate(TokenRefreshed),
             onEvent(RefreshTokensRevoked).to(States.Revoked).severity(Severity.Warning)
                 .assembleInput()
@@ -354,7 +350,17 @@ public interface Authorizations {
     );
   }
 
-  /// Issues the next refresh token of the family, whose hash becomes an id of the authorization
+  private static Family family(EventLog log) {
+    return new Family(
+        new Granted(log.one(AuthorizationStarted), log.one(UserAuthenticated)),
+        log.lastIfExists(TokenRefreshed).orElseGet(() -> log.one(CodeRedeemedWithRefreshToken))
+    );
+  }
+
+  /// Issues the next refresh token of the family, whose hash becomes an id of the authorization. It is checked to be
+  /// the one of the current refresh token by the lookup of the same session, as a session whose events conflict with
+  /// those of another, stored meanwhile, is calculated again from the lookup: of two refreshes with the same refresh
+  /// token at the same time, the second finds it used, and revokes the family.
   private static TransitionModel<RefreshToken, RefreshToken> rotate(EventType<RefreshToken, RefreshToken> eventType) {
     return onEvent(eventType).to(States.Refreshable)
         .assemble(c -> tuple(c.input(), c.entityId()))

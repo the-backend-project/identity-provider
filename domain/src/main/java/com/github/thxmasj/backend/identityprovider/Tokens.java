@@ -967,9 +967,12 @@ public interface Tokens {
   }
 
   /// Looks up a code which is unknown or used as one redeemed with a refresh token, and revokes the refresh tokens
-  /// issued for it if it was issued to the client, so that a code stolen and redeemed first doesn't give the thief
-  /// refresh tokens which outlive the client's notice. A code of another client revokes nothing, as a public client has
-  /// no credentials which would keep anyone who names it from revoking the refresh tokens of others.
+  /// issued for it if it is redeemed again as the client redeemed it, so that a code stolen and redeemed first doesn't
+  /// give the thief refresh tokens which outlive the client's notice. The redemption must be one that would have been
+  /// granted, but for the code's age: of the client, which a public client proves by the code verifier only, with the
+  /// redirect URI and the code verifier of the authorization request, and with a proof of the key of the refresh tokens
+  /// if they are bound. Anything less revokes nothing, as a used code alone, e.g. from a log or the browser's history,
+  /// must not let anyone sign the user out.
   private static TransitionModel<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> redeemAgain() {
     return onEvent(CodeRedemptionRepeated).to(States.UserTokensIssued)
         .assembleInput()
@@ -980,9 +983,14 @@ public interface Tokens {
             refuse(),
             d -> invalidGrant(d.t1().t1(), "The authorization code is invalid or used")
         )
-        .when(d -> !granted(d.t2()).request().clientId().equals(d.t1().t1().clientId())).then(
+        .when(d -> !family(d.t2()).granted().request().clientId().equals(d.t1().t1().clientId())).then(
             refuse(),
             d -> new Refusal(d.t1().t1().clientId(), "invalid_grant", "The authorization code is invalid or used", "The authorization code was issued to another client", d.t1().t1().assertion() != null)
+        )
+        .when(d -> bindingRefusal(d.t1().t1(), family(d.t2()).granted()) != null).then(refuse(), d -> bindingRefusal(d.t1().t1(), family(d.t2()).granted()))
+        .when(d -> !provesKey(d.t1().t1().proof(), family(d.t2()).current().jkt())).then(
+            refuse(),
+            d -> new Refusal(d.t1().t1().clientId(), "invalid_grant", "The authorization code is invalid or used", "The authorization code was redeemed before, and is redeemed again without a proof of the key of its refresh tokens", d.t1().t1().assertion() != null)
         )
         .otherwise(
             codeReused(),
@@ -1034,10 +1042,9 @@ public interface Tokens {
   /// Why a code issued to the client is refused, or null if it isn't
   private static Refusal redemptionRefusal(Tuple3<CodeRequest, UUID, ZonedDateTime> request, Granted granted) {
     CodeRequest code = request.t1();
-    if (!granted.request().redirectUri().equals(code.redirectUri()))
-      return invalidGrant(code, "The redirect URI differs from that of the authorization request");
-    if (!Objects.equals(granted.request().codeChallenge(), code.codeChallenge()))
-      return invalidGrant(code, code.codeChallenge() == null ? "The code verifier is missing" : "The code verifier does not match the code challenge");
+    Refusal binding = bindingRefusal(code, granted);
+    if (binding != null)
+      return binding;
     if (request.t3().toEpochSecond() > granted.authentication().issuedAt() + Authorizations.CodeLifetime.toSeconds())
       return invalidGrant(code, "The authorization code has expired");
     // The resource of a token request is one of those of the authorization request, RFC 8707 section 2.2, which has
@@ -1045,6 +1052,21 @@ public interface Tokens {
     if (code.resource() != null && !code.resource().equals(granted.request().resource()))
       return new Refusal(code.clientId(), "invalid_target", "The resource is not that of the authorization request", null, code.assertion() != null);
     return null;
+  }
+
+  /// Why a code issued to the client is refused for the redirect URI or code verifier of the redemption, which bind it to
+  /// the authorization request, or null if it isn't
+  private static Refusal bindingRefusal(CodeRequest code, Granted granted) {
+    if (!granted.request().redirectUri().equals(code.redirectUri()))
+      return invalidGrant(code, "The redirect URI differs from that of the authorization request");
+    if (!Objects.equals(granted.request().codeChallenge(), code.codeChallenge()))
+      return invalidGrant(code, code.codeChallenge() == null ? "The code verifier is missing" : "The code verifier does not match the code challenge");
+    return null;
+  }
+
+  /// Whether the proof is by the key of the thumbprint, if there is one
+  private static boolean provesKey(DPoPProof proof, String jkt) {
+    return jkt == null || proof != null && jkt.equals(proof.jkt());
   }
 
   private static Redemption redemption(Tuple3<CodeRequest, UUID, ZonedDateTime> request) {

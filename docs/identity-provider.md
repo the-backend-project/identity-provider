@@ -640,7 +640,8 @@ the web app as a confidential client, or with a native app or MCP client as a pu
    code issued to another client, so that no client, public ones included, can use up the codes of others. Refused codes
    are `invalid_grant`, and a code of another client is told as one that is invalid or used, so that naming a public
    client doesn't tell a live code from a dead one. A code redeemed with a refresh token and redeemed again by its
-   client revokes the refresh tokens issued for it, as one of the two redeeming it may have stolen it,
+   client, with its redirect URI, its code verifier, and a proof of the key of the refresh tokens if they are bound,
+   revokes the refresh tokens issued for it, as one of the two redeeming it may have stolen it,
    [RFC 6749 section 4.1.2](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.2) (see
    [Refresh tokens](#refresh-tokens)).
 5. The token response has an access token and an ID token, and a refresh token for a client of the `refresh_token`
@@ -708,8 +709,10 @@ grant_type=refresh_token&refresh_token=...
   key revokes them only with a proof of the key, as it is no use without it: anyone else who has one used before, e.g.
   from a log, can't sign the user out with it. The code they were issued for, redeemed again by the client, revokes
   them too, a `Code reused` of severity `Warning`, so that a code stolen and redeemed first doesn't give the thief
-  refresh tokens that outlive the client's notice. A code redeemed again by another client revokes nothing, as for a
-  refresh token.
+  refresh tokens that outlive the client's notice. It revokes them only if it is redeemed as it would have been
+  granted, but for its age: with the redirect URI and the code verifier of the authorization request, and with a proof
+  of the key of the refresh tokens if they are bound, so that a used code alone, e.g. from the browser's history,
+  can't sign the user out. A code redeemed again by another client revokes nothing, as for a refresh token.
 - **The tokens:** an access token as of the code, with the scopes of the refresh token, or the `scope` requested, which
   must be some of them (`invalid_scope`), and an ID token, without a `nonce` and with the `auth_time` of the sign-in,
   [OpenID Connect Core section 12.2](https://openid.net/specs/openid-connect-core-1_0.html#RefreshTokenResponse), with
