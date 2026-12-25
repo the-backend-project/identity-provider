@@ -4,7 +4,6 @@ import com.github.thxmasj.backend.http.Headers;
 import com.github.thxmasj.backend.http.HttpRequest;
 import com.github.thxmasj.backend.http.HttpResponse;
 import com.github.thxmasj.backend.http.outbox.HttpClient;
-import com.github.thxmasj.backend.identityprovider.Authorizations;
 import com.github.thxmasj.backend.identityprovider.MetadataDocuments;
 import java.io.ByteArrayOutputStream;
 import java.net.ConnectException;
@@ -40,9 +39,12 @@ import reactor.core.publisher.Mono;
 /// The host is resolved on a small pool of threads of its own, with a short queue, so that hosts whose name servers
 /// are slow or never answer can't hold the threads the rest of the identity provider, e.g. the database driver, blocks
 /// on: a lookup can't be interrupted, so the deadline of a fetch only gives up waiting for it, and a fetch that finds
-/// the pool and its queue full is refused at once, as unavailable. The hosts trusted by the [MetadataDocumentPolicy]
-/// are resolved on a pool of their own, so that anyone filling the pool of the others, e.g. with client ids of a domain
-/// whose name server never answers, can't keep the clients of the trusted hosts from signing users in.
+/// the pool and its queue full is refused at once, as unavailable. The hosts the [MetadataDocumentPolicy] lists as
+/// trusted are resolved on a pool of their own, so that anyone filling the pool of the others, e.g. with client ids of
+/// a domain whose name server never answers, can't keep their clients from signing users in. The hosts trusted by `*.`
+/// and a domain are resolved on the pool of the others, as anyone may name any number of hosts below the domain, which
+/// no cache has, and so fill a pool with them: their clients can be kept from fetching their documents as the others
+/// can.
 ///
 /// The host is resolved to check its addresses before the request is sent, and again by the request, so a name server
 /// answering with a public address first and a private one next could still have it call its own network (see Gaps in
@@ -69,9 +71,9 @@ final class MetadataDocumentClient implements HttpClient {
   private final boolean loopback;
   private final Resolver resolver;
   private final MetadataDocumentPolicy policy;
-  /// The lookups of the hosts which aren't trusted
+  /// The lookups of the hosts which aren't listed as trusted, those trusted by `*.` and a domain included
   private final ExecutorService lookups;
-  /// The lookups of the hosts trusted, which the others can't fill
+  /// The lookups of the hosts listed as trusted, which the others can't fill
   private final ExecutorService trustedLookups;
 
   /// A client which trusts no host, e.g. of an inbox that isn't served
@@ -79,7 +81,7 @@ final class MetadataDocumentClient implements HttpClient {
     this(MetadataDocumentPolicy.Disabled);
   }
 
-  /// @param policy the policy whose trusted hosts are resolved on a pool of their own
+  /// @param policy the policy whose trusted hosts, as listed, are resolved on a pool of their own
   MetadataDocumentClient(MetadataDocumentPolicy policy) {
     this(false, InetAddress::getAllByName, policy, lookupThreads, lookupQueue);
   }
@@ -90,7 +92,7 @@ final class MetadataDocumentClient implements HttpClient {
   }
 
   /// @param resolver the resolver of the hosts, which a test may make slow
-  /// @param policy   the policy whose trusted hosts are resolved on a pool of their own
+  /// @param policy   the policy whose trusted hosts, as listed, are resolved on a pool of their own
   /// @param threads  the threads hosts are resolved on at the same time, in each pool
   /// @param queue    the lookups which may wait for a thread, in each pool, beyond which a fetch is refused
   MetadataDocumentClient(boolean loopback, Resolver resolver, MetadataDocumentPolicy policy, int threads, int queue) {
@@ -122,7 +124,7 @@ final class MetadataDocumentClient implements HttpClient {
           } catch (ConnectException e) {
             throw new CompletionException(e);
           }
-        }, Authorizations.Trusted.equals(policy.trust(uri.toString())) ? trustedLookups : lookups))
+        }, policy.isTrustedHostListed(uri.toString()) ? trustedLookups : lookups))
         .onErrorMap(RejectedExecutionException.class, _ -> refused(uri, "too many documents are being fetched"))
         .flatMap(request -> Mono.fromFuture(() -> client.sendAsync(request, info -> new LimitedBody(uri, info.headers().firstValueAsLong("Content-Length").orElse(-1)))))
         .timeout(wait, Mono.error(() -> refused(uri, "it didn't arrive within " + wait.toMillis() + " ms")))
