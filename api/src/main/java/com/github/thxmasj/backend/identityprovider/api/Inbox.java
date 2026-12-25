@@ -106,20 +106,20 @@ public interface Inbox {
   }
 
   /// The masking of a token request: its credentials in the form, the code, the code verifier, a client secret, a
-  /// client assertion and the tokens of a token exchange, also in a body which isn't a form and in the query, where a
-  /// client may put them by mistake, and the tokens of its response
+  /// client assertion, the tokens of a token exchange and the refresh token, also in a body which isn't a form and in
+  /// the query, where a client may put them by mistake, and the tokens of its response
   private static Masking tokenMasking() {
-    String[] credentials = {"code", "code_verifier", "client_secret", "client_assertion", "subject_token", "actor_token"};
+    String[] credentials = {"code", "code_verifier", "client_secret", "client_assertion", "subject_token", "actor_token", "refresh_token"};
     return Masking.formFields(credentials).andQueryParameters(credentials).andResponseBody();
   }
 
   /// A request to the token endpoint, `POST /token`, with client authentication by HTTP Basic or by a client assertion
   /// of `private_key_jwt`, or with the `client_id` of a public client, processed on the token requests: one refused at
   /// the endpoint, e.g. with a secret in its form as well as in HTTP Basic, a code redemption of the grant type `authorization_code`, a token exchange of RFC 8693,
-  /// or a token request of the grant type `client_credentials`. One without client authentication is answered at once,
+  /// a refresh of the grant type `refresh_token`, or a token request of the grant type `client_credentials`. One without client authentication is answered at once,
   /// by the [#immediateHttpRequest(Endpoints)]. Its form and credentials are parsed by its content parser, whose result
-  /// chooses the process. The code, the code verifier, the client assertion, the subject token and a client secret
-  /// wrongly in the form are masked in the event log, and the response, with the tokens signed.
+  /// chooses the process. The code, the code verifier, the client assertion, the subject token, the refresh token and a
+  /// client secret wrongly in the form are masked in the event log, and the response, with the tokens signed.
   static HttpInboxRequest<Endpoints.TokenEndpointRequest> tokenHttpRequest(EntityType tokenRequest, Endpoints endpoints) {
     return HttpInboxRequest
         .matching(m -> m.method() == Method.POST && m.uri().getPath().equals("/token"))
@@ -128,6 +128,7 @@ public interface Inbox {
         .process(when("refused", r -> r.refusal() != null), Tokens.TokenRefused, tokenRequest, r -> r.body().refusal(), newEntity())
         .process(when("grant_type == authorization_code", r -> r.codeRedemption() != null), Tokens.CodeRedemptionRequested, tokenRequest, r -> r.body().codeRedemption(), newEntity())
         .process(when("grant_type == token-exchange", r -> r.tokenExchange() != null), Tokens.TokenExchangeRequested, tokenRequest, r -> r.body().tokenExchange(), newEntity())
+        .process(when("grant_type == refresh_token", r -> r.refresh() != null), Tokens.RefreshRequested, tokenRequest, r -> r.body().refresh(), newEntity())
         .process(Tokens.TokenRequested, tokenRequest, r -> r.body().clientCredentials(), newEntity())
         .response(ReplyCreated, endpoints::tokenEndpointResponse)
         .build("TokenHttpRequest", UUID.fromString("d1c8f5a2-3e97-4b06-a4d1-5f2b8e7c9a63"));
@@ -213,22 +214,22 @@ public interface Inbox {
   /// The inbox of the identity provider for its entity types only, e.g. for a backoffice or a diagram. Its requests
   /// can't be served, as it has no keys.
   static HttpInbox inbox(Duration tokenLifetime) {
-    return inbox(tokenLifetime, new Endpoints(null, List.of(), Map.of()), new JdkHttpClient(), true);
+    return inbox(new Tokens.Lifetimes(tokenLifetime, Config.DefaultRefreshTokenLifetime, null), new Endpoints(null, List.of(), Map.of()), new JdkHttpClient(), true);
   }
 
   /// The inbox of the identity provider, whose requests trigger events on the clients, the token requests, whose tokens
-  /// live as long as the token lifetime, and the authorizations
+  /// live as long as the lifetimes say, and the authorizations
   ///
   /// @param keys                 the keys tokens are signed and verified with
   /// @param upstreams            the providers users sign in with, none if users can't sign in
   /// @param importedSecretHashes the BCrypt hashes of the secrets of the imported clients, by client id
   /// @param forwarder            the HTTP client the token requests to the upstream providers are sent with
-  static HttpInbox inbox(Duration tokenLifetime, Keys keys, List<Upstream> upstreams, Map<String, String> importedSecretHashes, HttpClient forwarder) {
-    return inbox(tokenLifetime, new Endpoints(keys, upstreams, importedSecretHashes), forwarder, !upstreams.isEmpty());
+  static HttpInbox inbox(Tokens.Lifetimes lifetimes, Keys keys, List<Upstream> upstreams, Map<String, String> importedSecretHashes, HttpClient forwarder) {
+    return inbox(lifetimes, new Endpoints(keys, upstreams, importedSecretHashes), forwarder, !upstreams.isEmpty());
   }
 
-  private static HttpInbox inbox(Duration tokenLifetime, Endpoints endpoints, HttpClient forwarder, boolean signIn) {
-    EntityType tokenRequest = Tokens.tokenRequest(tokenLifetime);
+  private static HttpInbox inbox(Tokens.Lifetimes lifetimes, Endpoints endpoints, HttpClient forwarder, boolean signIn) {
+    EntityType tokenRequest = Tokens.tokenRequest(lifetimes);
     // In the order they are matched in, as the first matching one takes a request
     var requests = new ArrayList<HttpInboxRequest<?>>(List.of(
         immediateHttpRequest(endpoints),
@@ -338,7 +339,7 @@ public interface Inbox {
   /// `subject` for the `sub` of the client's tokens. A client without `scope` has no scopes. A client of
   /// `private_key_jwt` registers its public keys, `jwks`, and gets no secret. A client with `dpop_bound_access_tokens`
   /// `true`, RFC 9449 section 5.2, gets only access tokens bound by DPoP. A public client, of `none`, gets no secret, and
-  /// has the grant type `authorization_code` alone, without scopes or claims. A client which is a service may have a
+  /// has the grant type `authorization_code`, and `refresh_token` if it likes, without scopes or claims. A client which is a service may have a
   /// `resource`, the `aud` of the tokens for it, and a client of the token exchange grant has the
   /// `token_exchange_targets` it may exchange tokens for. A client may have a `default_resource`, the resource of a
   /// client, which its tokens are for when it names none.

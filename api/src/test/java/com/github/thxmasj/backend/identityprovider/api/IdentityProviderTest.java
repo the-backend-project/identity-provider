@@ -114,6 +114,7 @@ public class IdentityProviderTest {
   private static final String adminId = "admin";
   private static final String adminSecret = "the-secret-of-the-bootstrap-client";
   private static final Duration tokenLifetime = Duration.ofMinutes(5);
+  private static final Tokens.Lifetimes lifetimes = new Tokens.Lifetimes(tokenLifetime, Duration.ofDays(1), null);
   /// An imported client with a hash made by Spring Security's BCryptPasswordEncoder when the test starts
   private static final String partnerSecret = "Please_hide_me!";
   private static final String partnerSubject = "merchantaggregator:6f1c2a9e-3b7d-4e58-9a0c-2d4b8e1f7a63";
@@ -146,7 +147,7 @@ public class IdentityProviderTest {
     // The only provider, of UPSTREAM_ISSUER, as configured before there could be several
     var upstreamConfig = new Config.Upstream(null, null, URI.create(upstream.issuer()), UpstreamStub.clientId, UpstreamStub.clientSecret, "openid email profile", true);
     inbox = Inbox.inbox(
-        tokenLifetime,
+        lifetimes,
         signingKeys = new Keys(Keys.generate(), issuer, Clock.systemUTC()),
         List.of(IdentityProvider.upstream(upstreamConfig, issuer)),
         importedClients.stream().collect(java.util.stream.Collectors.toMap(ImportedClient::clientId, ImportedClient::secretHash)),
@@ -521,7 +522,7 @@ public class IdentityProviderTest {
   /// Many refused token requests may be an attempt to guess a secret, so each one is a warning for monitoring
   @Test
   public void whenTokenIsRefusedThenItsEventIsAWarning() {
-    var refusals = Tokens.tokenRequest(tokenLifetime).transitions().get(EntityType.Begin).stream()
+    var refusals = Tokens.tokenRequest(lifetimes).transitions().get(EntityType.Begin).stream()
         .flatMap(transition -> transition.filters().stream())
         .map(filter -> filter.alternative().model())
         .filter(chosen -> chosen.eventType().equals(Tokens.TokenRefused))
@@ -2234,6 +2235,296 @@ public class IdentityProviderTest {
   public void whenUnknownPathOrMethodThenNotFoundOrNotAllowed() throws Exception {
     assertThat(get("/unknown").statusCode()).isEqualTo(404);
     assertThat(get("/token").statusCode()).isEqualTo(405);
+  }
+
+  // Refresh tokens
+
+  /// Registers a web app of the refresh token grant, which signs users in at the redirect URI, and returns its secret
+  private static String registerRefreshingWebApp(String clientId) throws IOException, InterruptedException {
+    HttpResponse<String> response = register(Map.of(
+        "client_id", clientId,
+        "grant_types", List.of(Clients.AuthorizationCode, Clients.RefreshToken),
+        "redirect_uris", List.of(appRedirectUri.toString())
+    ));
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(201);
+    assertThat(json(response).get("grant_types").toString()).contains(Clients.RefreshToken);
+    return json(response).get("client_secret").asString();
+  }
+
+  /// Signs the user in to the web app, redeems the code, and returns the token response
+  private static JsonNode signedIn(String clientId, String secret, String scope) throws IOException, InterruptedException {
+    String verifier = Secrets.generate();
+    HttpResponse<String> response = redeem(clientId, secret, signIn(clientId, scope, verifier), verifier);
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    JsonNode tokens = json(response);
+    if (tokens.has("refresh_token"))
+      userCredentials.add(tokens.get("refresh_token").asString());
+    return tokens;
+  }
+
+  private static String refreshForm(String refreshToken) {
+    return "grant_type=refresh_token&refresh_token=" + encode(refreshToken);
+  }
+
+  /// Refreshes with the refresh token, and keeps the refresh token of a response, to check that it isn't in the event
+  /// log
+  private static HttpResponse<String> refresh(String clientId, String secret, String form) throws IOException, InterruptedException {
+    return kept(token(clientId, secret, form));
+  }
+
+  private static HttpResponse<String> kept(HttpResponse<String> response) {
+    if (response.statusCode() == 200 && json(response).has("refresh_token"))
+      userCredentials.add(json(response).get("refresh_token").asString());
+    return response;
+  }
+
+  private static void assertInvalidRefreshToken(HttpResponse<String> response) {
+    assertInvalidGrant(response);
+    assertThat(json(response).get("error_description").asString()).isEqualTo("The refresh token is invalid or revoked");
+  }
+
+  @Test
+  public void whenWebAppOfRefreshTokenGrantSignsUserInThenItRefreshesTheTokensWithANewRefreshTokenEachTime() throws Exception {
+    String secret = registerRefreshingWebApp("refreshing-app");
+    JsonNode signedIn = signedIn("refreshing-app", secret, "openid email profile");
+    String first = signedIn.get("refresh_token").asString();
+    JWTClaimsSet firstIdToken = SignedJWT.parse(signedIn.get("id_token").asString()).getJWTClaimsSet();
+    assertThat(firstIdToken.getStringClaim("nonce")).isEqualTo("n-a-state");
+
+    // As an OpenID Connect client sees it
+    HttpResponse<String> response = refresh("refreshing-app", secret, refreshForm(first));
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    assertThat(response.headers().firstValue("Cache-Control")).hasValue("no-store");
+    var parsed = OIDCTokenResponseParser.parse(com.nimbusds.oauth2.sdk.util.JSONObjectUtils.parse(response.body()));
+    assertThat(parsed.indicatesSuccess()).as(response.body()).isTrue();
+    OIDCTokenResponse refreshed = (OIDCTokenResponse) parsed.toSuccessResponse();
+    String second = refreshed.getOIDCTokens().getRefreshToken().getValue();
+    assertThat(second).isNotEqualTo(first);
+    assertThat(refreshed.getOIDCTokens().getAccessToken().getLifetime()).isEqualTo(tokenLifetime.toSeconds());
+    assertThat(refreshed.getOIDCTokens().getAccessToken().getScope().toString()).isEqualTo("openid email profile");
+
+    // A new access token, of the same user, which the UserInfo endpoint accepts
+    JWTClaimsSet accessToken = claims(json(response));
+    assertThat(accessToken.getJWTID()).isNotEqualTo(claims(signedIn).getJWTID());
+    assertThat(accessToken.getSubject()).isEqualTo(claims(signedIn).getSubject());
+    assertThat(accessToken.getStringClaim("client_id")).isEqualTo("refreshing-app");
+    HttpResponse<String> userInfo = userInfo(json(response).get("access_token").asString());
+    assertThat(userInfo.statusCode()).isEqualTo(200);
+    assertThat(json(userInfo).get("email").asString()).isEqualTo("ada@example.com");
+
+    // And a new ID token of the sign-in, without a nonce, OpenID Connect Core section 12.2
+    JWTClaimsSet idToken = refreshed.getOIDCTokens().getIDToken().getJWTClaimsSet();
+    assertThat(idToken.getSubject()).isEqualTo(firstIdToken.getSubject());
+    assertThat(idToken.getAudience()).containsExactly("refreshing-app");
+    assertThat(idToken.getLongClaim("auth_time")).isEqualTo(firstIdToken.getLongClaim("auth_time"));
+    assertThat(idToken.getClaim("nonce")).isNull();
+    assertThat(idToken.getStringClaim("email")).isEqualTo("ada@example.com");
+
+    // The next refresh token refreshes again
+    HttpResponse<String> again = refresh("refreshing-app", secret, refreshForm(second));
+    assertThat(again.statusCode()).as(again.body()).isEqualTo(200);
+    assertThat(json(again).get("refresh_token").asString()).isNotEqualTo(second).isNotEqualTo(first);
+
+    // Only the hashes of the refresh tokens are stored
+    String eventLog = eventLog();
+    assertThat(eventLog).contains(Secrets.hash(first), Secrets.hash(second));
+    for (String credential : List.of(first, second, json(again).get("refresh_token").asString()))
+      assertThat(eventLog).doesNotContain(credential);
+  }
+
+  @Test
+  public void whenWebAppIsNotOfRefreshTokenGrantThenItGetsNoRefreshTokenAndMayNotRefresh() throws Exception {
+    String secret = registerWebApp("non-refreshing-app");
+    JsonNode signedIn = signedIn("non-refreshing-app", secret, "openid");
+    assertThat(signedIn.has("refresh_token")).isFalse();
+
+    HttpResponse<String> response = refresh("non-refreshing-app", secret, refreshForm("a-refresh-token"));
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
+    assertThat(json(response).get("error").asString()).isEqualTo("unauthorized_client");
+  }
+
+  /// A refresh token used again, RFC 9700 section 4.14.2: one of the two holding it is not the client, so the refresh
+  /// tokens of the sign-in are revoked, the latest too
+  @Test
+  public void whenRefreshTokenIsUsedAgainThenTheRefreshTokensOfTheSignInAreRevoked() throws Exception {
+    String secret = registerRefreshingWebApp("reused-refresh-app");
+    String first = signedIn("reused-refresh-app", secret, "openid").get("refresh_token").asString();
+    HttpResponse<String> refreshed = refresh("reused-refresh-app", secret, refreshForm(first));
+    assertThat(refreshed.statusCode()).as(refreshed.body()).isEqualTo(200);
+    String second = json(refreshed).get("refresh_token").asString();
+
+    assertInvalidRefreshToken(refresh("reused-refresh-app", secret, refreshForm(first)));
+    assertInvalidRefreshToken(refresh("reused-refresh-app", secret, refreshForm(second)));
+    assertThat(eventLog()).contains("The refresh token was used before");
+
+    // Another sign-in has refresh tokens of its own
+    String other = signedIn("reused-refresh-app", secret, "openid").get("refresh_token").asString();
+    assertThat(refresh("reused-refresh-app", secret, refreshForm(other)).statusCode()).isEqualTo(200);
+  }
+
+  /// Two refreshes with the same refresh token at the same time are a refresh token used again, whichever is first:
+  /// only one of them gets tokens, and its refresh token is revoked with the others
+  @Test
+  public void whenRefreshTokenIsUsedTwiceAtTheSameTimeThenOnlyOneRefreshesAndTheFamilyIsRevoked() throws Exception {
+    String secret = registerRefreshingWebApp("racing-refresh-app");
+    String refreshToken = signedIn("racing-refresh-app", secret, "openid").get("refresh_token").asString();
+
+    List<HttpResponse<String>> responses;
+    try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+      var futures = new java.util.ArrayList<java.util.concurrent.Future<HttpResponse<String>>>();
+      for (int i = 0; i < 2; i++)
+        futures.add(executor.submit(() -> refresh("racing-refresh-app", secret, refreshForm(refreshToken))));
+      responses = new java.util.ArrayList<>();
+      for (var future : futures)
+        responses.add(future.get());
+    }
+
+    assertThat(responses).extracting(HttpResponse::statusCode).containsExactlyInAnyOrder(200, 400);
+    HttpResponse<String> refreshed = responses.stream().filter(r -> r.statusCode() == 200).findFirst().orElseThrow();
+    assertInvalidRefreshToken(refresh("racing-refresh-app", secret, refreshForm(json(refreshed).get("refresh_token").asString())));
+  }
+
+  /// A refresh token of another client, or an unknown one, is refused alike, and doesn't use up the refresh token
+  @Test
+  public void whenRefreshTokenIsOfAnotherClientThenItIsRefusedWithoutUsingItUp() throws Exception {
+    String secret = registerRefreshingWebApp("owning-refresh-app");
+    String otherSecret = registerRefreshingWebApp("other-refresh-app");
+    String refreshToken = signedIn("owning-refresh-app", secret, "openid").get("refresh_token").asString();
+
+    assertInvalidRefreshToken(refresh("other-refresh-app", otherSecret, refreshForm(refreshToken)));
+    assertInvalidRefreshToken(refresh("other-refresh-app", otherSecret, refreshForm("an-unknown-refresh-token")));
+    assertThat(eventLog()).contains("The refresh token was issued to another client");
+
+    assertThat(refresh("owning-refresh-app", secret, refreshForm(refreshToken)).statusCode()).isEqualTo(200);
+  }
+
+  /// The access token of a refresh may have fewer scopes than the refresh token, which keeps all of them, RFC 6749
+  /// section 6
+  @Test
+  public void whenRefreshNarrowsTheScopeThenOnlyTheAccessTokenHasFewerScopes() throws Exception {
+    String secret = registerRefreshingWebApp("narrowing-refresh-app");
+    String refreshToken = signedIn("narrowing-refresh-app", secret, "openid email profile").get("refresh_token").asString();
+
+    // Not more than the refresh token has, which isn't used up
+    HttpResponse<String> exceeding = refresh("narrowing-refresh-app", secret, refreshForm(refreshToken) + "&scope=openid%20offline_access");
+    assertThat(exceeding.statusCode()).as(exceeding.body()).isEqualTo(400);
+    assertThat(json(exceeding).get("error").asString()).isEqualTo("invalid_scope");
+    HttpResponse<String> invalid = refresh("narrowing-refresh-app", secret, refreshForm(refreshToken) + "&scope=");
+    assertThat(json(invalid).get("error").asString()).isEqualTo("invalid_scope");
+
+    HttpResponse<String> narrowed = refresh("narrowing-refresh-app", secret, refreshForm(refreshToken) + "&scope=openid");
+    assertThat(narrowed.statusCode()).as(narrowed.body()).isEqualTo(200);
+    assertThat(json(narrowed).get("scope").asString()).isEqualTo("openid");
+    assertThat(SignedJWT.parse(json(narrowed).get("id_token").asString()).getJWTClaimsSet().getClaim("email")).isNull();
+
+    HttpResponse<String> widened = refresh("narrowing-refresh-app", secret, refreshForm(json(narrowed).get("refresh_token").asString()));
+    assertThat(json(widened).get("scope").asString()).isEqualTo("openid email profile");
+  }
+
+  @Test
+  public void whenRefreshIsInvalidThenItIsRefused() throws Exception {
+    String secret = registerRefreshingWebApp("invalid-refresh-app");
+    String refreshToken = signedIn("invalid-refresh-app", secret, "openid").get("refresh_token").asString();
+
+    HttpResponse<String> missing = refresh("invalid-refresh-app", secret, "grant_type=refresh_token");
+    assertThat(missing.statusCode()).isEqualTo(400);
+    assertThat(json(missing).get("error").asString()).isEqualTo("invalid_request");
+    // The resource is that of the authorization request, which had none
+    HttpResponse<String> otherResource = refresh("invalid-refresh-app", secret, refreshForm(refreshToken) + "&resource=" + encode("https://elsewhere.example.com"));
+    assertThat(otherResource.statusCode()).isEqualTo(400);
+    assertThat(json(otherResource).get("error").asString()).isEqualTo("invalid_target");
+    assertInvalidClient(refresh("invalid-refresh-app", "a-wrong-secret", refreshForm(refreshToken)));
+
+    // None of them used it up
+    assertThat(refresh("invalid-refresh-app", secret, refreshForm(refreshToken)).statusCode()).isEqualTo(200);
+  }
+
+  @Test
+  public void whenRefreshTokenGrantIsWithoutAuthorizationCodeGrantThenRegistrationIsRefused() throws Exception {
+    HttpResponse<String> response = register(Map.of("client_id", "refresh-only", "grant_types", List.of(Clients.RefreshToken)));
+    assertThat(response.statusCode()).isEqualTo(400);
+  }
+
+  @Test
+  public void refreshTokenGrantIsInTheMetadata() throws Exception {
+    assertThat(json(get("/.well-known/openid-configuration")).get("grant_types_supported").toString()).contains("\"" + Clients.RefreshToken + "\"");
+  }
+
+  /// A refresh token of a public client issued with a DPoP proof is bound to its key, RFC 9449 section 5, and its next
+  /// refresh tokens too
+  @Test
+  public void whenPublicClientRedeemsWithDPoPThenItsRefreshTokenIsBoundToTheKey() throws Exception {
+    HttpResponse<String> registered = register(Map.of(
+        "client_id", "dpop-native-app",
+        "token_endpoint_auth_method", Clients.None,
+        "grant_types", List.of(Clients.AuthorizationCode, Clients.RefreshToken),
+        "redirect_uris", List.of("http://127.0.0.1/callback")
+    ));
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    String redirectUri = "http://127.0.0.1:51007/callback";
+    String verifier = "dpop-native-verifier-" + "x".repeat(40);
+    Map<String, String> parameters = signInAt("dpop-native-app", redirectUri, verifier);
+    HttpResponse<String> redeemed = kept(publicDPoPToken(publicRedeemForm("dpop-native-app", parameters.get("code"), redirectUri, verifier), tokenProof(dpopKey)));
+    assertThat(redeemed.statusCode()).as(redeemed.body()).isEqualTo(200);
+    String refreshToken = json(redeemed).get("refresh_token").asString();
+    String form = refreshForm(refreshToken) + "&client_id=dpop-native-app";
+
+    assertDPoPProofRefused(kept(publicToken(form)), "The refresh token is bound by DPoP, so the client must send a DPoP proof");
+    assertInvalidRefreshToken(kept(publicDPoPToken(form, tokenProof(ecKey()))));
+    assertThat(eventLog()).contains("The refresh token is bound to another key than that of the DPoP proof");
+
+    // Refused without using it up
+    HttpResponse<String> refreshed = kept(publicDPoPToken(form, tokenProof(dpopKey)));
+    assertThat(refreshed.statusCode()).as(refreshed.body()).isEqualTo(200);
+    assertThat(json(refreshed).get("token_type").asString()).isEqualTo("DPoP");
+    assertThat(jkt(json(refreshed))).isEqualTo(dpopKey.computeThumbprint().toString());
+
+    String next = refreshForm(json(refreshed).get("refresh_token").asString()) + "&client_id=dpop-native-app";
+    assertDPoPProofRefused(kept(publicToken(next)), "The refresh token is bound by DPoP, so the client must send a DPoP proof");
+  }
+
+  /// A public client without DPoP has refresh tokens that are only rotated, which OAuth 2.1 section 4.3.1 allows
+  @Test
+  public void whenPublicClientRedeemsWithoutDPoPThenItRefreshesByItsClientId() throws Exception {
+    HttpResponse<String> registered = register(Map.of(
+        "client_id", "refreshing-native-app",
+        "token_endpoint_auth_method", Clients.None,
+        "grant_types", List.of(Clients.RefreshToken, Clients.AuthorizationCode),
+        "redirect_uris", List.of("http://127.0.0.1/callback")
+    ));
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    String redirectUri = "http://127.0.0.1:51008/callback";
+    String verifier = "refreshing-native-verifier-" + "x".repeat(40);
+    Map<String, String> parameters = signInAt("refreshing-native-app", redirectUri, verifier);
+    HttpResponse<String> redeemed = kept(publicToken(publicRedeemForm("refreshing-native-app", parameters.get("code"), redirectUri, verifier)));
+    assertThat(redeemed.statusCode()).as(redeemed.body()).isEqualTo(200);
+
+    HttpResponse<String> refreshed = kept(publicToken(refreshForm(json(redeemed).get("refresh_token").asString()) + "&client_id=refreshing-native-app"));
+    assertThat(refreshed.statusCode()).as(refreshed.body()).isEqualTo(200);
+    assertThat(json(refreshed).get("token_type").asString()).isEqualTo("Bearer");
+    // Credentials of a public client are refused, as at the code redemption
+    assertInvalidClient(refresh("refreshing-native-app", "a-secret", refreshForm(json(refreshed).get("refresh_token").asString())));
+  }
+
+  /// The refresh token of a confidential client is bound to it by its client authentication, and not to the key of a
+  /// DPoP proof, RFC 9449 section 5
+  @Test
+  public void whenConfidentialClientRedeemsWithDPoPThenItsRefreshTokenIsNotBound() throws Exception {
+    String secret = registerRefreshingWebApp("dpop-refreshing-app");
+    String verifier = Secrets.generate();
+    String code = signIn("dpop-refreshing-app", "openid", verifier);
+    String form = "grant_type=authorization_code&code=" + code + "&redirect_uri=" + encode(appRedirectUri.toString()) + "&code_verifier=" + verifier;
+    HttpResponse<String> redeemed = kept(dpopToken("dpop-refreshing-app", secret, form, tokenProof(dpopKey)));
+    assertThat(redeemed.statusCode()).as(redeemed.body()).isEqualTo(200);
+    assertThat(json(redeemed).get("token_type").asString()).isEqualTo("DPoP");
+
+    HttpResponse<String> refreshed = refresh("dpop-refreshing-app", secret, refreshForm(json(redeemed).get("refresh_token").asString()));
+    assertThat(refreshed.statusCode()).as(refreshed.body()).isEqualTo(200);
+    assertThat(json(refreshed).get("token_type").asString()).isEqualTo("Bearer");
+  }
+
+  private static HttpResponse<String> publicDPoPToken(String form, String proof) throws IOException, InterruptedException {
+    return post("/token", Map.of("Content-Type", "application/x-www-form-urlencoded", "DPoP", proof), form);
   }
 
   // Public clients, such as native apps and MCP clients

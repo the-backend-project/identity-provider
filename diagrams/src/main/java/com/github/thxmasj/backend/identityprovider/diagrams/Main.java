@@ -28,11 +28,11 @@ public final class Main {
 
   public static void main(String[] args) throws IOException {
     var revision = revision();
-    // The token lifetime is configuration, and doesn't change the entity type
+    // The lifetimes are configuration, and don't change the entity type
     var tokenLifetime = Duration.ofMinutes(5);
     stateDiagram(".Client", Clients.Client, Clients.class, revision);
     stateDiagram(".ClientRegistration", Clients.ClientRegistration, Clients.class, revision);
-    stateDiagram(".TokenRequest", Tokens.tokenRequest(tokenLifetime), Tokens.class, revision);
+    stateDiagram(".TokenRequest", Tokens.tokenRequest(new Tokens.Lifetimes(tokenLifetime, Duration.ofDays(1), null)), Tokens.class, revision);
     stateDiagram(".Authorization", Authorizations.Authorization, Authorizations.class, revision);
     System.out.println(new EntityRelationshipDiagramFormatter(name, Inbox.inbox(tokenLifetime).entityTypes())
         .compact()

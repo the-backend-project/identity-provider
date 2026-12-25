@@ -284,6 +284,46 @@ public class ConfigTest {
       ))).hasMessageContaining("UPSTREAM_TIMEOUT_SECONDS");
   }
 
+  @Test
+  public void anImportedClientOfTheAuthorizationCodeGrantMayHaveTheRefreshTokenGrant() {
+    var imported = Config.forServing(clients("""
+        [{"client_id": "r", "secret_hash": "%s", "grant_types": ["authorization_code", "refresh_token"], "redirect_uris": ["https://app.example.com/callback"]}]
+        """.formatted(hash))).clients();
+    assertThat(imported.getFirst().grantTypes()).containsExactly(Clients.AuthorizationCode, Clients.RefreshToken);
+    assertThatThrownBy(() -> Config.forServing(clients("""
+        [{"client_id": "r", "secret_hash": "%s", "grant_types": ["client_credentials", "refresh_token"]}]
+        """.formatted(hash))))
+        .hasMessageContaining("refresh_token grant is only for a client of the authorization_code grant");
+  }
+
+  @Test
+  public void refreshTokensMayBeUsedForADayWithoutIdleTimeoutUnlessConfigured() {
+    var defaults = Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p")).lifetimes();
+    assertThat(defaults.accessToken()).isEqualTo(Duration.ofSeconds(300));
+    assertThat(defaults.refreshToken()).isEqualTo(Duration.ofDays(1));
+    assertThat(defaults.refreshTokenIdle()).isNull();
+
+    var configured = Config.forServing(env(
+        "DATABASE_USER", "u", "DATABASE_PASSWORD", "p",
+        "TOKEN_LIFETIME_SECONDS", "60", "REFRESH_TOKEN_LIFETIME_SECONDS", "28800", "REFRESH_TOKEN_IDLE_SECONDS", "3600"
+    )).lifetimes();
+    assertThat(configured.accessToken()).isEqualTo(Duration.ofMinutes(1));
+    assertThat(configured.refreshToken()).isEqualTo(Duration.ofHours(8));
+    assertThat(configured.refreshTokenIdle()).isEqualTo(Duration.ofHours(1));
+  }
+
+  @Test
+  public void whenRefreshTokenLifetimesAreInvalidThenServingFails() {
+    for (String variable : new String[] {"REFRESH_TOKEN_LIFETIME_SECONDS", "REFRESH_TOKEN_IDLE_SECONDS"})
+      for (String seconds : new String[] {"a day", "0", "-1"})
+        assertThatThrownBy(() -> Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p", variable, seconds)))
+            .hasMessageContaining(variable);
+    // An idle timeout longer than the lifetime would never apply
+    assertThatThrownBy(() -> Config.forServing(env(
+        "DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "REFRESH_TOKEN_LIFETIME_SECONDS", "3600", "REFRESH_TOKEN_IDLE_SECONDS", "7200"
+    ))).hasMessageContaining("REFRESH_TOKEN_IDLE_SECONDS");
+  }
+
   /// A provider keeping the subjects beside others is warned about, as subjects it gave before may start with their ids
   @Test
   public void whenAnUpstreamKeepsTheSubjectsBesideOthersThenItIsWarnedAbout() {

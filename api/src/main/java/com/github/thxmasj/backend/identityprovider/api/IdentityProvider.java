@@ -125,7 +125,7 @@ public final class IdentityProvider {
   /// @param upstreams the providers users sign in with, none if users can't sign in
   static HttpInbox inbox(Config config, Keys keys, List<Upstream> upstreams) {
     var importedSecretHashes = config.clients().stream().collect(toMap(ImportedClient::clientId, ImportedClient::secretHash));
-    return Inbox.inbox(config.tokenLifetime(), keys, upstreams, importedSecretHashes, new JdkHttpClient());
+    return Inbox.inbox(config.lifetimes(), keys, upstreams, importedSecretHashes, new JdkHttpClient());
   }
 
   /// @param inbox the inbox of the identity provider, see [#inbox(Config, Keys, List)]

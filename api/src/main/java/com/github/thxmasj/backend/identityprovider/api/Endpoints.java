@@ -165,8 +165,8 @@ final class Endpoints {
   // The token endpoint
 
   /// A request to the token endpoint of RFC 6749 section 3.2, parsed once: refused at the endpoint, a token request of
-  /// the client credentials grant, a code redemption of the authorization code grant, or a token exchange of RFC 8693,
-  /// of which one is not null
+  /// the client credentials grant, a code redemption of the authorization code grant, a token exchange of RFC 8693, or
+  /// a refresh of the refresh token grant, of which one is not null
   ///
   /// @param refusal           why the request is refused, if it is invalid or isn't authenticated
   /// @param clientCredentials a token request, with the hash of the secret of the client or its client assertion
@@ -175,7 +175,9 @@ final class Endpoints {
   ///                          verifier
   /// @param tokenExchange     a token exchange, with the hash of the secret of the client or its client assertion, and
   ///                          the claims of the subject token, which is verified here
-  record TokenEndpointRequest(Tokens.Refusal refusal, Tokens.Request clientCredentials, Tokens.CodeRequest codeRedemption, Tokens.ExchangeRequest tokenExchange) {
+  /// @param refresh           a refresh, with the hash of the secret of the client or its client assertion, and the hash
+  ///                          of the refresh token
+  record TokenEndpointRequest(Tokens.Refusal refusal, Tokens.Request clientCredentials, Tokens.CodeRequest codeRedemption, Tokens.ExchangeRequest tokenExchange, Tokens.RefreshRequest refresh) {
 
     /// @param asserted whether the client authenticated with a client assertion, rather than by the Authorization header
     static TokenEndpointRequest refused(String clientId, boolean asserted, String error, String description) {
@@ -183,7 +185,7 @@ final class Endpoints {
     }
 
     static TokenEndpointRequest refused(Tokens.Refusal refusal) {
-      return new TokenEndpointRequest(refusal, null, null, null);
+      return new TokenEndpointRequest(refusal, null, null, null, null);
     }
 
   }
@@ -384,8 +386,10 @@ final class Endpoints {
     if (grantType.equals(Clients.ClientCredentials)) {
       if (form.containsKey("scope") && !Scopes.isValid(form.get("scope")))
         return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_scope", "scope must be a space separated list of scopes");
-      return new TokenEndpointRequest(null, new Tokens.Request(clientId, secretHash(clientId, secret), assertion, form.get("scope"), verifiedProof, Clients.normalized(form.get("resource"))), null, null);
+      return new TokenEndpointRequest(null, new Tokens.Request(clientId, secretHash(clientId, secret), assertion, form.get("scope"), verifiedProof, Clients.normalized(form.get("resource"))), null, null, null);
     }
+    if (grantType.equals(Clients.RefreshToken))
+      return refresh(form, clientId, secret, assertion, verifiedProof);
     String code = form.get("code");
     String verifier = form.get("code_verifier");
     if (code == null || code.isEmpty())
@@ -402,8 +406,36 @@ final class Endpoints {
         form.get("redirect_uri"),
         verifier != null ? Secrets.hash(verifier) : null,
         verifiedProof,
-        Clients.normalized(form.get("resource"))
-    ), null);
+        Clients.normalized(form.get("resource")),
+        newRefreshToken()
+    ), null, null);
+  }
+
+  /// A refresh of RFC 6749 section 6, with the refresh token, of which only the hash goes on, an optional `scope`,
+  /// which narrows that of the access token, and an optional `resource`, which must be that of the authorization request
+  private TokenEndpointRequest refresh(Map<String, String> form, String clientId, String secret, Tokens.ClientAssertion assertion, Tokens.DPoPProof proof) {
+    String refreshToken = form.get("refresh_token");
+    if (refreshToken == null || refreshToken.isEmpty())
+      return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_request", "refresh_token is missing");
+    if (form.containsKey("scope") && !Scopes.isValid(form.get("scope")))
+      return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_scope", "scope must be a space separated list of scopes");
+    return new TokenEndpointRequest(null, null, null, null, new Tokens.RefreshRequest(
+        clientId,
+        secretHash(clientId, secret),
+        assertion,
+        Secrets.hash(refreshToken),
+        form.get("scope"),
+        proof,
+        Clients.normalized(form.get("resource")),
+        newRefreshToken()
+    ));
+  }
+
+  /// The refresh token issued by a request if its client may use the refresh token grant, generated here, so that only
+  /// its hash enters the event log, and the token the response, which the event log masks. The token request binds it
+  /// to a key, if it is to be bound.
+  private static Tokens.NewRefreshToken newRefreshToken() {
+    return new Tokens.NewRefreshToken(Secrets.generate(), null);
   }
 
   /// A token exchange of RFC 8693 section 2.1, of an access token issued here for a token for a client, the target,
@@ -440,7 +472,7 @@ final class Endpoints {
         Clients.normalized(target),
         form.get("scope"),
         proof
-    ));
+    ), null);
   }
 
   /// The hash the state machine compares with that of the client, or null if the client authenticates with a client
@@ -454,7 +486,7 @@ final class Endpoints {
 
   /// The response of the token endpoint: the access token response of RFC 6749 section 5.1, with the tokens signed from
   /// the claims the state machine issued, with the ID token of OpenID Connect Core section 3.1.3.3 for a code
-  /// redemption, and the issued token type of RFC 8693 section 2.2.1 for a token exchange, or the error response of
+  /// redemption or a refresh, and its refresh token if it has one, and the issued token type of RFC 8693 section 2.2.1 for a token exchange, or the error response of
   /// section 5.2, with the challenge of HTTP Basic for a failed client
   /// authentication, which is a 401 only by the Authorization header (see [Tokens#status(Tokens.Refusal)])
   HttpResponse<byte[]> tokenEndpointResponse(TransitionContext<Reply> c) {
@@ -466,7 +498,8 @@ final class Endpoints {
     };
   }
 
-  /// The body of the access token response of the tokens issued, of a code redemption if they have an ID token
+  /// The body of the access token response of the tokens issued, of a code redemption or a refresh if they have an ID
+  /// token
   private Map<String, Object> signed(byte[] issued) {
     // Parsed once, and read as user tokens or as an access token
     JsonNode tree = DataType.objectMapper.readTree(issued);
@@ -480,6 +513,8 @@ final class Endpoints {
     body.put("token_type", accessToken.jkt() != null ? "DPoP" : "Bearer");
     body.put("expires_in", accessToken.expiresAt() - accessToken.issuedAt());
     body.put("scope", accessToken.scope());
+    if (userTokens != null && userTokens.refreshToken() != null)
+      body.put("refresh_token", userTokens.refreshToken());
     if (userTokens != null)
       body.put("id_token", keys.sign(userTokens.idToken()));
     // Only a token exchanged has an actor
@@ -834,7 +869,7 @@ final class Endpoints {
       metadata.put("scopes_supported", Authorizations.SupportedScopes);
       metadata.put("response_types_supported", List.of("code"));
       metadata.put("response_modes_supported", List.of("query"));
-      metadata.put("grant_types_supported", List.of(Clients.AuthorizationCode, Clients.ClientCredentials, Clients.TokenExchange));
+      metadata.put("grant_types_supported", List.of(Clients.AuthorizationCode, Clients.RefreshToken, Clients.ClientCredentials, Clients.TokenExchange));
       metadata.put("subject_types_supported", List.of("public"));
       metadata.put("id_token_signing_alg_values_supported", List.of("RS256"));
       metadata.put("token_endpoint_auth_methods_supported", Clients.tokenEndpointAuthMethods);
