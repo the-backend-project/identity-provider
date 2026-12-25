@@ -640,9 +640,16 @@ public interface Authorizations {
       return null;
     return new ConsentPrompt(
         client.registration().clientName(),
-        URI.create(client.request().clientId()).getHost(),
+        hostOf(client.request().clientId()),
         Clients.isLoopbackRedirectUri(client.request().redirectUri())
     );
+  }
+
+  /// The host of a client id, with its port if it isn't the default one of https, 443, as the server on another port of
+  /// a host may be another party's
+  private static String hostOf(String clientId) {
+    URI uri = URI.create(clientId);
+    return uri.getPort() == -1 || uri.getPort() == 443 ? uri.getHost() : uri.getHost() + ":" + uri.getPort();
   }
 
   /// The reply to a request waiting for the user's consent, which the response creator makes the consent page of

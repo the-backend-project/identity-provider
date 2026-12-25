@@ -48,9 +48,9 @@ public class ConfigTest {
 
   @Test
   public void whenClientIdMetadataDocumentsAreConfiguredThenTheModeAndTrustedHostsAreRead() {
-    var policy = Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "any", "CLIENT_ID_METADATA_HOSTS", "agent.example.com, *.example.org")).metadataDocuments();
+    var policy = Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "any", "CLIENT_ID_METADATA_HOSTS", "agent.example.com, *.example.org, dev.example.com:8443")).metadataDocuments();
     assertThat(policy.mode()).isEqualTo(MetadataDocumentPolicy.Mode.Any);
-    assertThat(policy.trustedHosts()).containsExactly("agent.example.com", "*.example.org");
+    assertThat(policy.trustedHosts()).containsExactly("agent.example.com", "*.example.org", "dev.example.com:8443");
     assertThat(Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "any")).metadataDocuments().trustedHosts()).isEmpty();
     assertThat(Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "trusted", "CLIENT_ID_METADATA_HOSTS", "agent.example.com")).metadataDocuments().mode()).isEqualTo(MetadataDocumentPolicy.Mode.Trusted);
   }

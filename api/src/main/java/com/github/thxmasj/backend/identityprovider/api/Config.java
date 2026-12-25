@@ -129,7 +129,7 @@ public record Config(
     String hostsValue = env.get("CLIENT_ID_METADATA_HOSTS");
     List<String> hosts = hostsValue == null || hostsValue.isBlank() ? List.of() : Stream.of(hostsValue.split(",", -1)).map(String::strip).toList();
     if (hosts.stream().anyMatch(host -> !MetadataDocumentPolicy.isValidHost(host)))
-      throw new IllegalArgumentException("Environment variable CLIENT_ID_METADATA_HOSTS must be a comma separated list of host names in lowercase, e.g. agent.example.com, or *. and a domain, e.g. *.example.com");
+      throw new IllegalArgumentException("Environment variable CLIENT_ID_METADATA_HOSTS must be a comma separated list of host names in lowercase, e.g. agent.example.com, or *. and a domain, e.g. *.example.com, each optionally with a port, e.g. agent.example.com:8443");
     if (mode == MetadataDocumentPolicy.Mode.None && !hosts.isEmpty())
       throw new IllegalArgumentException("Environment variable CLIENT_ID_METADATA_HOSTS has no effect unless CLIENT_ID_METADATA_DOCUMENTS is trusted or any");
     if (mode == MetadataDocumentPolicy.Mode.Trusted && hosts.isEmpty())

@@ -374,6 +374,19 @@ public class MetadataDocumentsTest {
     assertThat(response.body()).contains(text);
   }
 
+  /// The consent page shows the port of a client id which has another than 443, as the server on another port of a host
+  /// may be another party's
+  @Test
+  public void whenTheClientIdHasAnotherPortThenThePageShowsIt() throws Exception {
+    String clientId = "https://untrusted.example.net:8443/client";
+    documents.serve(clientId, document(clientId, "Ported", List.of(appRedirectUri.toString()), Map.of()), null);
+
+    HttpResponse<String> page = send(HttpRequest.newBuilder(authorizeUri(clientId, appRedirectUri.toString())).GET().build());
+
+    assertThat(page.statusCode()).as(page.body()).isEqualTo(200);
+    assertThat(page.body()).contains("<strong>untrusted.example.net:8443</strong>");
+  }
+
   /// A client redirecting to the user's own machine, which any program there may be, is warned of on the page, and the
   /// port of its loopback redirect URI may vary, as for any public client
   @Test

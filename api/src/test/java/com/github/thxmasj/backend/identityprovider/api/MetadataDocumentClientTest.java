@@ -15,8 +15,10 @@ import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -115,6 +117,33 @@ public class MetadataDocumentClientTest {
     assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(4));
   }
 
+  /// Hosts are resolved on a pool of their own, so a name server that never answers holds only its threads: the deadline
+  /// gives up waiting for the lookup, and a fetch that finds the pool and its queue full is refused at once
+  @Test
+  public void whenTheNameServerDoesNotAnswerThenTheLookupsHoldOnlyTheirOwnThreads() throws Exception {
+    var answer = new CountDownLatch(1);
+    var client = new MetadataDocumentClient(false, host -> {
+      try {
+        answer.await();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      throw new UnknownHostException(host);
+    }, 1, 1);
+    try {
+      var first = client.exchange(new HttpRequest<>(HttpRequest.Method.GET, URI.create("https://slow.example.com/a"), Headers.of(), null), Duration.ofMillis(500)).toFuture();
+      var second = client.exchange(new HttpRequest<>(HttpRequest.Method.GET, URI.create("https://slow.example.com/b"), Headers.of(), null), Duration.ofSeconds(5)).toFuture();
+      long start = System.nanoTime();
+
+      assertThatThrownBy(() -> fetch(client, "https://slow.example.com/c")).hasMessageContaining("too many documents are being fetched");
+      assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(1));
+      assertThatThrownBy(first::get).hasMessageContaining("didn't arrive within 500 ms");
+      second.cancel(true);
+    } finally {
+      answer.countDown();
+    }
+  }
+
   @Test
   public void whenTheAddressIsOfAPrivateOrReservedNetworkThenItIsNotPublic() throws Exception {
     for (String address : List.of(
@@ -138,12 +167,28 @@ public class MetadataDocumentClientTest {
     var trusted = new MetadataDocumentPolicy(MetadataDocumentPolicy.Mode.Trusted, List.of("agent.example.com", "*.example.org"));
 
     assertThat(any.trust("https://agent.example.com/client.json")).isEqualTo(Authorizations.Trusted);
-    assertThat(any.trust("https://AGENT.example.com:8443/client.json")).isEqualTo(Authorizations.Trusted);
+    assertThat(any.trust("https://AGENT.example.com/client.json")).isEqualTo(Authorizations.Trusted);
+    assertThat(any.trust("https://agent.example.com:443/client.json")).isEqualTo(Authorizations.Trusted);
     assertThat(any.trust("https://a.b.example.org/client.json")).isEqualTo(Authorizations.Trusted);
     assertThat(any.trust("https://example.org/client.json")).isEqualTo(Authorizations.ConsentRequired);
     assertThat(any.trust("https://evil-agent.example.com/client.json")).isEqualTo(Authorizations.ConsentRequired);
     assertThat(trusted.trust("https://evil-agent.example.com/client.json")).isEqualTo(Authorizations.NotAllowed);
     assertThat(trusted.trust("https://agent.example.com.evil.net/client.json")).isEqualTo(Authorizations.NotAllowed);
+  }
+
+  /// A trusted host is trusted on port 443 only, unless it is listed with another port, as the server on another port of
+  /// a host may be another party's
+  @Test
+  public void whenTheClientIdHasAnotherPortThenItsHostIsTrustedOnlyWithThatPort() {
+    var any = new MetadataDocumentPolicy(MetadataDocumentPolicy.Mode.Any, List.of("agent.example.com", "dev.example.com:8443", "*.example.org:9443"));
+
+    assertThat(any.trust("https://agent.example.com:8443/client.json")).isEqualTo(Authorizations.ConsentRequired);
+    assertThat(any.trust("https://dev.example.com:8443/client.json")).isEqualTo(Authorizations.Trusted);
+    assertThat(any.trust("https://dev.example.com/client.json")).isEqualTo(Authorizations.ConsentRequired);
+    assertThat(any.trust("https://a.example.org:9443/client.json")).isEqualTo(Authorizations.Trusted);
+    assertThat(any.trust("https://a.example.org/client.json")).isEqualTo(Authorizations.ConsentRequired);
+    for (String host : List.of("agent.example.com:", "agent.example.com:0", "agent.example.com:65536", "agent.example.com:08443", "agent.example.com:x"))
+      assertThat(MetadataDocumentPolicy.isValidHost(host)).as(host).isFalse();
   }
 
   /// A client id of a document is an https URL with a path, without a query, fragment, user info or dot segments

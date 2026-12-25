@@ -207,10 +207,12 @@ trusts clients by their host, as other providers do, by a list of hosts, an allo
 
 - `trusted`: only the clients of the hosts of `CLIENT_ID_METADATA_HOSTS` are accepted, and their users sign in without
   being asked, as with a registered client. A host is a name, e.g. `agent.example.com`, or `*.` and a domain, e.g.
-  `*.example.com`, for its subdomains but not the domain itself. The authorization request of a client of another host
+  `*.example.com`, for its subdomains but not the domain itself. It is trusted on port 443 only, unless it is listed
+  with another port, e.g. `agent.example.com:8443`, as the server on another port of a host may be another party's. The authorization request of a client of another host
   is answered with an error page, and its document isn't fetched.
 - `any`: the clients of any host are accepted, and the users of the clients of hosts not in `CLIENT_ID_METADATA_HOSTS`
-  are asked first, on a consent page, whether to allow the client. The page shows the host of the client id, as the
+  are asked first, on a consent page, whether to allow the client. The page shows the host of the client id, with its
+  port if it isn't 443, as the
   draft recommends, and the `client_name` of the document, if it has one, as the name the client gives itself, and
   warns of a redirect URI on the user's own machine, a loopback URI, which may be any program there. If the user
   allows the client, the sign-in goes on with the upstream provider, and if not, the client is told `access_denied` at
@@ -233,7 +235,9 @@ outbox request, so a request is never sent twice, also if the transition is calc
   characters.
 - The host must resolve to public addresses only, not to loopback, private, link-local or other reserved addresses,
   nor IPv6 addresses outside global unicast (2000::/3) or embedding such an IPv4 address, so that the identity
-  provider can't be made to call the services next to it. The document is never fetched through a proxy, e.g. of the
+  provider can't be made to call the services next to it. Hosts are resolved on a small pool of threads of their own,
+  so that name servers which are slow or never answer can't hold the threads the database driver needs, and a fetch
+  that finds the pool busy is refused at once, as unavailable. The document is never fetched through a proxy, e.g. of the
   JVM's `https.proxyHost`, which would resolve the host again itself. Redirects aren't followed, the whole response, its body
   included, must come within 5 seconds, and a document of more than 5 KB is refused as soon as it is seen to be.
 - The document must be a JSON object, with `client_id` the URL itself, and `redirect_uris`, which follow the rules of
@@ -1027,7 +1031,7 @@ The identity provider is configured by environment variables:
 | `UPSTREAM_<ID>_NAME` | The name of the provider shown to users, e.g. `Google`. Default the id. |
 | `UPSTREAM_<ID>_KEEP_SUBJECTS` | `true` for the users of the provider to get the `sub` at the provider as it is, rather than `<id>\|<sub>`, as with `UPSTREAM_ISSUER`, except a `sub` starting with the id of another provider and `\|`, whose user isn't signed in. For one provider at most. Default `false`. |
 | `CLIENT_ID_METADATA_DOCUMENTS` | Whether clients may be identified by [Client ID Metadata Documents](#client-id-metadata-documents): `none`, `trusted` for the clients of the hosts of `CLIENT_ID_METADATA_HOSTS` only, or `any` for the clients of any host, whose users are asked unless the host is in `CLIENT_ID_METADATA_HOSTS`. Requires an upstream provider. Default `none`. |
-| `CLIENT_ID_METADATA_HOSTS` | The trusted hosts of the clients of Client ID Metadata Documents, separated by commas, each a host name in lowercase, e.g. `agent.example.com`, or `*.` and a domain, e.g. `*.example.com`, for its subdomains. Required with `trusted`, optional with `any`, and not allowed with `none`. |
+| `CLIENT_ID_METADATA_HOSTS` | The trusted hosts of the clients of Client ID Metadata Documents, separated by commas, each a host name in lowercase, e.g. `agent.example.com`, or `*.` and a domain, e.g. `*.example.com`, for its subdomains, trusted on port 443, or followed by `:` and the port it is trusted on instead, e.g. `agent.example.com:8443`. Required with `trusted`, optional with `any`, and not allowed with `none`. |
 | `UPSTREAM_TIMEOUT_SECONDS` | How long startup waits for each upstream provider to be discovered. Default 120. |
 | `PORT` | Default 8080. |
 | `DATABASE` | `mssql` or `pgsql`. Default `mssql`. |

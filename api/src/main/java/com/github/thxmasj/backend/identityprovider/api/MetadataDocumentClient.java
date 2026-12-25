@@ -18,11 +18,16 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Flow;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Schedulers;
 
 /// The HTTP client the Client ID Metadata Documents are fetched with, which a client id makes the identity provider
 /// call, so it is kept from calling anything but a public web server, draft-ietf-oauth-client-id-metadata-document
@@ -31,12 +36,24 @@ import reactor.core.scheduler.Schedulers;
 /// follows no redirects, waits 5 seconds at most for the whole response, its body included, and reads at most
 /// [MetadataDocuments#MaxDocumentBytes] bytes.
 ///
+/// The host is resolved on a small pool of threads of its own, with a short queue, so that hosts whose name servers
+/// are slow or never answer can't hold the threads the rest of the identity provider, e.g. the database driver, blocks
+/// on: a lookup can't be interrupted, so the deadline of a fetch only gives up waiting for it, and a fetch that finds
+/// the pool and its queue full is refused at once, as unavailable.
+///
 /// The host is resolved to check its addresses before the request is sent, and again by the request, so a name server
 /// answering with a public address first and a private one next could still have it call its own network (see Gaps in
 /// the docs).
 final class MetadataDocumentClient implements HttpClient {
 
   private static final Duration timeout = Duration.ofSeconds(5);
+  private static final int lookupThreads = 4;
+  private static final int lookupQueue = 16;
+
+  /// Resolves a host to its addresses, blocking, as [InetAddress#getAllByName(String)]
+  interface Resolver {
+    InetAddress[] resolve(String host) throws UnknownHostException;
+  }
 
   private final java.net.http.HttpClient client = java.net.http.HttpClient.newBuilder()
       .connectTimeout(timeout)
@@ -47,6 +64,8 @@ final class MetadataDocumentClient implements HttpClient {
       .build();
   /// Whether `http` URLs of the loopback are fetched too, for tests only
   private final boolean loopback;
+  private final Resolver resolver;
+  private final ExecutorService lookups;
 
   MetadataDocumentClient() {
     this(false);
@@ -54,17 +73,37 @@ final class MetadataDocumentClient implements HttpClient {
 
   /// @param loopback whether `http` URLs of the loopback are fetched too, which only a test may want
   MetadataDocumentClient(boolean loopback) {
+    this(loopback, InetAddress::getAllByName, lookupThreads, lookupQueue);
+  }
+
+  /// @param resolver the resolver of the hosts, which a test may make slow
+  /// @param threads  the threads hosts are resolved on at the same time
+  /// @param queue    the lookups which may wait for a thread, beyond which a fetch is refused
+  MetadataDocumentClient(boolean loopback, Resolver resolver, int threads, int queue) {
     this.loopback = loopback;
+    this.resolver = resolver;
+    this.lookups = new ThreadPoolExecutor(
+        threads, threads, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(queue),
+        Thread.ofPlatform().daemon().name("metadata-document-lookup-", 0).factory(),
+        new ThreadPoolExecutor.AbortPolicy()
+    );
   }
 
   @Override
   public Mono<HttpResponse<byte[]>> exchange(HttpRequest<byte[]> message, Duration maxWait) {
     URI uri = message.uri();
     Duration wait = maxWait != null && maxWait.compareTo(timeout) < 0 ? maxWait : timeout;
-    // The host is resolved blocking, off the threads of the event loop. The response is read without blocking, and the
-    // deadline is of the whole response, so that a server sending its body slowly can't hold the request: the request
-    // is cancelled when it passes.
-    return Mono.fromCallable(() -> request(message)).subscribeOn(Schedulers.boundedElastic())
+    // The host is resolved blocking, on the threads of the lookups only. The response is read without blocking, and the
+    // deadline is of the whole response, the lookup included, so that neither a slow name server nor a server sending
+    // its body slowly can hold the request: the request is cancelled when it passes.
+    return Mono.fromFuture(() -> CompletableFuture.supplyAsync(() -> {
+          try {
+            return request(message);
+          } catch (ConnectException e) {
+            throw new CompletionException(e);
+          }
+        }, lookups))
+        .onErrorMap(RejectedExecutionException.class, _ -> refused(uri, "too many documents are being fetched"))
         .flatMap(request -> Mono.fromFuture(() -> client.sendAsync(request, info -> new LimitedBody(uri, info.headers().firstValueAsLong("Content-Length").orElse(-1)))))
         .timeout(wait, Mono.error(() -> refused(uri, "it didn't arrive within " + wait.toMillis() + " ms")))
         .map(MetadataDocumentClient::response);
@@ -78,7 +117,7 @@ final class MetadataDocumentClient implements HttpClient {
       throw refused(uri, "it is not an https URL");
     InetAddress[] addresses;
     try {
-      addresses = InetAddress.getAllByName(uri.getHost());
+      addresses = resolver.resolve(uri.getHost());
     } catch (UnknownHostException e) {
       throw refused(uri, "its host is unknown");
     }
