@@ -27,6 +27,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -48,8 +49,9 @@ import java.util.regex.Pattern;
 ///
 /// A client authenticates to the token endpoint with the method it is registered with: with its secret by HTTP Basic,
 /// `client_secret_basic`, or with a JWT signed with its private key, `private_key_jwt`, whose public keys it registers
-/// instead of getting a secret. A client may have claims of its own, which go into the access tokens of its client
-/// credentials grant, e.g. the organisation behind it.
+/// instead of getting a secret. A public client, `none`, such as a native app or an MCP client, which can't keep a
+/// secret, has neither, and only signs users in, by the authorization code grant with PKCE. A client may have claims of
+/// its own, which go into the access tokens of its client credentials grant, e.g. the organisation behind it.
 ///
 /// Every registration request is an entity of its own, which records who requested what, and whether the client id
 /// was taken. Only accepted requests create a client.
@@ -77,18 +79,22 @@ public interface Clients {
   String ClientSecretBasic = "client_secret_basic";
   /// The client authenticates with a JWT signed with its private key, RFC 7523 section 2.2
   String PrivateKeyJwt = "private_key_jwt";
-  List<String> tokenEndpointAuthMethods = List.of(ClientSecretBasic, PrivateKeyJwt);
+  /// The client is public: it has no credentials, and names itself by `client_id` in the form, RFC 6749 section 2.1 and
+  /// RFC 7591 section 2. It may only use the authorization code grant, with PKCE, as a token of its own would be anyone's
+  /// who knows its client id.
+  String None = "none";
+  List<String> tokenEndpointAuthMethods = List.of(ClientSecretBasic, PrivateKeyJwt, None);
 
   /// @param subject      the `sub` of the client's tokens, or null for its client id
   /// @param secretHash   the hash of the client's secret. The secret itself is never seen by the state machine.
   /// @param registeredBy the client id of the client which registered the client
   /// @param grantTypes   the grant types the client may use. Clients registered before there was a choice have the
   ///                     client credentials grant.
-  /// @param redirectUris the URIs users may be redirected to with an authorization code, compared exactly
-  /// @param tokenEndpointAuthMethod how the client authenticates, [#ClientSecretBasic] or [#PrivateKeyJwt]. Clients
-  ///                                registered before there was a choice have a secret.
+  /// @param redirectUris the URIs users may be redirected to with an authorization code, see [#redirectsTo(String)]
+  /// @param tokenEndpointAuthMethod how the client authenticates, [#ClientSecretBasic], [#PrivateKeyJwt] or, for a public
+  ///                                client, [#None]. Clients registered before there was a choice have a secret.
   /// @param jwks         the JWK set of the public keys of a client of [#PrivateKeyJwt], or null for a client with a
-  ///                     secret, which has a secret hash instead
+  ///                     secret, which has a secret hash instead, or a public client, which has neither
   /// @param claims       the claims of the client, which go into the access tokens of its client credentials grant
   /// @param dpopBoundAccessTokens whether the client always gets access tokens bound to its key by DPoP, RFC 9449
   ///                              section 5.2, so that its token requests without a DPoP proof are refused
@@ -150,6 +156,18 @@ public interface Clients {
     /// Whether the target is the client, named by its resource or its client id
     boolean isNamedBy(String target) {
       return target.equals(clientId) || target.equals(resource);
+    }
+
+    /// Whether the client is public, of [#None], with no credentials
+    boolean isPublic() {
+      return tokenEndpointAuthMethod.equals(None);
+    }
+
+    /// Whether users may be redirected to the URI: one of the redirect URIs of the client, compared exactly, or, for a
+    /// public client, a native app, one of its `http` redirect URIs of a loopback IP literal with another port, RFC 8252
+    /// section 7.3
+    boolean redirectsTo(String redirectUri) {
+      return redirectUris.contains(redirectUri) || isPublic() && redirectUris.stream().anyMatch(registered -> isLoopbackMatch(registered, redirectUri));
     }
 
   }
@@ -320,6 +338,26 @@ public interface Clients {
         || "http".equals(uri.getScheme()) && List.of("localhost", "127.0.0.1", "[::1]").contains(uri.getHost());
   }
 
+  /// The loopback IP literals of an `http` redirect URI whose port may vary, RFC 8252 section 7.3. Not `localhost`,
+  /// which may resolve to another address, section 8.3.
+  List<String> loopbackHosts = List.of("127.0.0.1", "[::1]");
+
+  /// Whether the redirect URI of an authorization request is the registered one with another port, or none: an `http`
+  /// URI of a loopback IP literal, with the same host, path and query, as a native app listens on a port the operating
+  /// system gives it when it starts, RFC 8252 section 7.3 and OAuth 2.1
+  private static boolean isLoopbackMatch(String registered, String requested) {
+    if (!isValidRedirectUri(requested))
+      return false;
+    URI a = URI.create(registered);
+    URI b = URI.create(requested);
+    return "http".equals(a.getScheme())
+        && "http".equals(b.getScheme())
+        && loopbackHosts.contains(a.getHost())
+        && a.getHost().equals(b.getHost())
+        && Objects.equals(a.getRawPath(), b.getRawPath())
+        && Objects.equals(a.getRawQuery(), b.getRawQuery());
+  }
+
   /// The grant types, redirect URIs and token exchange targets of a registration: the authorization code grant requires
   /// redirect URIs, and redirect URIs are only for the authorization code grant, as targets are for the token exchange
   /// grant, which requires them
@@ -340,6 +378,22 @@ public interface Clients {
       return "token_exchange_targets are required for the " + TokenExchange + " grant";
     if (!grantTypes.contains(TokenExchange) && !tokenExchangeTargets.isEmpty())
       return "token_exchange_targets are only for the " + TokenExchange + " grant";
+    return null;
+  }
+
+  /// The grant types, scopes and claims of a public client, of [#None]: the authorization code grant alone, as a token
+  /// of the client credentials grant, or a token exchanged, would be anyone's who knows its client id, and neither
+  /// scopes nor claims, as its tokens can't tell the client apart from anyone using its client id, and have the scopes
+  /// the sign-in of the user grants only
+  ///
+  /// @return why they are invalid, or null if they are valid
+  static String invalidPublicClient(List<String> grantTypes, List<String> scopes, Map<String, Object> claims) {
+    if (!grantTypes.equals(List.of(AuthorizationCode)))
+      return "grant_types of a client of the token_endpoint_auth_method none must be " + AuthorizationCode + " alone";
+    if (!scopes.isEmpty())
+      return "scope is not for a client of the token_endpoint_auth_method none, whose tokens have the scopes the sign-in of the user grants";
+    if (!claims.isEmpty())
+      return "claims are not for a client of the token_endpoint_auth_method none, whose tokens can't tell it apart from anyone using its client id";
     return null;
   }
 

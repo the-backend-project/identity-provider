@@ -44,6 +44,9 @@ import java.util.function.Function;
 /// the access token. The claims of the user a token was issued for are read from its token request by the UserInfo
 /// endpoint.
 ///
+/// A public client, which has no credentials, names itself by its client id, and may only redeem codes, of
+/// authorization requests with PKCE.
+///
 /// A token request with a DPoP proof, RFC 9449, gets an access token bound to the key of the proof, whichever grant and
 /// client authentication it has. The proof is claimed, so that it is used once, before the tokens are issued.
 ///
@@ -76,7 +79,7 @@ public interface Tokens {
   record DPoPProof(String jkt, String jti) {}
 
   /// A token request of a client which is yet to be authenticated, with the hash of its secret or with a client
-  /// assertion, of which one is null
+  /// assertion, of which one is null, or with neither as a public client
   ///
   /// @param scope    the requested scope, or null for all the scopes of the client
   /// @param proof    the DPoP proof of the request, or null for a bearer token
@@ -108,11 +111,11 @@ public interface Tokens {
   ///                    but that it failed, so that it doesn't tell which client ids exist, nor how they authenticate
   /// @param reason      what was wrong, for the event log only, or null if the description tells it
   /// @param assertion   whether the client authenticated with a client assertion, rather than by the Authorization
-  ///                    header, which decides the status of a failed client authentication
+  ///                    header or as a public client, which decides the status of a failed client authentication
   record Refusal(String clientId, String error, String description, String reason, boolean assertion) {}
 
   /// A token request with an authorization code of a client which is yet to be authenticated, with the hash of its
-  /// secret or with a client assertion, of which one is null
+  /// secret or with a client assertion, of which one is null, or with neither as a public client
   ///
   /// @param codeHash      the hash of the code
   /// @param codeChallenge the S256 PKCE challenge of the code verifier, or null if the request had none
@@ -144,7 +147,7 @@ public interface Tokens {
   }
 
   /// A token exchange of RFC 8693 of a client which is yet to be authenticated, with the hash of its secret or with a
-  /// client assertion, of which one is null
+  /// client assertion, of which one is null, or with neither as a public client
   ///
   /// @param subjectToken        the subject token, or null if it is invalid
   /// @param invalidSubjectToken why the subject token is invalid, for the event log only, or null if it is valid
@@ -288,6 +291,13 @@ public interface Tokens {
       DataType.unknown(),
       DataType.none()
   );
+  /// The code a client redeems was issued to it. Never stored, as it chooses the transition of the outcome.
+  EventType<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> CodeRedemptionMatched = EventType.of(
+      "Code redemption matched",
+      UUID.fromString("4011a156-9d33-4da6-ac55-28c0d85efde5"),
+      DataType.unknown(),
+      DataType.none()
+  );
   EventType<UserTokens, UserTokens> UserTokensIssued = EventType.of(
       "User tokens issued",
       UUID.fromString("8702fa9a-a8d9-4d71-8c1d-d8cc0c6b86ae"),
@@ -391,9 +401,9 @@ public interface Tokens {
                     refuse(),
                     d -> proofRequired(d.t1().t1().clientId(), d.t1().t1().assertion())
                 )
-                // The client is authenticated before the code is redeemed, so a client can't use up the codes
-                // of others without its secret or private key
-                // and so are its credentials, the assertion first, so that a credential used again doesn't use up the code
+                // The client is authenticated, and its credentials are claimed, the assertion first, before the code
+                // is redeemed, so that a credential used again doesn't use up the code. redeem then checks that the
+                // code is the client's before using it up.
                 .when(d -> d.t1().t1().assertion() != null).then(
                     claimAssertion(CodeRedemptionAsserted, States.UserTokensIssued, d -> d.t1().clientId(), d -> d.t1().assertion(), d -> d.t1().proof(), codeRedemptionProven(lifetime), redeem(lifetime)),
                     Tuple3::t1
@@ -718,14 +728,21 @@ public interface Tokens {
   }
 
   /// Why the client isn't authenticated by the credentials of its method, the secret of its secret hash or the client
-  /// assertion signed with one of its keys, or null if it is
+  /// assertion signed with one of its keys, or none for a public client, or null if it is
   ///
   /// @param client the client looked up, which is rejected if it is unknown
+  /// @param secretHash the hash of the secret of the request, or null if it has none
+  /// @param assertion  the client assertion of the request, or null if it has none. A request with neither is one of a
+  ///                   public client, which names itself by `client_id` only.
   private static String authenticationFailure(ProcessResult<Registration> client, String secretHash, ClientAssertion assertion) {
     // isRejected() marks a rejected read as handled
     if (client.isRejected() || !client.isAccepted())
       return "The client is unknown";
     Registration registration = registration(client);
+    if (registration.isPublic())
+      return secretHash != null || assertion != null ? "The client is a public client, which has no credentials" : null;
+    if (secretHash == null && assertion == null)
+      return "The client authenticates with " + registration.tokenEndpointAuthMethod() + ", not as a public client";
     if (registration.tokenEndpointAuthMethod().equals(Clients.PrivateKeyJwt)) {
       if (assertion == null)
         return "The client authenticates with private_key_jwt, not with a secret";
@@ -749,19 +766,36 @@ public interface Tokens {
     return new Refusal(clientId, "invalid_client", "Client authentication failed", reason, assertion != null);
   }
 
-  /// Redeems the code of an authenticated client. The code is used up by the attempt, so a code which is refused, e.g.
-  /// for a wrong code verifier, can't be tried again. Every refusal is the `invalid_grant` of RFC 6749 section 5.2.
+  /// Looks up the code of an authenticated client, and redeems it if it was issued to the client. A code issued to
+  /// another client is refused without being used up, as a public client has no credentials which would keep anyone
+  /// who names it from using up the codes of others. Every refusal is the `invalid_grant` of RFC 6749 section 5.2.
   private static TransitionModel<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> redeem(Duration lifetime) {
     return onEvent(CodeRedemptionAuthenticated).to(States.UserTokensIssued)
+        .assembleInput()
+        .trigger(Authorizations.CodeLookedUp).on(Authorizations.Authorization).identifiedBy(d -> idEvent(Authorizations.CodeClaimed, d.t1().codeHash()))
+        // isRejected() marks a rejected lookup, of a code which is unknown or used, as handled
+        .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
+            refuse(),
+            d -> invalidGrant(d.t1().t1(), "The authorization code is invalid or used")
+        )
+        // Told as a code which is invalid or used, so that no one can tell a live code from a dead one by naming a
+        // public client, which a code of another client wouldn't use up
+        .when(d -> !d.t2().accepted().event().getUnmarshalledData().clientId().equals(d.t1().t1().clientId())).then(
+            refuse(),
+            d -> new Refusal(d.t1().t1().clientId(), "invalid_grant", "The authorization code is invalid or used", "The authorization code was issued to another client", d.t1().t1().assertion() != null)
+        )
+        .otherwise(redeemMatched(lifetime), Tuple2::t1);
+  }
+
+  /// Redeems the code issued to the client. The code is used up by the attempt, so a code which is refused, e.g. for a
+  /// wrong code verifier, can't be tried again.
+  private static TransitionModel<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> redeemMatched(Duration lifetime) {
+    return onEvent(CodeRedemptionMatched).to(States.UserTokensIssued)
         .assembleInput()
         .trigger(Authorizations.CodeRedeemed).with(d -> new Redemption(d.t2().toString(), d.t1().clientId())).on(Authorizations.Authorization).identifiedBy(d -> idEvent(Authorizations.CodeClaimed, d.t1().codeHash()))
         .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
             refuse(),
             d -> invalidGrant(d.t1().t1(), "The authorization code is invalid or used")
-        )
-        .when(d -> !granted(d.t2()).request().clientId().equals(d.t1().t1().clientId())).then(
-            refuse(),
-            d -> invalidGrant(d.t1().t1(), "The authorization code was issued to another client")
         )
         .when(d -> !granted(d.t2()).request().redirectUri().equals(d.t1().t1().redirectUri())).then(
             refuse(),
@@ -857,8 +891,9 @@ public interface Tokens {
   }
 
   /// The status code of the error response of a refusal: 401 for a failed client authentication by the Authorization
-  /// header, and 400 otherwise, also for one by a client assertion, as a 401 must have a challenge, RFC 9110 section
-  /// 15.5.2, and there is none of client assertions
+  /// header, or of a request without credentials, such as a public client's, with the challenge of HTTP Basic, which
+  /// RFC 6749 section 5.2 allows to tell which scheme a client authenticates with, and 400 otherwise, also for one by a
+  /// client assertion, as a 401 must have a challenge, RFC 9110 section 15.5.2, and there is none of client assertions
   static int status(Refusal refusal) {
     return refusal.error().equals("invalid_client") && !refusal.assertion() ? 401 : 400;
   }

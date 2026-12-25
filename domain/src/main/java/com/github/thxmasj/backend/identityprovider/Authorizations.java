@@ -40,6 +40,8 @@ import java.util.UUID;
 /// the user it signed in on to the authorization. The code issued to the client is generated
 /// for the request, and only its hash enters the event log, as an id of the authorization, so the token endpoint finds
 /// the authorization by it. The code itself is only in the redirect to the client, which the event log masks.
+///
+/// A public client, which has no secret, must send a PKCE challenge, which binds the code to the request it made.
 public interface Authorizations {
 
   /// How long an authorization code is valid, RFC 6749 section 4.1.2
@@ -175,6 +177,14 @@ public interface Authorizations {
       DataType.none(),
       DataType.json(Started.class)
   );
+  /// The request a code was issued for, looked up by a token request before it redeems the code, so that a client can't
+  /// use up the code of another
+  EventType.NotStored<Void, Started> CodeLookedUp = EventType.notStored(
+      "Code looked up",
+      UUID.fromString("6a7aaeea-46a9-4bc6-a78c-402ef8b92047"),
+      DataType.none(),
+      DataType.json(Started.class)
+  );
   EventType<Redemption, Granted> CodeRedeemed = EventType.of(
       "Code redeemed",
       UUID.fromString("f1566478-42a9-4a09-8f10-3e4319826bad"),
@@ -202,7 +212,7 @@ public interface Authorizations {
                     refuse(),
                     d -> new Refusal(d.t1().t1().clientId(), "invalid_request", "The client is unknown", null, null)
                 )
-                .when(d -> !registration(d.t2()).redirectUris().contains(d.t1().t1().redirectUri())).then(
+                .when(d -> !registration(d.t2()).redirectsTo(d.t1().t1().redirectUri())).then(
                     refuse(),
                     d -> new Refusal(d.t1().t1().clientId(), "invalid_request", "The redirect URI is not registered for the client", null, null)
                 )
@@ -213,6 +223,12 @@ public interface Authorizations {
                 .when(d -> !registration(d.t2()).grantTypes().contains(Clients.AuthorizationCode)).then(
                     returnError(),
                     d -> refusal(d.t1().t1(), "unauthorized_client", "The client may not use the authorization code grant")
+                )
+                // A public client has no secret to prove that it is the client the code was issued to, so the code is
+                // bound to the client's request by PKCE, RFC 9700 section 2.1.1
+                .when(d -> registration(d.t2()).isPublic() && d.t1().t1().codeChallenge() == null).then(
+                    returnError(),
+                    d -> refusal(d.t1().t1(), "invalid_request", "A public client must send code_challenge, with code_challenge_method S256")
                 )
                 // A request which names no resource is for the default resource of the client, if it has one
                 .when(d -> d.t1().t1().resource() == null && registration(d.t2()).defaultResource() != null).then(forDefaultResource(), d -> tuple(withResource(d.t1().t1(), registration(d.t2()).defaultResource()), d.t1().t2()))
@@ -234,6 +250,7 @@ public interface Authorizations {
         ),
         // A code can be redeemed once, whether or not the token request redeeming it succeeds
         States.CodeIssued, List.of(
+            onEvent(CodeLookedUp).toSelf().assemble((_, log) -> log.one(AuthorizationStarted)).output(d -> d),
             onEvent(CodeRedeemed).to(States.Redeemed)
                 .assemble((_, log) -> new Granted(log.one(AuthorizationStarted), log.one(UserAuthenticated)))
                 .output(d -> d)
