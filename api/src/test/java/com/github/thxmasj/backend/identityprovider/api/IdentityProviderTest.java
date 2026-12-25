@@ -2347,6 +2347,19 @@ public class IdentityProviderTest {
   }
 
   @Test
+  public void whenPublicClientRedeemsCodeOfAnotherClientThenItIsRefusedAndTheCodeIsNotUsedUp() throws Exception {
+    registerPublicClient("thief-app", List.of(appRedirectUri.toString()));
+    String secret = registerWebApp("victim-app");
+    String verifier = "victim-verifier-" + "v".repeat(40);
+    String code = signIn("victim-app", "openid", verifier);
+
+    assertInvalidGrant(publicToken(publicRedeemForm("thief-app", code, appRedirectUri.toString(), verifier)));
+    assertThat(eventLog()).contains("The authorization code was issued to another client");
+    // The code is still the victim's to redeem
+    assertThat(redeem("victim-app", secret, code, verifier).statusCode()).isEqualTo(200);
+  }
+
+  @Test
   public void whenPublicClientRegistrationIsInvalidThenBadRequest() throws Exception {
     String redirect = "\"redirect_uris\":[\"http://127.0.0.1/callback\"]";
     for (String invalid : List.of(
@@ -2362,7 +2375,7 @@ public class IdentityProviderTest {
   }
 
   @Test
-  public void whenRedirectUriIsLoopbackThenAnyPortMatchesAndOtherwiseItIsComparedExactly() throws Exception {
+  public void whenPublicClientRedirectUriIsLoopbackThenAnyPortMatchesAndOtherwiseItIsComparedExactly() throws Exception {
     registerPublicClient("loopback-app", List.of("http://127.0.0.1/callback", "http://[::1]:8080/callback", "http://localhost:3000/callback"));
     String verifier = "loopback-verifier-" + "w".repeat(40);
 
@@ -2380,6 +2393,14 @@ public class IdentityProviderTest {
       assertThat(landing.location()).as(redirectUri).isNull();
       assertThat(landing.page().statusCode()).as(redirectUri).isEqualTo(400);
     }
+
+    // The loopback URIs of a confidential client are compared exactly, port included
+    var body = Map.of("client_id", "loopback-web-app", "grant_types", List.of("authorization_code"), "redirect_uris", List.of("http://127.0.0.1:8080/callback"));
+    HttpResponse<String> response = post("/clients", Map.of("Content-Type", "application/json", "Authorization", "Bearer " + adminToken), DataType.objectMapper.writeValueAsString(body));
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(201);
+    Landing landing = browse(authorizeUri("loopback-web-app", "http://127.0.0.1:9999/callback", "openid", "s", verifier));
+    assertThat(landing.location()).isNull();
+    assertThat(landing.page().statusCode()).isEqualTo(400);
   }
 
   /// Registers a web app which signs users in at the redirect URI, and returns its secret

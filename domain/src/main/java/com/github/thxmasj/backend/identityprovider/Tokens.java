@@ -291,6 +291,13 @@ public interface Tokens {
       DataType.unknown(),
       DataType.none()
   );
+  /// The code a client redeems was issued to it. Never stored, as it chooses the transition of the outcome.
+  EventType<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> CodeRedemptionMatched = EventType.of(
+      "Code redemption matched",
+      UUID.fromString("4011a156-9d33-4da6-ac55-28c0d85efde5"),
+      DataType.unknown(),
+      DataType.none()
+  );
   EventType<UserTokens, UserTokens> UserTokensIssued = EventType.of(
       "User tokens issued",
       UUID.fromString("8702fa9a-a8d9-4d71-8c1d-d8cc0c6b86ae"),
@@ -394,9 +401,9 @@ public interface Tokens {
                     refuse(),
                     d -> proofRequired(d.t1().t1().clientId(), d.t1().t1().assertion())
                 )
-                // The client is authenticated before the code is redeemed, so a client can't use up the codes
-                // of others without its secret or private key
-                // and so are its credentials, the assertion first, so that a credential used again doesn't use up the code
+                // The client is authenticated, and its credentials are claimed, the assertion first, before the code
+                // is redeemed, so that a credential used again doesn't use up the code. redeem then checks that the
+                // code is the client's before using it up.
                 .when(d -> d.t1().t1().assertion() != null).then(
                     claimAssertion(CodeRedemptionAsserted, States.UserTokensIssued, d -> d.t1().clientId(), d -> d.t1().assertion(), d -> d.t1().proof(), codeRedemptionProven(lifetime), redeem(lifetime)),
                     Tuple3::t1
@@ -759,19 +766,34 @@ public interface Tokens {
     return new Refusal(clientId, "invalid_client", "Client authentication failed", reason, assertion != null);
   }
 
-  /// Redeems the code of an authenticated client. The code is used up by the attempt, so a code which is refused, e.g.
-  /// for a wrong code verifier, can't be tried again. Every refusal is the `invalid_grant` of RFC 6749 section 5.2.
+  /// Looks up the code of an authenticated client, and redeems it if it was issued to the client. A code issued to
+  /// another client is refused without being used up, as a public client has no credentials which would keep anyone
+  /// who names it from using up the codes of others. Every refusal is the `invalid_grant` of RFC 6749 section 5.2.
   private static TransitionModel<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> redeem(Duration lifetime) {
     return onEvent(CodeRedemptionAuthenticated).to(States.UserTokensIssued)
+        .assembleInput()
+        .trigger(Authorizations.CodeLookedUp).on(Authorizations.Authorization).identifiedBy(d -> idEvent(Authorizations.CodeClaimed, d.t1().codeHash()))
+        // isRejected() marks a rejected lookup, of a code which is unknown or used, as handled
+        .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
+            refuse(),
+            d -> invalidGrant(d.t1().t1(), "The authorization code is invalid or used")
+        )
+        .when(d -> !d.t2().accepted().event().getUnmarshalledData().clientId().equals(d.t1().t1().clientId())).then(
+            refuse(),
+            d -> invalidGrant(d.t1().t1(), "The authorization code was issued to another client")
+        )
+        .otherwise(redeemMatched(lifetime), Tuple2::t1);
+  }
+
+  /// Redeems the code issued to the client. The code is used up by the attempt, so a code which is refused, e.g. for a
+  /// wrong code verifier, can't be tried again.
+  private static TransitionModel<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> redeemMatched(Duration lifetime) {
+    return onEvent(CodeRedemptionMatched).to(States.UserTokensIssued)
         .assembleInput()
         .trigger(Authorizations.CodeRedeemed).with(d -> new Redemption(d.t2().toString(), d.t1().clientId())).on(Authorizations.Authorization).identifiedBy(d -> idEvent(Authorizations.CodeClaimed, d.t1().codeHash()))
         .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
             refuse(),
             d -> invalidGrant(d.t1().t1(), "The authorization code is invalid or used")
-        )
-        .when(d -> !granted(d.t2()).request().clientId().equals(d.t1().t1().clientId())).then(
-            refuse(),
-            d -> invalidGrant(d.t1().t1(), "The authorization code was issued to another client")
         )
         .when(d -> !granted(d.t2()).request().redirectUri().equals(d.t1().t1().redirectUri())).then(
             refuse(),

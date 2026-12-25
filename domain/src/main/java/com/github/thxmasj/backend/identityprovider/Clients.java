@@ -163,10 +163,11 @@ public interface Clients {
       return tokenEndpointAuthMethod.equals(None);
     }
 
-    /// Whether users may be redirected to the URI: one of the redirect URIs of the client, compared exactly, or one of
-    /// its `http` redirect URIs of a loopback IP literal with another port, RFC 8252 section 7.3
+    /// Whether users may be redirected to the URI: one of the redirect URIs of the client, compared exactly, or, for a
+    /// public client, a native app, one of its `http` redirect URIs of a loopback IP literal with another port, RFC 8252
+    /// section 7.3
     boolean redirectsTo(String redirectUri) {
-      return redirectUris.contains(redirectUri) || redirectUris.stream().anyMatch(registered -> isLoopbackMatch(registered, redirectUri));
+      return redirectUris.contains(redirectUri) || isPublic() && redirectUris.stream().anyMatch(registered -> isLoopbackMatch(registered, redirectUri));
     }
 
   }

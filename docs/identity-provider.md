@@ -85,10 +85,12 @@ before it is refused, while that of an unknown client or of a client of a secret
 
 A client of the `authorization_code` grant needs `redirect_uris`, the URIs the users are redirected back to it at.
 They are absolute `https` URIs without a fragment, or `http` URIs of `localhost`, `127.0.0.1` or `[::1]` for
-development, of at most 2000 characters, and an authorization request must give one of them exactly. An `http` URI of
-`127.0.0.1` or `[::1]` matches with any port, or none, as a native app listens on a port the operating system gives it
-when it starts ([RFC 8252 section 7.3](https://www.rfc-editor.org/rfc/rfc8252#section-7.3)): its host, path and query
-must still be the same. `localhost` is compared exactly, as RFC 8252 advises against it. A client may only
+development, of at most 2000 characters, and an authorization request must give one of them exactly. For a
+[public client](#public-clients), an `http` URI of `127.0.0.1` or `[::1]` matches with any port, or none, as a native
+app listens on a port the operating system gives it when it starts
+([RFC 8252 section 7.3](https://www.rfc-editor.org/rfc/rfc8252#section-7.3)): its host, path and query must still be
+the same. `localhost` is compared exactly, as RFC 8252 advises against it, and so are the loopback URIs of confidential
+clients. A client may only
 use its grant types, and is otherwise refused with `unauthorized_client`:
 
 ```json
@@ -141,8 +143,8 @@ authenticate with `client_secret_basic` only. See also [Gaps](#gaps).
 
 ### Public clients
 
-A client that can't keep a secret, such as a desktop or command-line app, a single-page app, or an MCP client such as
-an agent in an editor, is a public client: it is registered with `"token_endpoint_auth_method": "none"`, and signs
+A client that can't keep a secret, such as a desktop or command-line app, or an MCP client such as an agent in an
+editor, is a public client: it is registered with `"token_endpoint_auth_method": "none"`, and signs
 users in with the authorization code grant and PKCE, as the
 [MCP authorization spec](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization) has it do. It
 gets no secret and registers no keys:
@@ -613,7 +615,8 @@ the web app as a confidential client, or with a native app or MCP client as a pu
 4. The web app redeems the code at `POST /token` with `grant_type=authorization_code`, authenticated with HTTP Basic or
    a client assertion as for the client credentials grant, or a public client with its `client_id` alone. A code is valid for 60 seconds, for the client and redirect
    URI it was issued for, and can be redeemed once: any attempt to redeem it uses it up, also one refused for a wrong
-   code verifier. A client with a wrong secret or client assertion is refused before the code is redeemed. Refused codes
+   code verifier. A client with a wrong secret or client assertion is refused before the code is redeemed, and so is a
+   code issued to another client, so that no client, public ones included, can use up the codes of others. Refused codes
    are `invalid_grant`.
 5. The token response has an access token and an ID token. The web app verifies the ID token with the keys of
    `jwks_uri`, and can call `GET /userinfo` with the access token.
@@ -949,7 +952,8 @@ and a stub upstream provider.
   [Client ID Metadata Documents](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/), which
   the MCP authorization spec prefers, nor open dynamic client registration (RFC 7591) are supported yet. Their redirect
   URIs are `https` or loopback URIs: private-use URI schemes, e.g. `com.example.app:/callback`, which mobile apps use
-  (RFC 8252 section 7.1), are not supported.
+  (RFC 8252 section 7.1), are not supported. Nor are single-page apps, as the endpoints send no CORS headers, so a
+  browser keeps a page of another origin from reading the token response.
 - The claims of a user are only those the upstream provider gave when the user signed in. The `sub` is made from the
   upstream provider's, so the users get new subjects if the upstream provider is changed, or its id.
 - Accounts can't be linked: a person who signs in with two upstream providers is two users, with two subjects, even

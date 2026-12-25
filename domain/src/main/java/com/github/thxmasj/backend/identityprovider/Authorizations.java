@@ -177,6 +177,14 @@ public interface Authorizations {
       DataType.none(),
       DataType.json(Started.class)
   );
+  /// The request a code was issued for, looked up by a token request before it redeems the code, so that a client can't
+  /// use up the code of another
+  EventType.NotStored<Void, Started> CodeLookedUp = EventType.notStored(
+      "Code looked up",
+      UUID.fromString("6a7aaeea-46a9-4bc6-a78c-402ef8b92047"),
+      DataType.none(),
+      DataType.json(Started.class)
+  );
   EventType<Redemption, Granted> CodeRedeemed = EventType.of(
       "Code redeemed",
       UUID.fromString("f1566478-42a9-4a09-8f10-3e4319826bad"),
@@ -242,6 +250,7 @@ public interface Authorizations {
         ),
         // A code can be redeemed once, whether or not the token request redeeming it succeeds
         States.CodeIssued, List.of(
+            onEvent(CodeLookedUp).toSelf().assemble((_, log) -> log.one(AuthorizationStarted)).output(d -> d),
             onEvent(CodeRedeemed).to(States.Redeemed)
                 .assemble((_, log) -> new Granted(log.one(AuthorizationStarted), log.one(UserAuthenticated)))
                 .output(d -> d)
