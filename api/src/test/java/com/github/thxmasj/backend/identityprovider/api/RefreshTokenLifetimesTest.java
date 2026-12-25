@@ -40,8 +40,10 @@ import org.junit.jupiter.api.Test;
 import tools.jackson.databind.JsonNode;
 
 /// Runs the identity provider against the test database with refresh tokens of short lifetimes, so that they expire
-/// while the tests wait: those of a sign-in may be used for 3 seconds, and each one for 2 seconds after it was issued.
-/// Times are compared in whole seconds, so the tests wait long enough for that not to matter.
+/// while the tests wait: those of a sign-in may be used for 6 seconds, and each one for 2 seconds after it was issued.
+/// Times are compared in whole seconds, a refresh token being expired a whole second after its limit, so a wait of 3.1
+/// seconds ends 3 or 4 whole seconds after a refresh token was issued: past its idle timeout, and still 2 seconds within
+/// the lifetime of its sign-in, which is checked first, so that each test sees the expiry it is about.
 @Tag("database")
 public class RefreshTokenLifetimesTest {
 
@@ -49,7 +51,7 @@ public class RefreshTokenLifetimesTest {
   private static final String adminId = "admin";
   private static final String adminSecret = "the-secret-of-the-bootstrap-client";
   private static final String verifier = "a-verifier-of-at-least-43-characters-for-pkce-s256";
-  private static final Tokens.Lifetimes lifetimes = new Tokens.Lifetimes(Duration.ofMinutes(5), Duration.ofSeconds(3), Duration.ofSeconds(2));
+  private static final Tokens.Lifetimes lifetimes = new Tokens.Lifetimes(Duration.ofMinutes(5), Duration.ofSeconds(6), Duration.ofSeconds(2));
   private static final String schema = UUID.randomUUID().toString();
   private static URI issuer;
   private static UpstreamStub upstream;
@@ -108,8 +110,8 @@ public class RefreshTokenLifetimesTest {
     Thread.sleep(1_100);
     HttpResponse<String> response = refresh("lifetime-app", secret, refreshToken);
     assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
-    // Within the idle timeout each time, until the lifetime of the sign-in has passed
-    for (int attempt = 0; attempt < 6 && response.statusCode() == 200; attempt++) {
+    // Within the idle timeout each time, until the lifetime of the sign-in has passed, which takes 7 whole seconds
+    for (int attempt = 0; attempt < 10 && response.statusCode() == 200; attempt++) {
       Thread.sleep(1_100);
       response = refresh("lifetime-app", secret, json(response).get("refresh_token").asString());
     }
