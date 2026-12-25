@@ -13,7 +13,8 @@ with, and the services verify the tokens with the identity provider's public key
 It is also an [OpenID Connect](https://openid.net/specs/openid-connect-core-1_0.html) provider for the
 [authorization code flow](https://www.rfc-editor.org/rfc/rfc6749#section-4.1), so web apps can sign users in with it,
 and so can public clients that can't keep a secret, such as native apps and MCP clients (see
-[Signing users in](#signing-users-in) and [Public clients](#public-clients)). Users sign in with an upstream OpenID Connect provider, e.g. Microsoft
+[Signing users in](#signing-users-in) and [Public clients](#public-clients)), which keep the users signed in with
+[refresh tokens](#refresh-tokens). Users sign in with an upstream OpenID Connect provider, e.g. Microsoft
 Entra ID, or choose one of several, e.g. Microsoft or Google, so they keep their single sign-on and no passwords are
 kept here.
 
@@ -26,8 +27,8 @@ fully audited, and its behaviour can be read as diagrams:
   selection of log lines (see [Model](#model)). Requests that identify no client, e.g. without credentials, are
   answered at once and not stored, as anyone can send them (see [Credentials](#credentials)).
 - Each situation an operator needs to see has an event type of its own, with a [severity](https://the-backend-project.github.io/backend/monitoring/#severity),
-  e.g. `Token refused`, `Client assertion reused` and `DPoP proof reused`, so the monitoring alerts on event types rather than parsing logs.
-- The event log never holds a secret, a code, a token, a client assertion or a DPoP proof, only their hashes or the claims of what
+  e.g. `Token refused`, `Client assertion reused`, `DPoP proof reused`, `Refresh token reused` and `Code reused`, so the monitoring alerts on event types rather than parsing logs.
+- The event log never holds a secret, a code, a token, a refresh token, a client assertion or a DPoP proof, only their hashes or the claims of what
   was issued (see [Credentials](#credentials)).
 - The transitions of each entity are the code that runs, and the [state diagrams](#model) are generated from them, so
   the flows of registering clients, issuing tokens and signing users in can be reviewed as diagrams that can't drift
@@ -44,13 +45,13 @@ and the main class. `backoffice` holds the backoffice.
 A client is registered with `POST /clients` (see [Endpoints](#endpoints)), or imported from the configuration (see
 [Imported clients](#imported-clients)). It has grant types, which say how it gets tokens, and a method of client
 authentication, which says how it proves who it is at the token endpoint. Each grant type works with each method of a
-confidential client, and a public client only signs users in:
+confidential client, and a public client only signs users in, and refreshes their tokens:
 
-| Method of client authentication | `client_credentials` grant | `authorization_code` grant | Token exchange grant |
-|---|:-:|:-:|:-:|
-| `client_secret_basic` | ✅ | ✅ | ✅ |
-| `private_key_jwt` | ✅ | ✅ | ✅ |
-| `none` | ❌ | ✅ | ❌ |
+| Method of client authentication | `client_credentials` grant | `authorization_code` grant | `refresh_token` grant | Token exchange grant |
+|---|:-:|:-:|:-:|:-:|
+| `client_secret_basic` | ✅ | ✅ | ✅ | ✅ |
+| `private_key_jwt` | ✅ | ✅ | ✅ | ✅ |
+| `none` | ❌ | ✅ | ✅ | ❌ |
 
 The grant types, `grant_types`, of which a client has one or more:
 
@@ -58,6 +59,9 @@ The grant types, `grant_types`, of which a client has one or more:
   [claims](#claims-of-a-client) of its client, to call other services with.
 - `authorization_code`: a web app signs users in with OpenID Connect, with PKCE if it likes, or a public client with
   PKCE, and gets an access token and an ID token of the user. Only if an upstream provider is configured. See [Signing users in](#signing-users-in).
+- `refresh_token`, beside `authorization_code` only: the code redemptions of the client get a refresh token too, with
+  which it gets new tokens for the user without sending the user through the sign-in again. See
+  [Refresh tokens](#refresh-tokens).
 - `urn:ietf:params:oauth:grant-type:token-exchange`: a service exchanges a token sent to it for a token for another
   service, one of its `token_exchange_targets`, on behalf of the subject of the token, e.g. an MCP server calling the
   application behind it for the user of the agent. See [Token exchange](#token-exchange).
@@ -137,7 +141,7 @@ a mistake unless a client registered through `POST /clients` has it. It also war
 before with another `resource` or `default_resource` than the configuration gives it, or none. The client is kept as
 it was registered, and its default resource is judged as it was registered too.
 
-Not supported are other grant types, e.g. `refresh_token`, which are refused with `unsupported_grant_type`, the method
+Not supported are other grant types, e.g. `password`, which are refused with `unsupported_grant_type`, the method
 `client_secret_post`, as a secret in the form is refused, and keys a client publishes at a `jwks_uri`. Imported clients
 authenticate with `client_secret_basic` only. See also [Gaps](#gaps).
 
@@ -153,8 +157,10 @@ gets no secret and registers no keys:
 {"client_id": "cli", "token_endpoint_auth_method": "none", "grant_types": ["authorization_code"], "redirect_uris": ["http://127.0.0.1/callback"]}
 ```
 
-- It has the `authorization_code` grant alone. A token of the `client_credentials` grant, or a token exchanged, would
-  be anyone's who knows its client id, so its registration is refused with 400 with any other grant type.
+- It has the `authorization_code` grant, and the `refresh_token` grant if it likes, e.g. an MCP client, which would
+  otherwise send the user through the sign-in whenever its access token expires (see [Refresh tokens](#refresh-tokens)).
+  A token of the `client_credentials` grant, or a token exchanged, would be anyone's who knows its client id, so its
+  registration is refused with 400 with any other grant type.
 - It has no `scope` and no `claims`, which are refused, as its tokens can't tell the client apart from anyone using its
   client id: its access tokens have the scopes the sign-in of the user grants, as those of any web app do. It may have
   a `default_resource`, e.g. the MCP server it signs in for, and `dpop_bound_access_tokens`.
@@ -163,7 +169,10 @@ gets no secret and registers no keys:
 - It names itself at the token endpoint by `client_id` in the form, with no `Authorization` header, no
   `client_secret` and no client assertion. A confidential client that does so, or a public client that sends
   credentials, is refused with 401 `invalid_client`, as any failed client authentication, before the code is
-  redeemed. A public client asking for another grant than `authorization_code` gets `unauthorized_client`.
+  redeemed. A public client asking for another grant than its own gets `unauthorized_client`.
+- Its refresh tokens are rotated at each use, as those of any client, and bound to the key of its DPoP proof if it
+  redeemed the code with one, as OAuth 2.1 requires one or the other of a public client (see
+  [Refresh tokens](#refresh-tokens)).
 
 ```http
 POST /token HTTP/1.1
@@ -182,8 +191,8 @@ dynamic client registration would fit better (see [Gaps](#gaps)).
 |---|---|
 | `Client` | A registered client, with its subject if it has one, the hash of its secret or its public keys, its scopes, its claims, its resource and token exchange targets if it has them, and the client id of the client which registered it. Found by its client id, and as a target by its resource, which are id events of `ClientIds` and therefore unique. |
 | `Client registration` | A registration request: accepted, creating a client, or rejected because the client id or the resource is taken. |
-| `Token request` | A token request, of any grant: the tokens issued, or why they were refused. A token exchange records the claims of the subject token, never the token itself. Its entity id is the `jti` of the access token. The UserInfo endpoint reads the claims of the user from the token request of the access token. A token request of a client authenticating with a client assertion claims the client id and `jti` of the assertion as an id event of `CredentialIds`, so that the assertion can be used once, and one with a [DPoP proof](#dpop) the thumbprint of its key and its `jti`, so that the proof can be used once. |
-| `Authorization` | An authorization request of a web app: the user who signed in and the code issued, or why it was refused or failed. Found by the hash of its code, which is an id event of `Codes`. |
+| `Token request` | A token request, of any grant: the tokens issued, or why they were refused. A token exchange records the claims of the subject token, never the token itself, and a code redemption or a refresh the user tokens, never the refresh token. Its entity id is the `jti` of the access token. The UserInfo endpoint reads the claims of the user from the token request of the access token. A token request of a client authenticating with a client assertion claims the client id and `jti` of the assertion as an id event of `CredentialIds`, so that the assertion can be used once, and one with a [DPoP proof](#dpop) the thumbprint of its key and its `jti`, so that the proof can be used once. |
+| `Authorization` | An authorization request of a web app: the user who signed in and the code issued, or why it was refused or failed, and the code redeemed. With a refresh token, it is the family of the refresh tokens of the sign-in: the hash of each refresh token issued, the one which may be used, and whether they were revoked, by a refresh token used again or the code redeemed again. Found by the hash of its code, and by those of its refresh tokens, which are id events of `Codes`. |
 | `Upstream sign-in` | The user returning from an upstream provider, which looks up the authorization, refusing a callback of another provider than it chose, redeems the code at the provider of the callback and passes the user on to the authorization: the redemption requested, with the provider and the nonce of the sign-in, and the user signed in or the failure passed on. The `Authorization` records the provider chosen too. |
 | `UpstreamTokenRequest` | The request redeeming the code of the upstream provider, an at-most-once [outbox](https://the-backend-project.github.io/backend/outbox/) request, as a code can be redeemed only once. Its code and PKCE verifier, the client secret of the identity provider and the tokens of its response are [masked](https://the-backend-project.github.io/backend/http/#masking-in-an-outbox). |
 | `Answers` | The answer to a request answered at once, e.g. the health check, the public keys, the metadata, or a request without the access token it needs. An entity of the session only, which is not stored. |
@@ -196,8 +205,10 @@ which is [not stored](https://the-backend-project.github.io/backend/entities/#ev
 A refused token request is an event of [severity](https://the-backend-project.github.io/backend/monitoring/#severity) `Warning`, so attempts to guess a secret show
 up in the monitoring. A failed client authentication is a `Token refused` with the reason in its data, e.g. an unknown
 client, a wrong secret or a client assertion signed with another key, which the client isn't told. A client assertion
-used again is a `Client assertion reused` of its own, as it may have been stolen, and a DPoP proof used again a
-`DPoP proof reused`. So are an authorization request with
+used again is a `Client assertion reused` of its own, as it may have been stolen, a DPoP proof used again a
+`DPoP proof reused`, and a refresh token used again a `Refresh token reused`, which revokes the refresh tokens of its
+sign-in, a `Refresh tokens revoked` of the `Authorization`, as does a code redeemed with a refresh token and redeemed
+again, a `Code reused`. So are an authorization request with
 an unknown client or redirect URI, and a failed sign-in with the upstream provider.
 
 The client id of a refused token request is the one the request claims, by its Basic credentials or the `iss` of its
@@ -225,13 +236,13 @@ Open a diagram in full size and hover over the name of an event for its details.
 
 `Token request`:
 
-![State diagram of a token request: asserted, proven and authenticated, then issued, exchanged or refused](images/com.github.thxmasj.backend.identityprovider.TokenRequest.svg)
+![State diagram of a token request: asserted, proven and authenticated, then issued, exchanged, refreshed or refused](images/com.github.thxmasj.backend.identityprovider.TokenRequest.svg)
 
 [Open the diagram in full size](images/com.github.thxmasj.backend.identityprovider.TokenRequest.svg)
 
 `Authorization`:
 
-![State diagram of an authorization: started, the user authenticated, the code issued and redeemed, or refused or failed](images/com.github.thxmasj.backend.identityprovider.Authorization.svg)
+![State diagram of an authorization: started, the user authenticated, the code issued and redeemed, with refresh tokens which are refreshed or revoked, or refused or failed](images/com.github.thxmasj.backend.identityprovider.Authorization.svg)
 
 [Open the diagram in full size](images/com.github.thxmasj.backend.identityprovider.Authorization.svg)
 
@@ -245,7 +256,7 @@ The entity types, with those of the [HTTP inbox](https://the-backend-project.git
 
 | Endpoint | Description |
 |---|---|
-| `POST /token` | The [token endpoint](https://www.rfc-editor.org/rfc/rfc6749#section-3.2), where clients authenticated with HTTP Basic or a client assertion, and public clients named by `client_id` (see [Clients](#clients)), get tokens of the `client_credentials`, `authorization_code` and token exchange grants. See the token requests below. |
+| `POST /token` | The [token endpoint](https://www.rfc-editor.org/rfc/rfc6749#section-3.2), where clients authenticated with HTTP Basic or a client assertion, and public clients named by `client_id` (see [Clients](#clients)), get tokens of the `client_credentials`, `authorization_code`, `refresh_token` and token exchange grants. See the token requests below. |
 | `POST /clients` | Registers a client, e.g. `{"client_id": "orders", "scope": "orders:read orders:write"}`, with an optional `subject`, `grant_types`, `redirect_uris`, `token_endpoint_auth_method`, `jwks`, `claims`, `dpop_bound_access_tokens`, `resource`, `token_exchange_targets` and `default_resource` (see below). A member which is `null` is taken as absent, as many clients send every member they know. Without a `scope` the client has no scopes. Requires an access token with the scope `client-registration`, as a bearer token or by [DPoP](#dpop). Responds with the client's generated `client_secret`, which is shown only this once, unless the client authenticates with `private_key_jwt` or is public (`none`), and with its `subject`, `jwks`, `claims`, `dpop_bound_access_tokens`, `resource`, `token_exchange_targets` and `default_resource` if it has them. |
 | `GET /authorize` | The [authorization endpoint](https://openid.net/specs/openid-connect-core-1_0.html#AuthorizationEndpoint), where users sign in to web apps and public clients, with an optional `idp_hint` naming the upstream provider (see [Several upstream providers](#several-upstream-providers)). Only if an upstream provider is configured. |
 | `GET /callback` | Where the upstream provider redirects users to after they signed in. Only if a single upstream provider is configured with `UPSTREAM_ISSUER`. |
@@ -264,8 +275,10 @@ which must be some of those of the client (`invalid_scope`), and without which t
 client. An empty `scope` is an `invalid_scope`, not no scope. With `grant_type=authorization_code` it takes the `code`,
 the `redirect_uri` the code was issued for, and the `code_verifier` if the authorization request had a PKCE challenge,
 and only then: a verifier for a code issued without a challenge is an `invalid_grant`, as is a missing one (see
-[Signing users in](#signing-users-in)). A `scope` is ignored, as the code has its scopes. Both grants take an optional
-`resource` (see [Resource indicators](#resource-indicators)). With
+[Signing users in](#signing-users-in)). A `scope` is ignored, as the code has its scopes. With `grant_type=refresh_token`
+it takes the `refresh_token`, and an optional `scope`, some of the scopes of the refresh token (see
+[Refresh tokens](#refresh-tokens)). Each of them takes an optional `resource` (see
+[Resource indicators](#resource-indicators)). With
 `grant_type=urn:ietf:params:oauth:grant-type:token-exchange` it takes a subject token and a target (see
 [Token exchange](#token-exchange)). Other grant types are an `unsupported_grant_type`.
 
@@ -279,8 +292,9 @@ grant_type=client_credentials&scope=orders%3Aread
 
 The response is the access token response of [RFC 6749 section 5.1](https://www.rfc-editor.org/rfc/rfc6749#section-5.1),
 with `Cache-Control: no-store`: the `access_token`, its `token_type`, `Bearer`, or `DPoP` for a token bound by [DPoP](#dpop), `expires_in`, the seconds it is valid
-for, the `scope` it has, and for the `authorization_code` grant the `id_token` of the user too. Errors are the error
-responses of RFC 6749 section 5.2 (see [Clients](#clients)).
+for, the `scope` it has, and for the `authorization_code` and `refresh_token` grants the `id_token` of the user too, and
+the `refresh_token` of a client of the `refresh_token` grant. Errors are the error responses of RFC 6749 section 5.2
+(see [Clients](#clients)).
 
 ```json
 {"access_token": "eyJ...", "token_type": "Bearer", "expires_in": 300, "scope": "orders:read"}
@@ -437,6 +451,13 @@ except that there is no token to check the `ath` of. Its base URL is the issuer,
 issuer with `/token`, e.g. `https://idp.example.com/token`, whatever URL the identity provider sees behind a proxy.
 
 A client registered with `"dpop_bound_access_tokens": true` must send a proof with every token request.
+
+The refresh token of a public client which redeemed its code with a proof is bound to the key of the proof, as are
+the refresh tokens which follow it, [RFC 9449 section 5](https://www.rfc-editor.org/rfc/rfc9449#section-5): a refresh
+with it needs a proof by the same key. One of a confidential client isn't bound, as it is bound to the client by its
+client authentication, so the client may change its key. The access tokens of a refresh are bound to the key of its
+proof, if it has one, as those of any token request (see [Refresh tokens](#refresh-tokens)). A bound refresh token
+used before revokes the refresh tokens of its sign-in only with a proof of their key.
 
 A proof is used once: the token request claims the thumbprint of its key and its `jti` as an id event of
 `CredentialIds`, once the client is found to be allowed the grant, as client assertions are, and before the scope or
@@ -618,9 +639,14 @@ the web app as a confidential client, or with a native app or MCP client as a pu
    code verifier. A client with a wrong secret or client assertion is refused before the code is redeemed, and so is a
    code issued to another client, so that no client, public ones included, can use up the codes of others. Refused codes
    are `invalid_grant`, and a code of another client is told as one that is invalid or used, so that naming a public
-   client doesn't tell a live code from a dead one.
-5. The token response has an access token and an ID token. The web app verifies the ID token with the keys of
-   `jwks_uri`, and can call `GET /userinfo` with the access token.
+   client doesn't tell a live code from a dead one. A code redeemed with a refresh token and redeemed again by its
+   client, with its redirect URI, its code verifier, and a proof of the key of the refresh tokens if they are bound,
+   revokes the refresh tokens issued for it, as one of the two redeeming it may have stolen it,
+   [RFC 6749 section 4.1.2](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.2) (see
+   [Refresh tokens](#refresh-tokens)).
+5. The token response has an access token and an ID token, and a refresh token for a client of the `refresh_token`
+   grant (see [Refresh tokens](#refresh-tokens)). The web app verifies the ID token with the keys of `jwks_uri`, and
+   can call `GET /userinfo` with the access token.
 
 Of the scopes requested, the identity provider grants `openid`, `email` and `profile`, and ignores others. The ID
 token is a JWT of type `JWT`, signed with RS256, with the claims `iss`, `sub`, `aud` (the client id), `exp`, `iat`,
@@ -646,6 +672,70 @@ for 10 minutes.
 The client of the upstream provider is the [`OpenIdConnectClient`](https://the-backend-project.github.io/backend/http/#signing-users-in-with-openid-connect)
 of `http-inbox`, which fetches the keys of the upstream provider again when it signs an ID token with a new key, at most
 every 30 seconds.
+
+### Refresh tokens
+
+A client registered with the grant types `authorization_code` and `refresh_token` gets a refresh token with the tokens
+of each code redemption, so that it can get new tokens for the user when its access token expires, without sending the
+user through the sign-in again, as MCP clients expect of the
+[MCP authorization spec](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization). It needs no
+scope `offline_access`, which isn't supported, as MCP clients don't usually ask for it: the grant type of the client
+decides. A client without the grant gets no refresh token, and its refreshes are refused with `unauthorized_client`:
+
+```json
+{"client_id": "webapp", "grant_types": ["authorization_code", "refresh_token"], "redirect_uris": ["https://app.example.com/login/oauth2/code/idp"]}
+```
+
+The client refreshes at `POST /token` with `grant_type=refresh_token` and the `refresh_token`, authenticated as for the
+code, or a public client with its `client_id` alone:
+
+```http
+POST /token HTTP/1.1
+Authorization: Basic d2ViYXBwOi4uLg==
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=refresh_token&refresh_token=...
+```
+
+```json
+{"access_token": "eyJ...", "token_type": "Bearer", "expires_in": 300, "scope": "openid email profile", "refresh_token": "...", "id_token": "eyJ..."}
+```
+
+- **Rotation:** each refresh issues a new refresh token, and uses up the one it was made with, as
+  [RFC 9700 section 4.14.2](https://www.rfc-editor.org/rfc/rfc9700#section-4.14.2) and OAuth 2.1 section 4.3.1 have it.
+  A refresh token used again, which its client doesn't do, means that one of the two holding it is not the client: the
+  refresh is a `Refresh token reused` of severity `Warning`, and all the refresh tokens of the sign-in, the latest
+  included, are revoked from then on. So is a refresh token used twice at the same time. A refresh token bound to a
+  key revokes them only with a proof of the key, as it is no use without it: anyone else who has one used before, e.g.
+  from a log, can't sign the user out with it. The code they were issued for, redeemed again by the client, revokes
+  them too, a `Code reused` of severity `Warning`, so that a code stolen and redeemed first doesn't give the thief
+  refresh tokens that outlive the client's notice. It revokes them only if it is redeemed as it would have been
+  granted, but for its age: with the redirect URI and the code verifier of the authorization request, and with a proof
+  of the key of the refresh tokens if they are bound, so that a used code alone, e.g. from the browser's history,
+  can't sign the user out. A code redeemed again by another client revokes nothing, as for a refresh token.
+- **The tokens:** an access token as of the code, with the scopes of the refresh token, or the `scope` requested, which
+  must be some of them (`invalid_scope`), and an ID token, without a `nonce` and with the `auth_time` of the sign-in,
+  [OpenID Connect Core section 12.2](https://openid.net/specs/openid-connect-core-1_0.html#RefreshTokenResponse), with
+  the claims of the user as at the sign-in. A narrower `scope` narrows the access token and the ID token only: the next
+  refresh token keeps all the scopes, RFC 6749 section 6. A `resource` must be that of the authorization request, as
+  for the code (`invalid_target`). The UserInfo endpoint accepts the new access token.
+- **Lifetime:** the refresh tokens of a sign-in can be used for `REFRESH_TOKEN_LIFETIME_SECONDS` since the user signed
+  in, a day by default, however often they are refreshed, and each one for `REFRESH_TOKEN_IDLE_SECONDS` after it was
+  issued, if that is set, so that a client which stops refreshing loses the sign-in sooner (see
+  [Configuration](#configuration)).
+- **DPoP:** the refresh tokens of a public client which redeemed its code with a DPoP proof are bound to its key (see
+  [DPoP](#dpop)).
+- **Refusals:** a refresh token which is unknown, used up, revoked, expired, of another client, or bound to another key
+  is refused with `invalid_grant` and the description `The refresh token is invalid or revoked`, which tells no one
+  which it is. The event log has the reason. Only a refresh token used again revokes the others: one of another client,
+  one expired, one without the proof of its key or with that of another, and a refresh refused for its `scope` or
+  `resource` don't use it up, so that no client, public ones included, can use up the refresh tokens of another, and a
+  stolen refresh token bound to a key can't be used up without it. A missing proof of a refresh token bound to a key is
+  an `invalid_dpop_proof`.
+
+The event log has the hash of each refresh token issued, as of a code, and the token only in the response, which it
+masks. A refresh doesn't ask the upstream provider again, so a user disabled there keeps getting tokens until the
+lifetime of the sign-in's refresh tokens has passed (see [Gaps](#gaps)).
 
 ### Several upstream providers
 
@@ -834,6 +924,8 @@ The identity provider is configured by environment variables:
 | `ISSUER` | Required to serve. The URL the identity provider is reached at, which is the `iss` of its tokens, e.g. `https://idp.example.com`. |
 | `SIGNING_KEYS` | Required to serve. A JWK set with private RSA keys with key ids. The first key signs, and the public keys of all are published. To rotate, add the new key last, wait for the services to have fetched it, then move it first, and remove the old key once its tokens have expired. Services verifying the tokens with `AccessTokenVerifier.fetchingKeys` fetch the keys again in the background when they see a token signed with a key they don't know, at most every 30 seconds, and refuse that token, so publishing the key before signing with it avoids refused tokens. |
 | `TOKEN_LIFETIME_SECONDS` | How long the tokens are valid, access tokens and ID tokens. Default 300. |
+| `REFRESH_TOKEN_LIFETIME_SECONDS` | How long the refresh tokens of a sign-in can be used, since the user signed in, however often they are refreshed (see [Refresh tokens](#refresh-tokens)). Default 86400, a day. |
+| `REFRESH_TOKEN_IDLE_SECONDS` | How long a refresh token can be used after it was issued, so that a client which stops refreshing loses the sign-in sooner. At most `REFRESH_TOKEN_LIFETIME_SECONDS`. Default none: as long as the refresh tokens of its sign-in. |
 | `TOKEN_AUDIENCE` | No longer supported, and startup fails if it is set: give the clients a `default_resource` instead (see [Resource indicators](#resource-indicators)). |
 | `BOOTSTRAP_CLIENT_ID`, `BOOTSTRAP_CLIENT_SECRET` | A client registered at startup with the scope `client-registration`, so the first clients can be registered. The secret must have at least 32 characters. If the client id is taken, e.g. by an earlier start, the registered client is kept as is. |
 | `CLIENTS_FILE` | The path of a JSON file with clients to import at startup, see [Imported clients](#imported-clients) and below. |
@@ -944,10 +1036,18 @@ and a stub upstream provider.
   `Token refused` warnings with `invalid_dpop_proof` reasons for it, as if the client sent invalid proofs. Refusing it
   after the client is authenticated, as a missing proof is, is
   [#528](https://github.com/the-backend-project/backend/issues/528).
-- Tokens can't be revoked, which keeps their lifetime short. A code redeemed twice does not revoke the tokens issued
-  for it, as [RFC 6749 section 4.1.2](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.2) suggests.
-- Signing users in has no refresh tokens, no session (so `prompt=none` always fails with `login_required`), and no
-  logout.
+- Tokens can't be revoked, which keeps their lifetime short, and nor can refresh tokens, by
+  [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009), other than by using one again: revocation is
+  [#4](https://github.com/the-backend-project/identity-provider/issues/4). A code redeemed twice does not revoke the
+  tokens issued for it, nor its refresh tokens, as
+  [RFC 6749 section 4.1.2](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.2) suggests.
+- A refresh doesn't ask the upstream provider again, so a user disabled there keeps getting tokens until
+  `REFRESH_TOKEN_LIFETIME_SECONDS` since the sign-in has passed, and the claims of the user are those of the sign-in.
+  Refreshing at the upstream provider too is
+  [#31](https://github.com/the-backend-project/identity-provider/issues/31).
+- The hashes of the refresh tokens are kept for good, one id event for each refresh token issued, as those of client
+  assertions are, so that one used again is still found.
+- Signing users in has no session (so `prompt=none` always fails with `login_required`), and no logout.
 - [Public clients](#public-clients) are registered with `POST /clients` only, by a client with the scope
   `client-registration`: neither
   [Client ID Metadata Documents](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/), which

@@ -1,6 +1,8 @@
 package com.github.thxmasj.backend.identityprovider;
 
 import static com.github.thxmasj.backend.core.EntityType.Begin;
+import static com.github.thxmasj.backend.core.EntitySelector.CreationMode.CreateIfNotExists;
+import static com.github.thxmasj.backend.core.EntitySelector.entityId;
 import static com.github.thxmasj.backend.core.EntitySelector.entityIdFromSession;
 import static com.github.thxmasj.backend.core.EntitySelector.idEvent;
 import static com.github.thxmasj.backend.core.EntitySelector.newEntityId;
@@ -12,6 +14,7 @@ import static com.github.thxmasj.backend.identityprovider.Clients.ClientIdClaime
 
 import com.github.thxmasj.backend.core.DataType;
 import com.github.thxmasj.backend.core.EntityType;
+import com.github.thxmasj.backend.core.EventLog;
 import com.github.thxmasj.backend.core.EventType;
 import com.github.thxmasj.backend.core.IdEntityType;
 import com.github.thxmasj.backend.core.Severity;
@@ -42,6 +45,12 @@ import java.util.UUID;
 /// the authorization by it. The code itself is only in the redirect to the client, which the event log masks.
 ///
 /// A public client, which has no secret, must send a PKCE challenge, which binds the code to the request it made.
+///
+/// A code redeemed by a client of the refresh token grant gets a refresh token too, and the authorization is then the
+/// family of the refresh tokens of the sign-in: it records the hash of each refresh token issued, which is an id of the
+/// authorization, so that the token endpoint finds it by the refresh token, as it finds it by the code. Each refresh
+/// issues the next refresh token and uses up the one before, RFC 9700 section 4.14.2, and a refresh token used again
+/// revokes the family, as one of the two parties holding it is not the client.
 public interface Authorizations {
 
   /// How long an authorization code is valid, RFC 6749 section 4.1.2
@@ -56,6 +65,10 @@ public interface Authorizations {
     Authenticating,
     CodeIssued,
     Redeemed,
+    /// The code was redeemed with a refresh token, which the client may refresh the tokens with
+    Refreshable,
+    /// A refresh token of the family was used again, so none of them is accepted any more
+    Revoked,
     Refused,
     Failed
   }
@@ -121,6 +134,26 @@ public interface Authorizations {
   /// What a redeemed code was issued for
   record Granted(Started request, Authenticated authentication) {}
 
+  /// A refresh token issued, of which only the hash is stored
+  ///
+  /// @param tokenRequest the entity id of the token request it was issued to
+  /// @param hash         the hash of the refresh token
+  /// @param jkt          the thumbprint of the key the refresh token is bound to by DPoP, which a refresh must prove, or
+  ///                     null if it is not bound
+  /// @param issuedAt     when it was issued, in seconds since the epoch
+  record RefreshToken(String tokenRequest, String hash, String jkt, long issuedAt) {}
+
+  /// The family of refresh tokens of a sign-in, as a token request refreshing with one of them finds it
+  ///
+  /// @param granted the request and the sign-in of the user the family is of
+  /// @param current the last refresh token issued, the only one which may be used
+  record Family(Granted granted, RefreshToken current) {}
+
+  /// Why the refresh tokens of a family are revoked
+  ///
+  /// @param tokenRequest the entity id of the token request which revoked them
+  record Revocation(String tokenRequest, String reason) {}
+
   EventType<Request, Void> AuthorizationRequested = EventType.of(
       "Authorization requested",
       UUID.fromString("517ed1d7-3700-4db5-a71d-328e18fe2702"),
@@ -177,13 +210,13 @@ public interface Authorizations {
       DataType.none(),
       DataType.json(Started.class)
   );
-  /// The request a code was issued for, looked up by a token request before it redeems the code, so that a client can't
-  /// use up the code of another
-  EventType.NotStored<Void, Started> CodeLookedUp = EventType.notStored(
+  /// What a code was issued for, looked up by a token request before it redeems the code, so that a client can't use
+  /// up the code of another, and so that the redemption is decided before it is recorded
+  EventType.NotStored<Void, Granted> CodeLookedUp = EventType.notStored(
       "Code looked up",
       UUID.fromString("6a7aaeea-46a9-4bc6-a78c-402ef8b92047"),
       DataType.none(),
-      DataType.json(Started.class)
+      DataType.json(Granted.class)
   );
   EventType<Redemption, Granted> CodeRedeemed = EventType.of(
       "Code redeemed",
@@ -192,13 +225,58 @@ public interface Authorizations {
       DataType.json(Granted.class)
   );
 
+  /// The code redeemed by a token request whose tokens are issued with a refresh token, the first of the family
+  EventType<RefreshToken, RefreshToken> CodeRedeemedWithRefreshToken = EventType.of(
+      "Code redeemed with refresh token",
+      UUID.fromString("3b7e1d94-8c25-4f60-a9d3-6e0f2b8c5a17"),
+      DataType.json(RefreshToken.class)
+  );
+  /// What a code redeemed with a refresh token was issued for, looked up by a token request which redeems the code
+  /// again. The tokens issued for the code are revoked then, RFC 6749 section 4.1.2, as one of the two clients redeeming
+  /// it may have stolen it.
+  EventType.NotStored<Void, Family> RedeemedCodeLookedUp = EventType.notStored(
+      "Redeemed code looked up",
+      UUID.fromString("7d2f4b8e-3a61-4c95-8e07-b5c1d9a6f243"),
+      DataType.none(),
+      DataType.json(Family.class)
+  );
+  /// The family looked up by a token request refreshing with one of its refresh tokens, which checks it before it uses
+  /// the refresh token up, so that a client can't use up the refresh tokens of another
+  EventType.NotStored<Void, Family> RefreshTokenLookedUp = EventType.notStored(
+      "Refresh token looked up",
+      UUID.fromString("c94a2e6b-1f73-4d58-b0e2-7a5d3c9f1e84"),
+      DataType.none(),
+      DataType.json(Family.class)
+  );
+  /// The next refresh token of the family, issued by a refresh, which uses up the one before
+  EventType<RefreshToken, RefreshToken> TokenRefreshed = EventType.of(
+      "Token refreshed",
+      UUID.fromString("5e8f3a1c-6d24-4b97-8e0a-2c7b9d4f6a31"),
+      DataType.json(RefreshToken.class)
+  );
+  /// A refresh token of the family was used again
+  EventType<Revocation, Revocation> RefreshTokensRevoked = EventType.of(
+      "Refresh tokens revoked",
+      UUID.fromString("a2d6c9e3-4b18-4f75-9c0e-8f1a3b5d7e62"),
+      DataType.json(Revocation.class)
+  );
+
   /// The hash of the code issued for an authorization, which is its id
   EventType<String, String> CodeClaimed = EventType.of(
       "Code claimed",
       UUID.fromString("914c9ed3-4262-4206-8f26-5afad478d267"),
       DataType.string()
   );
-  IdEntityType Codes = IdEntityType.of("Codes", UUID.fromString("a5b6d5e7-e5e9-4b16-9d7b-bd08c596bdd0"), CodeClaimed);
+  /// The hash of a refresh token of the family of an authorization, which is an id of it, one for each refresh token
+  /// issued. They are kept for good, as id events are, so that one used again is still found, and revokes the family.
+  EventType<String, String> RefreshTokenClaimed = EventType.of(
+      "Refresh token claimed",
+      UUID.fromString("e6b1f8d2-7a39-4c05-b4e8-1d9c6a2f3b70"),
+      DataType.string()
+  );
+  /// The ids of an authorization which a token request finds it by: the hash of its code, and those of the refresh
+  /// tokens of its family, which it claims as the events of the entity with its entity id
+  IdEntityType Codes = IdEntityType.of("Codes", UUID.fromString("a5b6d5e7-e5e9-4b16-9d7b-bd08c596bdd0"), CodeClaimed, RefreshTokenClaimed);
 
   private static Map<State, List<TransitionModel<?, ?>>> authorizationTransitions() {
     return Map.of(
@@ -250,15 +328,44 @@ public interface Authorizations {
         ),
         // A code can be redeemed once, whether or not the token request redeeming it succeeds
         States.CodeIssued, List.of(
-            onEvent(CodeLookedUp).toSelf().assemble((_, log) -> log.one(AuthorizationStarted)).output(d -> d),
+            onEvent(CodeLookedUp).toSelf().assemble((_, log) -> new Granted(log.one(AuthorizationStarted), log.one(UserAuthenticated))).output(d -> d),
             onEvent(CodeRedeemed).to(States.Redeemed)
                 .assemble((_, log) -> new Granted(log.one(AuthorizationStarted), log.one(UserAuthenticated)))
-                .output(d -> d)
+                .output(d -> d),
+            // Redeemed by a client of the refresh token grant, whose tokens are issued with a refresh token
+            rotate(CodeRedeemedWithRefreshToken)
         ),
         States.Redeemed, List.of(),
+        States.Refreshable, List.of(
+            onEvent(RefreshTokenLookedUp).toSelf().assemble((_, log) -> family(log)).output(d -> d),
+            onEvent(RedeemedCodeLookedUp).toSelf().assemble((_, log) -> family(log)).output(d -> d),
+            rotate(TokenRefreshed),
+            onEvent(RefreshTokensRevoked).to(States.Revoked).severity(Severity.Warning)
+                .assembleInput()
+                .output(d -> d)
+        ),
+        States.Revoked, List.of(),
         States.Refused, List.of(),
         States.Failed, List.of()
     );
+  }
+
+  private static Family family(EventLog log) {
+    return new Family(
+        new Granted(log.one(AuthorizationStarted), log.one(UserAuthenticated)),
+        log.lastIfExists(TokenRefreshed).orElseGet(() -> log.one(CodeRedeemedWithRefreshToken))
+    );
+  }
+
+  /// Issues the next refresh token of the family, whose hash becomes an id of the authorization. It is checked to be
+  /// the one of the current refresh token by the lookup of the same session, as a session whose events conflict with
+  /// those of another, stored meanwhile, is calculated again from the lookup: of two refreshes with the same refresh
+  /// token at the same time, the second finds it used, and revokes the family.
+  private static TransitionModel<RefreshToken, RefreshToken> rotate(EventType<RefreshToken, RefreshToken> eventType) {
+    return onEvent(eventType).to(States.Refreshable)
+        .assemble(c -> tuple(c.input(), c.entityId()))
+        .trigger(RefreshTokenClaimed).with(d -> d.t1().hash()).on(Codes).identifiedBy(d -> entityId(d.t2(), CreateIfNotExists))
+        .output(d -> d.t1().t1());
   }
 
   /// The user is redirected to the upstream provider by the response creator, with the authorization as state

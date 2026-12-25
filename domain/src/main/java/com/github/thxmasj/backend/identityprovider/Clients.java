@@ -39,7 +39,9 @@ import java.util.regex.Pattern;
 /// A client has the grant types it may use: the client credentials grant, to get tokens for itself, the
 /// authorization code grant, to sign users in with OpenID Connect at the redirect URIs it has registered, and the token
 /// exchange grant of RFC 8693, to exchange the tokens sent to it for tokens for the targets it has registered: services
-/// named by their resources, which needn't be clients, or clients named by their client ids or resources.
+/// named by their resources, which needn't be clients, or clients named by their client ids or resources. A client of
+/// the authorization code grant may also have the refresh token grant, to renew the tokens of the users signed in
+/// without sending them through the sign-in again.
 ///
 /// A client which is also a service that receives tokens may have a resource, a unique absolute URI, as the resource
 /// indicators of RFC 8707 name it. A token for a client, its target, has the resource of the client as its `aud`, or
@@ -50,7 +52,8 @@ import java.util.regex.Pattern;
 /// A client authenticates to the token endpoint with the method it is registered with: with its secret by HTTP Basic,
 /// `client_secret_basic`, or with a JWT signed with its private key, `private_key_jwt`, whose public keys it registers
 /// instead of getting a secret. A public client, `none`, such as a native app or an MCP client, which can't keep a
-/// secret, has neither, and only signs users in, by the authorization code grant with PKCE. A client may have claims of
+/// secret, has neither, and only signs users in, by the authorization code grant with PKCE, and refreshes their tokens
+/// if it has the refresh token grant. A client may have claims of
 /// its own, which go into the access tokens of its client credentials grant, e.g. the organisation behind it.
 ///
 /// Every registration request is an entity of its own, which records who requested what, and whether the client id
@@ -73,15 +76,18 @@ public interface Clients {
   String AuthorizationCode = "authorization_code";
   /// The token exchange grant of RFC 8693
   String TokenExchange = "urn:ietf:params:oauth:grant-type:token-exchange";
-  List<String> grantTypes = List.of(ClientCredentials, AuthorizationCode, TokenExchange);
+  /// The refresh token grant of RFC 6749 section 6, for a client of the authorization code grant, whose code redemptions
+  /// then get refresh tokens too
+  String RefreshToken = "refresh_token";
+  List<String> grantTypes = List.of(ClientCredentials, AuthorizationCode, TokenExchange, RefreshToken);
 
   /// The client authenticates with its secret by HTTP Basic, RFC 6749 section 2.3.1
   String ClientSecretBasic = "client_secret_basic";
   /// The client authenticates with a JWT signed with its private key, RFC 7523 section 2.2
   String PrivateKeyJwt = "private_key_jwt";
   /// The client is public: it has no credentials, and names itself by `client_id` in the form, RFC 6749 section 2.1 and
-  /// RFC 7591 section 2. It may only use the authorization code grant, with PKCE, as a token of its own would be anyone's
-  /// who knows its client id.
+  /// RFC 7591 section 2. It may only use the authorization code grant, with PKCE, and the refresh token grant, as a token
+  /// of its own would be anyone's who knows its client id.
   String None = "none";
   List<String> tokenEndpointAuthMethods = List.of(ClientSecretBasic, PrivateKeyJwt, None);
 
@@ -360,7 +366,8 @@ public interface Clients {
 
   /// The grant types, redirect URIs and token exchange targets of a registration: the authorization code grant requires
   /// redirect URIs, and redirect URIs are only for the authorization code grant, as targets are for the token exchange
-  /// grant, which requires them
+  /// grant, which requires them. The refresh token grant refreshes the tokens of a code redemption, so it is for a client
+  /// of the authorization code grant only.
   ///
   /// @return why they are invalid, or null if they are valid
   static String invalidGrant(List<String> grantTypes, List<String> redirectUris, List<String> tokenExchangeTargets) {
@@ -372,6 +379,8 @@ public interface Clients {
       return "redirect_uris are required for the authorization_code grant";
     if (!grantTypes.contains(AuthorizationCode) && !redirectUris.isEmpty())
       return "redirect_uris are only for the authorization_code grant";
+    if (grantTypes.contains(RefreshToken) && !grantTypes.contains(AuthorizationCode))
+      return "the refresh_token grant is only for a client of the authorization_code grant";
     if (tokenExchangeTargets.stream().anyMatch(target -> !isValidTarget(target)))
       return "token_exchange_targets must be client ids or absolute URIs without fragments, of at most " + maxResourceLength + " characters";
     if (grantTypes.contains(TokenExchange) && tokenExchangeTargets.isEmpty())
@@ -381,15 +390,16 @@ public interface Clients {
     return null;
   }
 
-  /// The grant types, scopes and claims of a public client, of [#None]: the authorization code grant alone, as a token
-  /// of the client credentials grant, or a token exchanged, would be anyone's who knows its client id, and neither
+  /// The grant types, scopes and claims of a public client, of [#None]: the authorization code grant, with or without the
+  /// refresh token grant, as a token of the client credentials grant, or a token exchanged, would be anyone's who knows
+  /// its client id, and neither
   /// scopes nor claims, as its tokens can't tell the client apart from anyone using its client id, and have the scopes
   /// the sign-in of the user grants only
   ///
   /// @return why they are invalid, or null if they are valid
   static String invalidPublicClient(List<String> grantTypes, List<String> scopes, Map<String, Object> claims) {
-    if (!grantTypes.equals(List.of(AuthorizationCode)))
-      return "grant_types of a client of the token_endpoint_auth_method none must be " + AuthorizationCode + " alone";
+    if (!grantTypes.contains(AuthorizationCode) || !List.of(AuthorizationCode, RefreshToken).containsAll(grantTypes))
+      return "grant_types of a client of the token_endpoint_auth_method none must be " + AuthorizationCode + ", and " + RefreshToken + " if it likes";
     if (!scopes.isEmpty())
       return "scope is not for a client of the token_endpoint_auth_method none, whose tokens have the scopes the sign-in of the user grants";
     if (!claims.isEmpty())

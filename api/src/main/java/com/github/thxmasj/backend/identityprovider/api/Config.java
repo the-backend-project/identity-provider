@@ -4,6 +4,7 @@ import com.github.thxmasj.backend.core.database.DatabaseClient;
 import com.github.thxmasj.backend.http.inbox.OpenIdConnectClient;
 import com.github.thxmasj.backend.identityprovider.Clients;
 import com.github.thxmasj.backend.identityprovider.Scopes;
+import com.github.thxmasj.backend.identityprovider.Tokens;
 import com.github.thxmasj.backend.identityprovider.api.ImportedClients.ImportedClient;
 import java.net.URI;
 import java.time.Duration;
@@ -24,7 +25,7 @@ import java.util.stream.Stream;
 /// @param issuer          the URL the identity provider is reached at, which is the `iss` of its tokens
 /// @param signingKeys     a JWK set with the private keys. The first key signs the tokens, and the public keys of all
 ///                        are published, so a new key can be published before it is used.
-/// @param tokenLifetime   how long an access token is valid
+/// @param lifetimes       how long access tokens and ID tokens are valid, and how long refresh tokens may be used
 /// @param bootstrapClient a client registered at startup, which can register other clients
 /// @param clients         the clients imported at startup, with the BCrypt hashes of their secrets
 /// @param upstreams       the OpenID Connect providers users sign in with, none if users can't sign in
@@ -37,7 +38,7 @@ public record Config(
     String schema,
     URI issuer,
     String signingKeys,
-    Duration tokenLifetime,
+    Tokens.Lifetimes lifetimes,
     BootstrapClient bootstrapClient,
     List<ImportedClient> clients,
     List<Upstream> upstreams,
@@ -48,6 +49,9 @@ public record Config(
   public static final String DefaultSchema = "identity_provider";
 
   public record BootstrapClient(String id, String secret) {}
+
+  /// How long the refresh tokens of a sign-in may be used, unless `REFRESH_TOKEN_LIFETIME_SECONDS` gives another
+  static final Duration DefaultRefreshTokenLifetime = Duration.ofDays(1);
 
   /// How long serving waits for each upstream provider, unless `UPSTREAM_TIMEOUT_SECONDS` gives another
   static final Duration DefaultUpstreamTimeout = Duration.ofSeconds(120);
@@ -97,7 +101,7 @@ public record Config(
         env.getOrDefault("DATABASE_SCHEMA", DefaultSchema),
         issuer(env.get("ISSUER")),
         signingKeys,
-        Duration.ofSeconds(Long.parseLong(env.getOrDefault("TOKEN_LIFETIME_SECONDS", "300"))),
+        lifetimes(env),
         bootstrapClient(env),
         importedClients(env),
         upstreams(env),
@@ -164,6 +168,30 @@ public record Config(
   /// `UPSTREAM_<ID>_<SUFFIX>` for one of `UPSTREAMS`
   private static String variable(String id, String suffix) {
     return "UPSTREAM_" + (id != null ? id.toUpperCase(Locale.ROOT) + "_" : "") + suffix;
+  }
+
+  /// The lifetimes of the tokens: of access tokens and ID tokens by `TOKEN_LIFETIME_SECONDS`, of the refresh tokens of a
+  /// sign-in by `REFRESH_TOKEN_LIFETIME_SECONDS`, and of a refresh token unused by `REFRESH_TOKEN_IDLE_SECONDS`, if it is
+  /// given
+  private static Tokens.Lifetimes lifetimes(Map<String, String> env) {
+    Duration refreshToken = env.containsKey("REFRESH_TOKEN_LIFETIME_SECONDS") ? seconds(env, "REFRESH_TOKEN_LIFETIME_SECONDS") : DefaultRefreshTokenLifetime;
+    Duration idle = env.containsKey("REFRESH_TOKEN_IDLE_SECONDS") ? seconds(env, "REFRESH_TOKEN_IDLE_SECONDS") : null;
+    if (idle != null && idle.compareTo(refreshToken) > 0)
+      throw new IllegalArgumentException("Environment variable REFRESH_TOKEN_IDLE_SECONDS must not be more than REFRESH_TOKEN_LIFETIME_SECONDS");
+    return new Tokens.Lifetimes(Duration.ofSeconds(Long.parseLong(env.getOrDefault("TOKEN_LIFETIME_SECONDS", "300"))), refreshToken, idle);
+  }
+
+  /// A positive number of seconds of the environment variable
+  private static Duration seconds(Map<String, String> env, String variable) {
+    Duration duration;
+    try {
+      duration = Duration.ofSeconds(Long.parseLong(env.get(variable)));
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException("Environment variable " + variable + " must be a number of seconds");
+    }
+    if (!duration.isPositive())
+      throw new IllegalArgumentException("Environment variable " + variable + " must be positive");
+    return duration;
   }
 
   private static Duration upstreamTimeout(Map<String, String> env) {

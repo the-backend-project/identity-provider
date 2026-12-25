@@ -11,6 +11,7 @@ import com.github.thxmasj.backend.http.inbox.HttpInbox;
 import com.github.thxmasj.backend.http.inbox.HttpServer;
 import com.github.thxmasj.backend.http.inbox.Secrets;
 import com.github.thxmasj.backend.http.outbox.JdkHttpClient;
+import com.github.thxmasj.backend.identityprovider.Tokens;
 import com.github.thxmasj.backend.identityprovider.api.Config.BootstrapClient;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
@@ -68,7 +69,7 @@ public class SeveralUpstreamsTest {
         new Config.Upstream("beta", "Beta", URI.create(beta.issuer()), UpstreamStub.clientId, UpstreamStub.clientSecret, "openid email profile", true)
     );
     HttpInbox inbox = Inbox.inbox(
-        Duration.ofMinutes(5),
+        new Tokens.Lifetimes(Duration.ofMinutes(5), Duration.ofDays(1), null),
         new Keys(Keys.generate(), issuer, Clock.systemUTC()),
         upstreams.stream().map(upstream -> IdentityProvider.upstream(upstream, issuer)).toList(),
         Map.of(),

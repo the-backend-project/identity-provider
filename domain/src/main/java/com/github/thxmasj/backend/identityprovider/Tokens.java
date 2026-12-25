@@ -24,7 +24,10 @@ import com.github.thxmasj.backend.core.TransitionModel;
 import com.github.thxmasj.backend.core.Tuples.Tuple2;
 import com.github.thxmasj.backend.core.Tuples.Tuple3;
 import com.github.thxmasj.backend.http.inbox.Secrets;
+import com.github.thxmasj.backend.identityprovider.Authorizations.Family;
 import com.github.thxmasj.backend.identityprovider.Authorizations.Granted;
+import com.github.thxmasj.backend.identityprovider.Authorizations.RefreshToken;
+import com.github.thxmasj.backend.identityprovider.Authorizations.Revocation;
 import com.github.thxmasj.backend.identityprovider.Authorizations.Redemption;
 import com.github.thxmasj.backend.identityprovider.Clients.Registration;
 import com.github.thxmasj.backend.identityprovider.Replies.Reply;
@@ -53,7 +56,29 @@ import java.util.function.Function;
 /// A token request may name the client a token is for, its target, by a resource, RFC 8707: the token then has the
 /// resource as its `aud`. A service a token was sent to, whose resource or client id is its `aud`, may exchange it for
 /// a token for another service, by the token exchange grant of RFC 8693, on behalf of the subject of the token.
+///
+/// A client of the refresh token grant gets a refresh token with the tokens of a code redemption, with which it gets
+/// new tokens for the user, RFC 6749 section 6, without sending the user through the sign-in again. Each refresh issues
+/// the next refresh token, and a refresh token used again revokes all those of the sign-in, see [Authorizations]. A
+/// refresh token of a public client issued with a DPoP proof is bound to its key, RFC 9449 section 5. Only the hashes
+/// of the refresh tokens are stored, as of the codes.
 public interface Tokens {
+
+  /// How long the tokens are valid
+  ///
+  /// @param accessToken      how long an access token and an ID token are valid
+  /// @param refreshToken     how long the refresh tokens of a sign-in may be used, since the user signed in, so that a
+  ///                         user isn't kept signed in for good by refreshing
+  /// @param refreshTokenIdle how long a refresh token may be used after it was issued, or null for as long as those of
+  ///                         its sign-in, so that a client which stops refreshing loses the sign-in sooner
+  record Lifetimes(Duration accessToken, Duration refreshToken, Duration refreshTokenIdle) {
+
+    public Lifetimes {
+      Objects.requireNonNull(accessToken);
+      Objects.requireNonNull(refreshToken);
+    }
+
+  }
 
   enum States implements State {
     Issued,
@@ -114,6 +139,18 @@ public interface Tokens {
   ///                    header or as a public client, which decides the status of a failed client authentication
   record Refusal(String clientId, String error, String description, String reason, boolean assertion) {}
 
+  /// A refresh token generated for a token request, which is issued if the client may use the refresh token grant. The
+  /// token is only in the session of the request and in its response, and only its hash is stored.
+  ///
+  /// @param jkt the thumbprint of the key it is bound to by DPoP, or null if it is not bound
+  record NewRefreshToken(String token, String jkt) {
+
+    String hash() {
+      return Secrets.hash(token);
+    }
+
+  }
+
   /// A token request with an authorization code of a client which is yet to be authenticated, with the hash of its
   /// secret or with a client assertion, of which one is null, or with neither as a public client
   ///
@@ -122,7 +159,33 @@ public interface Tokens {
   /// @param proof         the DPoP proof of the request, or null for a bearer token
   /// @param resource      the resource of the client the access token is for, which must be that of the authorization
   ///                      request, or null for that of the authorization request
-  record CodeRequest(String clientId, String secretHash, ClientAssertion assertion, String codeHash, String redirectUri, String codeChallenge, DPoPProof proof, String resource) {}
+  /// @param refreshToken  the refresh token generated for the request, which is issued only to a client of the refresh
+  ///                      token grant, and bound to the key of the proof only for a public client: whatever binding it
+  ///                      has from the endpoint is replaced once the client is found
+  record CodeRequest(String clientId, String secretHash, ClientAssertion assertion, String codeHash, String redirectUri, String codeChallenge, DPoPProof proof, String resource, NewRefreshToken refreshToken) {
+
+    /// The request with the refresh token the client gets: none without the refresh token grant, and bound to the key
+    /// of the proof for a public client, RFC 9449 section 5, as that of a confidential client is bound to it by its
+    /// client authentication
+    CodeRequest offering(Registration client) {
+      NewRefreshToken offered = refreshToken == null || !client.grantTypes().contains(Clients.RefreshToken) ? null :
+          new NewRefreshToken(refreshToken.token(), client.isPublic() && proof != null ? proof.jkt() : null);
+      return new CodeRequest(clientId, secretHash, assertion, codeHash, redirectUri, codeChallenge, proof, resource, offered);
+    }
+
+  }
+
+  /// A token request with a refresh token, RFC 6749 section 6, of a client which is yet to be authenticated, with the
+  /// hash of its secret or with a client assertion, of which one is null, or with neither as a public client
+  ///
+  /// @param refreshTokenHash the hash of the refresh token
+  /// @param scope            the requested scope, which must be some of the scopes of the refresh token, or null for all
+  /// @param proof            the DPoP proof of the request, or null for a bearer token
+  /// @param resource         the resource of the client the access token is for, which must be that of the
+  ///                         authorization request, or null for that of the authorization request
+  /// @param refreshToken     the next refresh token, which is issued if the refresh succeeds, with the binding of the
+  ///                         family
+  record RefreshRequest(String clientId, String secretHash, ClientAssertion assertion, String refreshTokenHash, String scope, DPoPProof proof, String resource, NewRefreshToken refreshToken) {}
 
   /// The claims of an access token the identity provider issued, the subject token of a token exchange, which the
   /// token endpoint has verified: its signature, issuer and expiry. The token itself is only in the session of the
@@ -185,7 +248,17 @@ public interface Tokens {
   ) {}
 
   /// The tokens issued for a user signed in to a client
-  record UserTokens(IssuedToken accessToken, IdToken idToken) {}
+  ///
+  /// @param refreshToken the refresh token issued with them, or null if none was. It is only in the reply, and not
+  ///                     stored, see [#stored()].
+  record UserTokens(IssuedToken accessToken, IdToken idToken, String refreshToken) {
+
+    /// The tokens as stored, without the refresh token
+    UserTokens stored() {
+      return new UserTokens(accessToken, idToken, null);
+    }
+
+  }
 
   EventType<Request, Void> TokenRequested = EventType.of(
       "Token requested",
@@ -291,8 +364,9 @@ public interface Tokens {
       DataType.unknown(),
       DataType.none()
   );
-  /// The code a client redeems was issued to it. Never stored, as it chooses the transition of the outcome.
-  EventType<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> CodeRedemptionMatched = EventType.of(
+  /// The code a client redeems was issued to it, for what it was granted. Never stored, as it chooses the transition of
+  /// the outcome.
+  EventType<Tuple2<Tuple3<CodeRequest, UUID, ZonedDateTime>, Granted>, Void> CodeRedemptionMatched = EventType.of(
       "Code redemption matched",
       UUID.fromString("4011a156-9d33-4da6-ac55-28c0d85efde5"),
       DataType.unknown(),
@@ -302,6 +376,90 @@ public interface Tokens {
       "User tokens issued",
       UUID.fromString("8702fa9a-a8d9-4d71-8c1d-d8cc0c6b86ae"),
       DataType.json(UserTokens.class)
+  );
+  /// The code the client redeems is unknown, or used, so it is looked up as one redeemed with a refresh token. Never
+  /// stored, as it chooses the transition of the outcome.
+  EventType<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> CodeRedemptionRepeated = EventType.of(
+      "Code redemption repeated",
+      UUID.fromString("4c8e2a6f-9b13-4d70-a5e2-6f1b3d8c9a57"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// A code redeemed with a refresh token is redeemed again by its client, which its client doesn't do, so one of the
+  /// two redeeming it is not the client. The refresh tokens issued for the code, found by its hash, are revoked, RFC
+  /// 6749 section 4.1.2, and the client is answered as for any used code.
+  EventType<Tuple2<Refusal, String>, Refusal> CodeReused = EventType.of(
+      "Code reused",
+      UUID.fromString("b3e7a1d5-2c84-4f69-9d0b-8a5e4c1f7d32"),
+      DataType.unknown(),
+      DataType.json(Refusal.class)
+  );
+  /// The code redemption is refused, and the code used up. Never stored, as the refusal is.
+  EventType<Tuple3<Refusal, Redemption, CodeRequest>, Void> CodeRedemptionRefused = EventType.of(
+      "Code redemption refused",
+      UUID.fromString("0b6e3c9a-5f17-4d82-a4e1-8c2d7f9b3a65"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// The code redemption is granted, without a refresh token. Never stored, as the tokens issued are.
+  EventType<Tuple3<UserTokens, Redemption, CodeRequest>, Void> CodeRedemptionGranted = EventType.of(
+      "Code redemption granted",
+      UUID.fromString("9d2f6a8c-3e41-4b75-8c0a-6f1e4b7d2c93"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// The code redemption is granted with a refresh token, which starts the family of refresh tokens of the sign-in.
+  /// Never stored, as the tokens issued are.
+  EventType<Tuple3<UserTokens, RefreshToken, CodeRequest>, Void> RefreshTokenGranted = EventType.of(
+      "Refresh token granted",
+      UUID.fromString("7f2b9d4e-3a61-4c8e-b5f0-1e6d8a3c9b27"),
+      DataType.unknown(),
+      DataType.none()
+  );
+
+  EventType<RefreshRequest, Void> RefreshRequested = EventType.of(
+      "Refresh requested",
+      UUID.fromString("2a8e5c1f-9d43-4b76-a0e2-6f3c8b1d7e95"),
+      DataType.json(RefreshRequest.class),
+      DataType.none()
+  );
+  /// The client refreshing has signed its client assertion, as for a token request. Never stored.
+  EventType<Tuple3<RefreshRequest, UUID, ZonedDateTime>, Void> RefreshAsserted = EventType.of(
+      "Refresh asserted",
+      UUID.fromString("b3f7a2d9-6e15-4c80-9b4d-2a8e6c1f5d73"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// The client refreshing has made a DPoP proof for it, as for a token request. Never stored.
+  EventType<Tuple3<RefreshRequest, UUID, ZonedDateTime>, Void> RefreshProven = EventType.of(
+      "Refresh proven",
+      UUID.fromString("4c9d1e7a-2b58-4f36-8a0c-7e3b5d9f2a16"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// The client refreshing is authenticated. Never stored, as it chooses the transition of the outcome.
+  EventType<Tuple3<RefreshRequest, UUID, ZonedDateTime>, Void> RefreshAuthenticated = EventType.of(
+      "Refresh authenticated",
+      UUID.fromString("8e1a4f6c-5d92-4b07-a3e8-9c2f7b4d1a58"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// The refresh token is the current one of its family, of the client, and valid for the request, and the family is
+  /// found by its hash. Never stored, as the tokens issued are.
+  EventType<Tuple3<UserTokens, RefreshToken, String>, Void> RefreshMatched = EventType.of(
+      "Refresh matched",
+      UUID.fromString("d6c3b8e1-7f24-4a95-b1d0-3e9a5c7f2b84"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// A refresh token is used again, which its client doesn't do, so one of the two parties holding it is not the
+  /// client. The refresh tokens of its sign-in, found by the hash of the refresh token, are revoked, and the client is
+  /// answered as for any invalid refresh token.
+  EventType<Tuple2<Refusal, String>, Refusal> RefreshTokenReused = EventType.of(
+      "Refresh token reused",
+      UUID.fromString("1f5a9c3e-8b67-4d24-9e0f-5c2d7a8b3e46"),
+      DataType.unknown(),
+      DataType.json(Refusal.class)
   );
   /// The UserInfo endpoint is called with the access token of the token request
   EventType<Void, Void> UserInfoRequested = EventType.of(
@@ -352,12 +510,12 @@ public interface Tokens {
       DataType.json(IssuedToken.class)
   );
 
-  /// The token requests, whose tokens live as long as the lifetime
-  static EntityType tokenRequest(Duration lifetime) {
-    return EntityType.of("Token request", UUID.fromString("4f8c2a6e-9d13-4b70-8e5f-3a1d7c9b2e48"), () -> transitions(lifetime));
+  /// The token requests, whose tokens live as long as the lifetimes
+  static EntityType tokenRequest(Lifetimes lifetimes) {
+    return EntityType.of("Token request", UUID.fromString("4f8c2a6e-9d13-4b70-8e5f-3a1d7c9b2e48"), () -> transitions(lifetimes));
   }
 
-  private static Map<State, List<TransitionModel<?, ?>>> transitions(Duration lifetime) {
+  private static Map<State, List<TransitionModel<?, ?>>> transitions(Lifetimes lifetimes) {
     return Map.of(
         Begin, List.of(
             // A request of an authenticated client refused at the endpoint, e.g. with a secret in its form too
@@ -382,16 +540,17 @@ public interface Tokens {
                 )
                 // The credentials are claimed before the request is checked any further, the assertion first
                 .when(d -> d.t1().t1().assertion() != null).then(
-                    claimAssertion(TokenRequestAsserted, States.Issued, d -> d.t1().t1().clientId(), d -> d.t1().t1().assertion(), d -> d.t1().t1().proof(), tokenRequestProven(lifetime), clientCredentials(lifetime)),
+                    claimAssertion(TokenRequestAsserted, States.Issued, d -> d.t1().t1().clientId(), d -> d.t1().t1().assertion(), d -> d.t1().t1().proof(), tokenRequestProven(lifetimes), clientCredentials(lifetimes)),
                     d -> tuple(d.t1(), registration(d.t2()))
                 )
-                .when(d -> d.t1().t1().proof() != null).then(tokenRequestProven(lifetime), d -> tuple(d.t1(), registration(d.t2())))
-                .otherwise(clientCredentials(lifetime), d -> tuple(d.t1(), registration(d.t2()))),
+                .when(d -> d.t1().t1().proof() != null).then(tokenRequestProven(lifetimes), d -> tuple(d.t1(), registration(d.t2())))
+                .otherwise(clientCredentials(lifetimes), d -> tuple(d.t1(), registration(d.t2()))),
             onEvent(CodeRedemptionRequested).to(States.UserTokensIssued)
                 .assemble(c -> tuple(c.input(), c.log().entityId(), c.timestamp()))
                 .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(ClientIdClaimed, d.t1().clientId()))
-                // As for a token request
+                // As for a token request. The refresh token is offered to an authenticated client of the grant only.
                 .map(d -> tuple(d.t1(), d.t2(), authenticationFailure(d.t2(), d.t1().t1().secretHash(), d.t1().t1().assertion())))
+                .map(d -> tuple(d.t3() == null ? tuple(d.t1().t1().offering(registration(d.t2())), d.t1().t2(), d.t1().t3()) : d.t1(), d.t2(), d.t3()))
                 .when(d -> d.t3() != null).then(refuse(), d -> invalidClient(d.t1().t1().clientId(), d.t1().t1().assertion(), d.t3()))
                 .when(d -> !registration(d.t2()).grantTypes().contains(Clients.AuthorizationCode)).then(
                     refuse(),
@@ -405,11 +564,33 @@ public interface Tokens {
                 // is redeemed, so that a credential used again doesn't use up the code. redeem then checks that the
                 // code is the client's before using it up.
                 .when(d -> d.t1().t1().assertion() != null).then(
-                    claimAssertion(CodeRedemptionAsserted, States.UserTokensIssued, d -> d.t1().clientId(), d -> d.t1().assertion(), d -> d.t1().proof(), codeRedemptionProven(lifetime), redeem(lifetime)),
+                    claimAssertion(CodeRedemptionAsserted, States.UserTokensIssued, d -> d.t1().clientId(), d -> d.t1().assertion(), d -> d.t1().proof(), codeRedemptionProven(lifetimes), redeem(lifetimes)),
                     Tuple3::t1
                 )
-                .when(d -> d.t1().t1().proof() != null).then(codeRedemptionProven(lifetime), Tuple3::t1)
-                .otherwise(redeem(lifetime), Tuple3::t1),
+                .when(d -> d.t1().t1().proof() != null).then(codeRedemptionProven(lifetimes), Tuple3::t1)
+                .otherwise(redeem(lifetimes), Tuple3::t1),
+            onEvent(RefreshRequested).to(States.UserTokensIssued)
+                .assemble(c -> tuple(c.input(), c.log().entityId(), c.timestamp()))
+                .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(ClientIdClaimed, d.t1().clientId()))
+                // As for a code redemption
+                .map(d -> tuple(d.t1(), d.t2(), authenticationFailure(d.t2(), d.t1().t1().secretHash(), d.t1().t1().assertion())))
+                .when(d -> d.t3() != null).then(refuse(), d -> invalidClient(d.t1().t1().clientId(), d.t1().t1().assertion(), d.t3()))
+                .when(d -> !registration(d.t2()).grantTypes().contains(Clients.RefreshToken)).then(
+                    refuse(),
+                    d -> new Refusal(d.t1().t1().clientId(), "unauthorized_client", "The client may not use the refresh_token grant", null, d.t1().t1().assertion() != null)
+                )
+                .when(d -> registration(d.t2()).dpopBoundAccessTokens() && d.t1().t1().proof() == null).then(
+                    refuse(),
+                    d -> proofRequired(d.t1().t1().clientId(), d.t1().t1().assertion())
+                )
+                // The credentials are claimed before the refresh token is looked up, so that a credential used again
+                // doesn't use up the refresh token
+                .when(d -> d.t1().t1().assertion() != null).then(
+                    claimAssertion(RefreshAsserted, States.UserTokensIssued, d -> d.t1().clientId(), d -> d.t1().assertion(), d -> d.t1().proof(), refreshProven(lifetimes), refresh(lifetimes)),
+                    Tuple3::t1
+                )
+                .when(d -> d.t1().t1().proof() != null).then(refreshProven(lifetimes), Tuple3::t1)
+                .otherwise(refresh(lifetimes), Tuple3::t1),
             onEvent(TokenExchangeRequested).to(States.Exchanged)
                 .assemble(c -> tuple(c.input(), c.log().entityId(), c.timestamp()))
                 .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(ClientIdClaimed, d.t1().clientId()))
@@ -425,11 +606,11 @@ public interface Tokens {
                     d -> proofRequired(d.t1().t1().clientId(), d.t1().t1().assertion())
                 )
                 .when(d -> d.t1().t1().assertion() != null).then(
-                    claimAssertion(TokenExchangeAsserted, States.Exchanged, d -> d.t1().t1().clientId(), d -> d.t1().t1().assertion(), d -> d.t1().t1().proof(), tokenExchangeProven(lifetime), exchange(lifetime)),
+                    claimAssertion(TokenExchangeAsserted, States.Exchanged, d -> d.t1().t1().clientId(), d -> d.t1().t1().assertion(), d -> d.t1().t1().proof(), tokenExchangeProven(lifetimes), exchange(lifetimes)),
                     d -> tuple(d.t1(), registration(d.t2()))
                 )
-                .when(d -> d.t1().t1().proof() != null).then(tokenExchangeProven(lifetime), d -> tuple(d.t1(), registration(d.t2())))
-                .otherwise(exchange(lifetime), d -> tuple(d.t1(), registration(d.t2())))
+                .when(d -> d.t1().t1().proof() != null).then(tokenExchangeProven(lifetimes), d -> tuple(d.t1(), registration(d.t2())))
+                .otherwise(exchange(lifetimes), d -> tuple(d.t1(), registration(d.t2())))
         ),
         // The token of a client is not one of a user, which the UserInfo endpoint refuses
         States.Issued, List.of(notOfAUser(TokenIssued)),
@@ -455,15 +636,15 @@ public interface Tokens {
   }
 
   /// Issues the token of an authenticated client of the client credentials grant
-  private static TransitionModel<Tuple2<Tuple3<Request, UUID, ZonedDateTime>, Registration>, Void> clientCredentials(Duration lifetime) {
+  private static TransitionModel<Tuple2<Tuple3<Request, UUID, ZonedDateTime>, Registration>, Void> clientCredentials(Lifetimes lifetimes) {
     return onEvent(TokenRequestAuthenticated).to(States.Issued)
         .assembleInput()
         .when(d -> d.t1().t1().scope() != null && !d.t2().scopes().containsAll(Scopes.parse(d.t1().t1().scope()))).then(
             refuse(),
             d -> new Refusal(d.t1().t1().clientId(), "invalid_scope", "The requested scope exceeds the scope of the client", null, d.t1().t1().assertion() != null)
         )
-        .when(d -> resource(d.t1().t1(), d.t2()) != null).then(tokenForResource(lifetime), d -> d)
-        .otherwise(tokenIssued(TokenIssued, States.Issued), d -> issue(d.t1(), d.t2(), null, lifetime));
+        .when(d -> resource(d.t1().t1(), d.t2()) != null).then(tokenForResource(lifetimes), d -> d)
+        .otherwise(tokenIssued(TokenIssued, States.Issued), d -> issue(d.t1(), d.t2(), null, lifetimes));
   }
 
   /// The resource a token request is for: the one it names, or else the default resource of the client, unless it asks
@@ -483,7 +664,7 @@ public interface Tokens {
 
   /// Issues the token of the client credentials grant for a resource, the one it names or else the default resource of
   /// the client, which must be that of a client
-  private static TransitionModel<Tuple2<Tuple3<Request, UUID, ZonedDateTime>, Registration>, Void> tokenForResource(Duration lifetime) {
+  private static TransitionModel<Tuple2<Tuple3<Request, UUID, ZonedDateTime>, Registration>, Void> tokenForResource(Lifetimes lifetimes) {
     return onEvent(TokenForResourceRequested).to(States.Issued)
         .assembleInput()
         .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(Clients.ResourceClaimed, resource(d.t1().t1(), d.t2())))
@@ -501,7 +682,7 @@ public interface Tokens {
             refuse(),
             d -> new Refusal(d.t1().t1().t1().clientId(), "invalid_scope", "The scope " + Clients.RegistrationScope + " is not for a resource", null, d.t1().t1().t1().assertion() != null)
         )
-        .otherwise(tokenIssued(TokenIssued, States.Issued), d -> issue(d.t1().t1(), d.t1().t2(), resource(d.t1().t1().t1(), d.t1().t2()), lifetime));
+        .otherwise(tokenIssued(TokenIssued, States.Issued), d -> issue(d.t1().t1(), d.t1().t2(), resource(d.t1().t1().t1(), d.t1().t2()), lifetimes));
   }
 
   /// The refusal of a request for a resource which is not that of a client, RFC 8707 section 2
@@ -510,8 +691,8 @@ public interface Tokens {
   }
 
   /// Claims the DPoP proof of a token exchange, before the subject token is checked
-  private static TransitionModel<Tuple2<Tuple3<ExchangeRequest, UUID, ZonedDateTime>, Registration>, Void> tokenExchangeProven(Duration lifetime) {
-    return claimProof(TokenExchangeProven, States.Exchanged, d -> d.t1().t1().clientId(), d -> d.t1().t1().proof(), d -> d.t1().t1().assertion() != null, exchange(lifetime));
+  private static TransitionModel<Tuple2<Tuple3<ExchangeRequest, UUID, ZonedDateTime>, Registration>, Void> tokenExchangeProven(Lifetimes lifetimes) {
+    return claimProof(TokenExchangeProven, States.Exchanged, d -> d.t1().t1().clientId(), d -> d.t1().t1().proof(), d -> d.t1().t1().assertion() != null, exchange(lifetimes));
   }
 
   /// Exchanges the subject token of an authenticated client for a token for the target, RFC 8693 section 2. The subject
@@ -520,7 +701,7 @@ public interface Tokens {
   /// be that of a client, so that a service behind the client, e.g. the API behind an MCP server, needn't be registered,
   /// or a client, by its client id or resource. A subject token which is invalid or not issued for the client is
   /// `invalid_request`, section 2.2.2.
-  private static TransitionModel<Tuple2<Tuple3<ExchangeRequest, UUID, ZonedDateTime>, Registration>, Void> exchange(Duration lifetime) {
+  private static TransitionModel<Tuple2<Tuple3<ExchangeRequest, UUID, ZonedDateTime>, Registration>, Void> exchange(Lifetimes lifetimes) {
     return onEvent(TokenExchangeAuthenticated).to(States.Exchanged)
         .assembleInput()
         .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> target(d.t1().t1().target()))
@@ -572,7 +753,7 @@ public interface Tokens {
             refuse(),
             d -> exchangeRefusal(d.t1().t1(), "invalid_target", "The target is unknown", null)
         )
-        .otherwise(tokenIssued(TokenExchanged, States.Exchanged), d -> exchanged(d.t1(), d.t2(), d.t3() != null ? d.t3().audience() : d.t1().t1().target(), lifetime));
+        .otherwise(tokenIssued(TokenExchanged, States.Exchanged), d -> exchanged(d.t1(), d.t2(), d.t3() != null ? d.t3().audience() : d.t1().t1().target(), lifetimes));
   }
 
   /// Whether the target is one of the targets of the client: as it is named, or, if it is a client, by its client id or
@@ -607,7 +788,7 @@ public interface Tokens {
   /// RFC 8693 section 4.1.
   ///
   /// @param audience the resource of the target, or its client id if it is a client without one
-  private static IssuedToken exchanged(Tuple3<ExchangeRequest, UUID, ZonedDateTime> request, Registration client, String audience, Duration lifetime) {
+  private static IssuedToken exchanged(Tuple3<ExchangeRequest, UUID, ZonedDateTime> request, Registration client, String audience, Lifetimes lifetimes) {
     SubjectToken subjectToken = request.t1().subjectToken();
     String scope = request.t1().scope() != null ?
         Scopes.format(Scopes.parse(request.t1().scope())) :
@@ -623,7 +804,7 @@ public interface Tokens {
         subjectToken.subject(),
         scope,
         issuedAt,
-        Math.min(issuedAt + lifetime.toSeconds(), subjectToken.expiresAt()),
+        Math.min(issuedAt + lifetimes.accessToken().toSeconds(), subjectToken.expiresAt()),
         subjectToken.claims(),
         jkt(request.t1().proof()),
         audience,
@@ -644,14 +825,14 @@ public interface Tokens {
   }
 
   /// Claims the DPoP proof of a token request, before its scope is checked
-  private static TransitionModel<Tuple2<Tuple3<Request, UUID, ZonedDateTime>, Registration>, Void> tokenRequestProven(Duration lifetime) {
-    return claimProof(TokenRequestProven, States.Issued, d -> d.t1().t1().clientId(), d -> d.t1().t1().proof(), d -> d.t1().t1().assertion() != null, clientCredentials(lifetime));
+  private static TransitionModel<Tuple2<Tuple3<Request, UUID, ZonedDateTime>, Registration>, Void> tokenRequestProven(Lifetimes lifetimes) {
+    return claimProof(TokenRequestProven, States.Issued, d -> d.t1().t1().clientId(), d -> d.t1().t1().proof(), d -> d.t1().t1().assertion() != null, clientCredentials(lifetimes));
   }
 
   /// Claims the DPoP proof of a code redemption, before the code is redeemed, so that a proof used again doesn't use up
   /// the code
-  private static TransitionModel<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> codeRedemptionProven(Duration lifetime) {
-    return claimProof(CodeRedemptionProven, States.UserTokensIssued, d -> d.t1().clientId(), d -> d.t1().proof(), d -> d.t1().assertion() != null, redeem(lifetime));
+  private static TransitionModel<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> codeRedemptionProven(Lifetimes lifetimes) {
+    return claimProof(CodeRedemptionProven, States.UserTokensIssued, d -> d.t1().clientId(), d -> d.t1().proof(), d -> d.t1().assertion() != null, redeem(lifetimes));
   }
 
   private static TransitionModel<IssuedToken, IssuedToken> tokenIssued(EventType<IssuedToken, IssuedToken> eventType, State state) {
@@ -769,60 +950,281 @@ public interface Tokens {
   /// Looks up the code of an authenticated client, and redeems it if it was issued to the client. A code issued to
   /// another client is refused without being used up, as a public client has no credentials which would keep anyone
   /// who names it from using up the codes of others. Every refusal is the `invalid_grant` of RFC 6749 section 5.2.
-  private static TransitionModel<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> redeem(Duration lifetime) {
+  private static TransitionModel<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> redeem(Lifetimes lifetimes) {
     return onEvent(CodeRedemptionAuthenticated).to(States.UserTokensIssued)
         .assembleInput()
         .trigger(Authorizations.CodeLookedUp).on(Authorizations.Authorization).identifiedBy(d -> idEvent(Authorizations.CodeClaimed, d.t1().codeHash()))
-        // isRejected() marks a rejected lookup, of a code which is unknown or used, as handled
-        .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
-            refuse(),
-            d -> invalidGrant(d.t1().t1(), "The authorization code is invalid or used")
-        )
+        // isRejected() marks a rejected lookup, of a code which is unknown or used, as handled. A used code may have
+        // been redeemed with a refresh token, whose family is revoked then.
+        .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(redeemAgain(), Tuple2::t1)
         // Told as a code which is invalid or used, so that no one can tell a live code from a dead one by naming a
         // public client, which a code of another client wouldn't use up
-        .when(d -> !d.t2().accepted().event().getUnmarshalledData().clientId().equals(d.t1().t1().clientId())).then(
+        .when(d -> !granted(d.t2()).request().clientId().equals(d.t1().t1().clientId())).then(
             refuse(),
             d -> new Refusal(d.t1().t1().clientId(), "invalid_grant", "The authorization code is invalid or used", "The authorization code was issued to another client", d.t1().t1().assertion() != null)
         )
-        .otherwise(redeemMatched(lifetime), Tuple2::t1);
+        .otherwise(redeemMatched(lifetimes), d -> tuple(d.t1(), granted(d.t2())));
   }
 
-  /// Redeems the code issued to the client. The code is used up by the attempt, so a code which is refused, e.g. for a
-  /// wrong code verifier, can't be tried again.
-  private static TransitionModel<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> redeemMatched(Duration lifetime) {
-    return onEvent(CodeRedemptionMatched).to(States.UserTokensIssued)
+  /// Looks up a code which is unknown or used as one redeemed with a refresh token, and revokes the refresh tokens
+  /// issued for it if it is redeemed again as the client redeemed it, so that a code stolen and redeemed first doesn't
+  /// give the thief refresh tokens which outlive the client's notice. The redemption must be one that would have been
+  /// granted, but for the code's age: of the client, which a public client proves by the code verifier only, with the
+  /// redirect URI and the code verifier of the authorization request, and with a proof of the key of the refresh tokens
+  /// if they are bound. Anything less revokes nothing, as a used code alone, e.g. from a log or the browser's history,
+  /// must not let anyone sign the user out.
+  private static TransitionModel<Tuple3<CodeRequest, UUID, ZonedDateTime>, Void> redeemAgain() {
+    return onEvent(CodeRedemptionRepeated).to(States.UserTokensIssued)
         .assembleInput()
-        .trigger(Authorizations.CodeRedeemed).with(d -> new Redemption(d.t2().toString(), d.t1().clientId())).on(Authorizations.Authorization).identifiedBy(d -> idEvent(Authorizations.CodeClaimed, d.t1().codeHash()))
+        .trigger(Authorizations.RedeemedCodeLookedUp).on(Authorizations.Authorization).identifiedBy(d -> idEvent(Authorizations.CodeClaimed, d.t1().codeHash()))
+        // isRejected() marks a rejected lookup, of a code which is unknown, unused, or used without a refresh token, or
+        // whose refresh tokens are revoked, as handled
         .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
             refuse(),
             d -> invalidGrant(d.t1().t1(), "The authorization code is invalid or used")
         )
-        .when(d -> !granted(d.t2()).request().redirectUri().equals(d.t1().t1().redirectUri())).then(
+        .when(d -> !family(d.t2()).granted().request().clientId().equals(d.t1().t1().clientId())).then(
             refuse(),
-            d -> invalidGrant(d.t1().t1(), "The redirect URI differs from that of the authorization request")
+            d -> new Refusal(d.t1().t1().clientId(), "invalid_grant", "The authorization code is invalid or used", "The authorization code was issued to another client", d.t1().t1().assertion() != null)
         )
-        .when(d -> !Objects.equals(granted(d.t2()).request().codeChallenge(), d.t1().t1().codeChallenge())).then(
+        .when(d -> bindingRefusal(d.t1().t1(), family(d.t2()).granted()) != null).then(refuse(), d -> bindingRefusal(d.t1().t1(), family(d.t2()).granted()))
+        .when(d -> !provesKey(d.t1().t1().proof(), family(d.t2()).current().jkt())).then(
             refuse(),
-            d -> invalidGrant(d.t1().t1(), d.t1().t1().codeChallenge() == null ? "The code verifier is missing" : "The code verifier does not match the code challenge")
+            d -> new Refusal(d.t1().t1().clientId(), "invalid_grant", "The authorization code is invalid or used", "The authorization code was redeemed before, and is redeemed again without a proof of the key of its refresh tokens", d.t1().t1().assertion() != null)
         )
-        .when(d -> d.t1().t3().toEpochSecond() > granted(d.t2()).authentication().issuedAt() + Authorizations.CodeLifetime.toSeconds()).then(
-            refuse(),
-            d -> invalidGrant(d.t1().t1(), "The authorization code has expired")
-        )
-        // The resource of a token request is one of those of the authorization request, RFC 8707 section 2.2, which has
-        // one at most. The code is used up, as by any other refusal.
-        .when(d -> d.t1().t1().resource() != null && !d.t1().t1().resource().equals(granted(d.t2()).request().resource())).then(
-            refuse(),
-            d -> new Refusal(d.t1().t1().clientId(), "invalid_target", "The resource is not that of the authorization request", null, d.t1().t1().assertion() != null)
-        )
-        .otherwise(userTokensIssued(), d -> userTokens(d.t1(), granted(d.t2()), lifetime));
+        .otherwise(
+            codeReused(),
+            d -> tuple(
+                new Refusal(d.t1().t1().clientId(), "invalid_grant", "The authorization code is invalid or used", "The authorization code was redeemed before, with a refresh token", d.t1().t1().assertion() != null),
+                d.t1().t1().codeHash()
+            )
+        );
   }
 
+  /// A code redeemed again, which revokes the refresh tokens issued for it
+  private static TransitionModel<Tuple2<Refusal, String>, Refusal> codeReused() {
+    return onEvent(CodeReused).to(States.Refused).severity(Severity.Warning)
+        .assemble(c -> tuple(c.input().t1(), c.input().t2(), c.log().entityId()))
+        .trigger(Authorizations.RefreshTokensRevoked).with(d -> new Revocation(d.t3().toString(), d.t1().reason())).on(Authorizations.Authorization).identifiedBy(d -> idEvent(Authorizations.CodeClaimed, d.t2()))
+        .trigger(Replies.ReplyCreated).with(d -> reply(d.t1().t1())).on(Request).identifiedBy(entityIdFromSession())
+        .output(d -> d.t1().t1().t1());
+  }
+
+  /// Redeems the code issued to the client, with what it was issued for. The code is used up by the attempt, so a code
+  /// which is refused, e.g. for a wrong code verifier, can't be tried again. The authorization records the redemption
+  /// once it is decided, with the refresh token if one is issued, as one event of the request.
+  private static TransitionModel<Tuple2<Tuple3<CodeRequest, UUID, ZonedDateTime>, Granted>, Void> redeemMatched(Lifetimes lifetimes) {
+    return onEvent(CodeRedemptionMatched).to(States.UserTokensIssued)
+        .assembleInput()
+        .when(d -> redemptionRefusal(d.t1(), d.t2()) != null).then(
+            codeUsedUp(),
+            d -> tuple(redemptionRefusal(d.t1(), d.t2()), redemption(d.t1()), d.t1().t1())
+        )
+        // A client of the refresh token grant gets a refresh token too, which starts the family of the sign-in
+        .when(d -> d.t1().t1().refreshToken() != null).then(
+            refreshTokenGranted(),
+            d -> tuple(
+                userTokens(d.t1().t2(), d.t1().t1().clientId(), d.t1().t3(), d.t1().t1().proof(), d.t2(), d.t2().request().scope(), d.t2().request().nonce(), d.t1().t1().refreshToken().token(), lifetimes),
+                refreshToken(d.t1().t2(), d.t1().t1().refreshToken(), d.t1().t3()),
+                d.t1().t1()
+            )
+        )
+        .otherwise(
+            codeRedeemed(),
+            d -> tuple(
+                userTokens(d.t1().t2(), d.t1().t1().clientId(), d.t1().t3(), d.t1().t1().proof(), d.t2(), d.t2().request().scope(), d.t2().request().nonce(), null, lifetimes),
+                redemption(d.t1()),
+                d.t1().t1()
+            )
+        );
+  }
+
+  /// Why a code issued to the client is refused, or null if it isn't
+  private static Refusal redemptionRefusal(Tuple3<CodeRequest, UUID, ZonedDateTime> request, Granted granted) {
+    CodeRequest code = request.t1();
+    Refusal binding = bindingRefusal(code, granted);
+    if (binding != null)
+      return binding;
+    if (request.t3().toEpochSecond() > granted.authentication().issuedAt() + Authorizations.CodeLifetime.toSeconds())
+      return invalidGrant(code, "The authorization code has expired");
+    // The resource of a token request is one of those of the authorization request, RFC 8707 section 2.2, which has
+    // one at most. The code is used up, as by any other refusal.
+    if (code.resource() != null && !code.resource().equals(granted.request().resource()))
+      return new Refusal(code.clientId(), "invalid_target", "The resource is not that of the authorization request", null, code.assertion() != null);
+    return null;
+  }
+
+  /// Why a code issued to the client is refused for the redirect URI or code verifier of the redemption, which bind it to
+  /// the authorization request, or null if it isn't
+  private static Refusal bindingRefusal(CodeRequest code, Granted granted) {
+    if (!granted.request().redirectUri().equals(code.redirectUri()))
+      return invalidGrant(code, "The redirect URI differs from that of the authorization request");
+    if (!Objects.equals(granted.request().codeChallenge(), code.codeChallenge()))
+      return invalidGrant(code, code.codeChallenge() == null ? "The code verifier is missing" : "The code verifier does not match the code challenge");
+    return null;
+  }
+
+  /// Whether the proof is by the key of the thumbprint, if there is one
+  private static boolean provesKey(DPoPProof proof, String jkt) {
+    return jkt == null || proof != null && jkt.equals(proof.jkt());
+  }
+
+  private static Redemption redemption(Tuple3<CodeRequest, UUID, ZonedDateTime> request) {
+    return new Redemption(request.t2().toString(), request.t1().clientId());
+  }
+
+  /// Uses up the code of a refused redemption, so that it can't be tried again
+  private static TransitionModel<Tuple3<Refusal, Redemption, CodeRequest>, Void> codeUsedUp() {
+    return onEvent(CodeRedemptionRefused).to(States.UserTokensIssued)
+        .assembleInput()
+        .trigger(Authorizations.CodeRedeemed).with(Tuple3::t2).on(Authorizations.Authorization).identifiedBy(d -> idEvent(Authorizations.CodeClaimed, d.t3().codeHash()))
+        // isRejected() marks a rejected event, of a code used meanwhile, as handled
+        .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(refuse(), d -> invalidGrant(d.t1().t3(), "The authorization code is invalid or used"))
+        .otherwise(refuse(), d -> d.t1().t1());
+  }
+
+  /// Redeems the code, and issues the tokens
+  private static TransitionModel<Tuple3<UserTokens, Redemption, CodeRequest>, Void> codeRedeemed() {
+    return onEvent(CodeRedemptionGranted).to(States.UserTokensIssued)
+        .assembleInput()
+        .trigger(Authorizations.CodeRedeemed).with(Tuple3::t2).on(Authorizations.Authorization).identifiedBy(d -> idEvent(Authorizations.CodeClaimed, d.t3().codeHash()))
+        .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(refuse(), d -> invalidGrant(d.t1().t3(), "The authorization code is invalid or used"))
+        .otherwise(userTokensIssued(), d -> d.t1().t1());
+  }
+
+  /// Redeems the code with the refresh token, which starts the family of refresh tokens of the sign-in, and issues the
+  /// tokens
+  private static TransitionModel<Tuple3<UserTokens, RefreshToken, CodeRequest>, Void> refreshTokenGranted() {
+    return onEvent(RefreshTokenGranted).to(States.UserTokensIssued)
+        .assembleInput()
+        .trigger(Authorizations.CodeRedeemedWithRefreshToken).with(Tuple3::t2).on(Authorizations.Authorization).identifiedBy(d -> idEvent(Authorizations.CodeClaimed, d.t3().codeHash()))
+        .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(refuse(), d -> invalidGrant(d.t1().t3(), "The authorization code is invalid or used"))
+        .otherwise(userTokensIssued(), d -> d.t1().t1());
+  }
+
+  /// The tokens issued for the user, with the refresh token in the reply only, which is not stored
   private static TransitionModel<UserTokens, UserTokens> userTokensIssued() {
     return onEvent(UserTokensIssued).to(States.UserTokensIssued)
         .assembleInput()
         .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, d)).on(Request).identifiedBy(entityIdFromSession())
-        .output(Tuple2::t1);
+        .output(Tuple2::t1).masked(UserTokens::stored);
+  }
+
+  /// Claims the DPoP proof of a refresh, before the refresh token is looked up, so that a proof used again doesn't use
+  /// up the refresh token
+  private static TransitionModel<Tuple3<RefreshRequest, UUID, ZonedDateTime>, Void> refreshProven(Lifetimes lifetimes) {
+    return claimProof(RefreshProven, States.UserTokensIssued, d -> d.t1().clientId(), d -> d.t1().proof(), d -> d.t1().assertion() != null, refresh(lifetimes));
+  }
+
+  /// Looks up the family of the refresh token of an authenticated client, and refreshes the tokens of the user if the
+  /// refresh token is of the client, bound to the key of the proof if it is bound, the current one of the family, and
+  /// unexpired. Only the current refresh token is used up by a refresh, and one used before revokes the family, if it
+  /// comes with a proof of the key of the family when it is bound. Any
+  /// other refusal leaves the family as it is, so that no client, a public one included, can use up the refresh tokens
+  /// of another, nor a stolen refresh token bound to a key be used up without it. Every refusal of the refresh token is
+  /// the `invalid_grant` of RFC 6749 section 5.2, told as one that is invalid or revoked, so that a refresh token of
+  /// another client can't be told from a dead one.
+  private static TransitionModel<Tuple3<RefreshRequest, UUID, ZonedDateTime>, Void> refresh(Lifetimes lifetimes) {
+    return onEvent(RefreshAuthenticated).to(States.UserTokensIssued)
+        .assembleInput()
+        .trigger(Authorizations.RefreshTokenLookedUp).on(Authorizations.Authorization).identifiedBy(d -> idEvent(Authorizations.RefreshTokenClaimed, d.t1().refreshTokenHash()))
+        // isRejected() marks a rejected lookup, of a refresh token which is unknown or of a revoked family, as handled
+        .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
+            refuse(),
+            d -> invalidRefreshToken(d.t1().t1(), null)
+        )
+        .when(d -> !family(d.t2()).granted().request().clientId().equals(d.t1().t1().clientId())).then(
+            refuse(),
+            d -> invalidRefreshToken(d.t1().t1(), "The refresh token was issued to another client")
+        )
+        // A refresh token bound to a key is accepted only with a proof of the key, RFC 9449 section 5. The refresh
+        // tokens of a family are bound to the same key, so this is checked before a refresh token used before revokes
+        // the family: one used before is no use to anyone without the key, so it revokes nothing without a proof of it.
+        .when(d -> family(d.t2()).current().jkt() != null && d.t1().t1().proof() == null).then(
+            refuse(),
+            d -> new Refusal(d.t1().t1().clientId(), "invalid_dpop_proof", "The refresh token is bound by DPoP, so the client must send a DPoP proof", null, d.t1().t1().assertion() != null)
+        )
+        .when(d -> family(d.t2()).current().jkt() != null && !family(d.t2()).current().jkt().equals(d.t1().t1().proof().jkt())).then(
+            refuse(),
+            d -> invalidRefreshToken(d.t1().t1(), "The refresh token is bound to another key than that of the DPoP proof")
+        )
+        .when(d -> !family(d.t2()).current().hash().equals(d.t1().t1().refreshTokenHash())).then(
+            revoke(),
+            d -> tuple(invalidRefreshToken(d.t1().t1(), "The refresh token was used before"), d.t1().t1().refreshTokenHash())
+        )
+        .when(d -> d.t1().t3().toEpochSecond() > family(d.t2()).granted().authentication().issuedAt() + lifetimes.refreshToken().toSeconds()).then(
+            refuse(),
+            d -> invalidRefreshToken(d.t1().t1(), "The refresh tokens of the sign-in have expired")
+        )
+        .when(d -> lifetimes.refreshTokenIdle() != null && d.t1().t3().toEpochSecond() > family(d.t2()).current().issuedAt() + lifetimes.refreshTokenIdle().toSeconds()).then(
+            refuse(),
+            d -> invalidRefreshToken(d.t1().t1(), "The refresh token has expired, as it wasn't used in time")
+        )
+        // The access token may have fewer scopes than the refresh token, which keeps all of them, RFC 6749 section 6
+        .when(d -> d.t1().t1().scope() != null && !Scopes.parse(family(d.t2()).granted().request().scope()).containsAll(Scopes.parse(d.t1().t1().scope()))).then(
+            refuse(),
+            d -> new Refusal(d.t1().t1().clientId(), "invalid_scope", "The requested scope exceeds the scope of the refresh token", null, d.t1().t1().assertion() != null)
+        )
+        // The resource of a refresh is that of the authorization request, as for the code, RFC 8707 section 2.2
+        .when(d -> d.t1().t1().resource() != null && !d.t1().t1().resource().equals(family(d.t2()).granted().request().resource())).then(
+            refuse(),
+            d -> new Refusal(d.t1().t1().clientId(), "invalid_target", "The resource is not that of the authorization request", null, d.t1().t1().assertion() != null)
+        )
+        .otherwise(refreshMatched(), d -> refreshed(d.t1(), family(d.t2()), lifetimes));
+  }
+
+  /// Issues the next refresh token of the family, which uses up the one of the request, and the tokens
+  private static TransitionModel<Tuple3<UserTokens, RefreshToken, String>, Void> refreshMatched() {
+    return onEvent(RefreshMatched).to(States.UserTokensIssued)
+        .assembleInput()
+        .trigger(Authorizations.TokenRefreshed).with(Tuple3::t2).on(Authorizations.Authorization).identifiedBy(d -> idEvent(Authorizations.RefreshTokenClaimed, d.t3()))
+        // A family revoked meanwhile, as by a refresh token used again at the same time
+        .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
+            refuse(),
+            d -> new Refusal(d.t1().t1().accessToken().clientId(), "invalid_grant", "The refresh token is invalid or revoked", "The refresh tokens were revoked meanwhile", false)
+        )
+        .otherwise(userTokensIssued(), d -> d.t1().t1());
+  }
+
+  /// A refresh token used again, which revokes the refresh tokens of its sign-in
+  private static TransitionModel<Tuple2<Refusal, String>, Refusal> revoke() {
+    return onEvent(RefreshTokenReused).to(States.Refused).severity(Severity.Warning)
+        .assemble(c -> tuple(c.input().t1(), c.input().t2(), c.log().entityId()))
+        .trigger(Authorizations.RefreshTokensRevoked).with(d -> new Revocation(d.t3().toString(), d.t1().reason())).on(Authorizations.Authorization).identifiedBy(d -> idEvent(Authorizations.RefreshTokenClaimed, d.t2()))
+        .trigger(Replies.ReplyCreated).with(d -> reply(d.t1().t1())).on(Request).identifiedBy(entityIdFromSession())
+        .output(d -> d.t1().t1().t1());
+  }
+
+  /// The refusal of a refresh token, which tells the client nothing but that it is invalid or revoked, so that it
+  /// doesn't tell a refresh token of another client, or a used one, from one which never was. What is wrong is told the
+  /// event log.
+  ///
+  /// @param reason what is wrong, or null if the refresh token is unknown, or of a family revoked
+  private static Refusal invalidRefreshToken(RefreshRequest request, String reason) {
+    return new Refusal(request.clientId(), "invalid_grant", "The refresh token is invalid or revoked", reason, request.assertion() != null);
+  }
+
+  private static Family family(ProcessResult<Family> result) {
+    return result.accepted().event().getUnmarshalledData();
+  }
+
+  /// The refresh token issued to a token request, of which only the hash is stored
+  private static RefreshToken refreshToken(UUID tokenRequest, NewRefreshToken refreshToken, ZonedDateTime issuedAt) {
+    return new RefreshToken(tokenRequest.toString(), refreshToken.hash(), refreshToken.jkt(), issuedAt.toEpochSecond());
+  }
+
+  /// The tokens of a refresh, with the scope requested or all of the refresh token, and the next refresh token, bound as
+  /// the family is, and the hash of the refresh token used up, which finds the family. The ID token has no nonce, and
+  /// the time the user signed in, OpenID Connect Core section 12.2.
+  private static Tuple3<UserTokens, RefreshToken, String> refreshed(Tuple3<RefreshRequest, UUID, ZonedDateTime> request, Family family, Lifetimes lifetimes) {
+    RefreshRequest refresh = request.t1();
+    var next = new NewRefreshToken(refresh.refreshToken().token(), family.current().jkt());
+    String scope = refresh.scope() != null ? Scopes.format(Scopes.parse(refresh.scope())) : family.granted().request().scope();
+    return tuple(
+        userTokens(request.t2(), refresh.clientId(), request.t3(), refresh.proof(), family.granted(), scope, null, next.token(), lifetimes),
+        refreshToken(request.t2(), next, request.t3()),
+        refresh.refreshTokenHash()
+    );
   }
 
   private static Refusal invalidGrant(CodeRequest request, String description) {
@@ -833,27 +1235,34 @@ public interface Tokens {
     return result.accepted().event().getUnmarshalledData();
   }
 
-  /// The access token, for the UserInfo endpoint, and the ID token of the user signed in to the client
-  private static UserTokens userTokens(Tuple3<CodeRequest, UUID, ZonedDateTime> request, Granted granted, Duration lifetime) {
-    long issuedAt = request.t3().toEpochSecond();
-    long expiresAt = issuedAt + lifetime.toSeconds();
+  /// The access token, for the UserInfo endpoint, and the ID token of the user signed in to the client, with the claims
+  /// of the scope
+  ///
+  /// @param id           the entity id of the token request, the `jti` of the access token
+  /// @param proof        the DPoP proof the access token is bound to the key of, or null for a bearer token
+  /// @param nonce        the nonce of the ID token, or null for none
+  /// @param refreshToken the refresh token issued with them, or null for none
+  private static UserTokens userTokens(UUID id, String clientId, ZonedDateTime now, DPoPProof proof, Granted granted, String scope, String nonce, String refreshToken, Lifetimes lifetimes) {
+    long issuedAt = now.toEpochSecond();
+    long expiresAt = issuedAt + lifetimes.accessToken().toSeconds();
     var user = granted.authentication().user();
-    var scopes = Scopes.parse(granted.request().scope());
+    var scopes = Scopes.parse(scope);
     boolean email = scopes.contains("email");
     boolean profile = scopes.contains("profile");
     return new UserTokens(
-        new IssuedToken(request.t2().toString(), request.t1().clientId(), user.subject(), granted.request().scope(), issuedAt, expiresAt, null, jkt(request.t1().proof()), granted.request().resource(), null),
+        new IssuedToken(id.toString(), clientId, user.subject(), scope, issuedAt, expiresAt, null, jkt(proof), granted.request().resource(), null),
         new IdToken(
             user.subject(),
-            request.t1().clientId(),
-            granted.request().nonce(),
+            clientId,
+            nonce,
             granted.authentication().authTime(),
             issuedAt,
             expiresAt,
             email ? user.email() : null,
             email && user.email() != null ? Boolean.TRUE.equals(user.emailVerified()) : null,
             profile ? user.name() : null
-        )
+        ),
+        refreshToken
     );
   }
 
@@ -906,12 +1315,12 @@ public interface Tokens {
   /// the registration scope for a resource, and with the claims of the client
   ///
   /// @param audience the resource the token is for, or null for none
-  private static IssuedToken issue(Tuple3<Request, UUID, ZonedDateTime> request, Registration client, String audience, Duration lifetime) {
+  private static IssuedToken issue(Tuple3<Request, UUID, ZonedDateTime> request, Registration client, String audience, Lifetimes lifetimes) {
     String scope = request.t1().scope() != null ?
         Scopes.format(Scopes.parse(request.t1().scope())) :
         Scopes.format(client.scopes().stream().filter(s -> audience == null || !s.equals(Clients.RegistrationScope)).toList());
     long issuedAt = request.t3().toEpochSecond();
-    return new IssuedToken(request.t2().toString(), client.clientId(), client.tokenSubject(), scope, issuedAt, issuedAt + lifetime.toSeconds(), client.claims(), jkt(request.t1().proof()), audience, null);
+    return new IssuedToken(request.t2().toString(), client.clientId(), client.tokenSubject(), scope, issuedAt, issuedAt + lifetimes.accessToken().toSeconds(), client.claims(), jkt(request.t1().proof()), audience, null);
   }
 
   /// The thumbprint the access token is bound to, of the key of the DPoP proof of its request, or null if it had none
