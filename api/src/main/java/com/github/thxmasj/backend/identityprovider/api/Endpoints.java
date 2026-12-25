@@ -188,31 +188,33 @@ final class Endpoints {
 
   }
 
-  /// The credentials of a request to the token endpoint: its Basic credentials, its client assertion of a client, or
-  /// the client id of a public client, which has no credentials, of which one is not null, or the refusal of a request
-  /// which isn't authenticated. They are parsed both by the requests
-  /// answered at once, to find those which aren't authenticated, and by the content parser of the token endpoint,
-  /// which the inbox asks separately, so that a request with a client assertion has its form and assertion parsed by
-  /// each. The form of a request with Basic credentials is only parsed by the content parser.
-  ///
-  /// @param unauthenticated why the request isn't authenticated, or null if it is. It is answered at once and not
-  ///                        stored, as anyone can send it.
-  /// @param form            the form of a request with a client assertion or of a public client, or null
-  /// @param publicClientId  the `client_id` of the form of a request without credentials, which the token request
-  ///                        refuses unless it is that of a public client, or null
-  private record Credentials(
-      Tokens.Refusal unauthenticated,
-      String[] basic,
-      ClientAssertions.Assertion assertion,
-      Map<String, String> form,
-      String publicClientId
-  ) {
+  /// The credentials of a request to the token endpoint, or why it isn't authenticated. They are parsed both by the
+  /// requests answered at once, to find those which aren't authenticated, and by the content parser of the token
+  /// endpoint, which the inbox asks separately, so that a request with a client assertion has its form and assertion
+  /// parsed by each.
+  private sealed interface Credentials {
 
+    /// A request which isn't authenticated, answered at once and not stored, as anyone can send it
+    ///
     /// @param asserted whether the request has a client assertion, rather than an Authorization header or no
     ///                 credentials, so that its refusal has no challenge of HTTP Basic
     static Credentials refused(boolean asserted, String error, String description) {
-      return new Credentials(new Tokens.Refusal(null, error, description, null, asserted), null, null, null, null);
+      return new Unauthenticated(new Tokens.Refusal(null, error, description, null, asserted));
     }
+
+    /// A request which isn't authenticated
+    record Unauthenticated(Tokens.Refusal refusal) implements Credentials {}
+
+    /// The client id and secret of a Basic Authorization header. The form of the request is parsed only by the content
+    /// parser, so that an invalid form of an authenticated client is stored as a refusal of its token request.
+    record Basic(String clientId, String secret) implements Credentials {}
+
+    /// The client assertion of a client, with the form it was parsed from
+    record Asserted(ClientAssertions.Assertion assertion, Map<String, String> form) implements Credentials {}
+
+    /// The `client_id` of the form of a request without credentials, which the token request refuses unless it is
+    /// that of a public client
+    record Public(String clientId, Map<String, String> form) implements Credentials {}
 
   }
 
@@ -229,10 +231,10 @@ final class Endpoints {
     if (!Masking.isForm(request))
       return Credentials.refused(false, "invalid_request", "Content-Type must be application/x-www-form-urlencoded");
     String authorization = request.singleHeaderValue("Authorization");
-    Optional<String[]> basic = basicCredentials(authorization);
+    Optional<Credentials.Basic> basic = basicCredentials(authorization);
     // A refusal of an authenticated client, e.g. of an invalid form, is stored as its token request
     if (basic.isPresent())
-      return new Credentials(null, basic.get(), null, null, null);
+      return basic.get();
     Map<String, String> form;
     try {
       form = Form.parse(request.body());
@@ -245,7 +247,7 @@ final class Endpoints {
       // A public client names itself by client_id, RFC 6749 section 3.2.1. Whether it is public is told by the token
       // request, so that a confidential client without credentials is refused as any failed client authentication.
       if (authorization == null && form.get("client_id") != null && !form.get("client_id").isEmpty())
-        return new Credentials(null, null, null, form, form.get("client_id"));
+        return new Credentials.Public(form.get("client_id"), form);
       return Credentials.refused(false, "invalid_client", "Clients must authenticate with HTTP Basic or a client assertion, or name themselves by client_id as public clients");
     }
     if (authorization != null)
@@ -263,15 +265,14 @@ final class Endpoints {
       return Credentials.refused(true, "invalid_request", "Clients must authenticate with one method only");
     if (assertion == null)
       return Credentials.refused(true, "invalid_client", "Client authentication failed");
-    return new Credentials(null, null, assertion, form, null);
+    return new Credentials.Asserted(assertion, form);
   }
 
   /// The error response of RFC 6749 section 5.2 to a request to the token endpoint which isn't authenticated, or null
   /// if it is. A failed client authentication is a 401 with the challenge of HTTP Basic, or a 400 if the request has a
   /// client assertion (see [Tokens#status(Tokens.Refusal)]).
   private HttpResponse<byte[]> unauthenticatedRefusal(HttpRequest<byte[]> request) {
-    Tokens.Refusal refusal = credentials(request).unauthenticated();
-    if (refusal == null)
+    if (!(credentials(request) instanceof Credentials.Unauthenticated(Tokens.Refusal refusal)))
       return null;
     int status = Tokens.status(refusal);
     var headers = noStore(Headers.none());
@@ -285,15 +286,19 @@ final class Endpoints {
   /// which isn't authenticated is answered at once, and doesn't get here. A request with a DPoP proof, RFC 9449
   /// section 5, has it verified here, and claimed by the token request, which binds the access token to its key.
   Validated<TokenEndpointRequest> tokenEndpointRequest(HttpRequest<byte[]> request) {
-    Credentials credentials = credentials(request);
-    if (credentials.unauthenticated() != null)
-      return valid(TokenEndpointRequest.refused(credentials.unauthenticated()));
+    return switch (credentials(request)) {
+      case Credentials.Unauthenticated(Tokens.Refusal refusal) -> valid(TokenEndpointRequest.refused(refusal));
+      case Credentials.Asserted(ClientAssertions.Assertion assertion, Map<String, String> form) ->
+          valid(assertedTokenEndpointRequest(form, assertion, proof(request)));
+      case Credentials.Public(String clientId, Map<String, String> form) ->
+          valid(tokenEndpointRequest(form, clientId, null, null, proof(request)));
+      case Credentials.Basic(String clientId, String secret) -> basicTokenEndpointRequest(request, clientId, secret);
+    };
+  }
+
+  /// The request to the token endpoint of a client with Basic credentials, whose form is parsed here
+  private Validated<TokenEndpointRequest> basicTokenEndpointRequest(HttpRequest<byte[]> request, String clientId, String secret) {
     Validated<Tokens.DPoPProof> proof = proof(request);
-    if (credentials.assertion() != null)
-      return valid(assertedTokenEndpointRequest(credentials.form(), credentials.assertion(), proof));
-    if (credentials.publicClientId() != null)
-      return valid(tokenEndpointRequest(credentials.form(), credentials.publicClientId(), null, null, proof));
-    String clientId = credentials.basic()[0];
     Map<String, String> form;
     try {
       form = Form.parse(request.body());
@@ -303,7 +308,7 @@ final class Endpoints {
     // A client authenticates with one method, RFC 6749 section 2.3
     if (form.containsKey("client_secret") || form.containsKey("client_assertion") || form.containsKey("client_assertion_type"))
       return valid(TokenEndpointRequest.refused(clientId, false, "invalid_request", "Clients must authenticate with one method only"));
-    return valid(tokenEndpointRequest(form, clientId, credentials.basic()[1], null, proof));
+    return valid(tokenEndpointRequest(form, clientId, secret, null, proof));
   }
 
   /// The DPoP proof of a request to the token endpoint, verified for the endpoint, or null if it has none. The token
@@ -661,7 +666,7 @@ final class Endpoints {
   }
 
   /// The client id and secret of a Basic Authorization header, which are form-urlencoded, RFC 6749 section 2.3.1
-  private static Optional<String[]> basicCredentials(String authorization) {
+  private static Optional<Credentials.Basic> basicCredentials(String authorization) {
     if (authorization == null || !authorization.regionMatches(true, 0, "Basic ", 0, 6))
       return Optional.empty();
     try {
@@ -673,7 +678,7 @@ final class Endpoints {
       String secret = Form.decode(decoded.substring(colon + 1));
       if (clientId.isEmpty() || secret.isEmpty())
         return Optional.empty();
-      return Optional.of(new String[] {clientId, secret});
+      return Optional.of(new Credentials.Basic(clientId, secret));
     } catch (IllegalArgumentException e) {
       return Optional.empty();
     }
