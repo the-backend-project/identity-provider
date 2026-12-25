@@ -6,8 +6,10 @@ An OAuth 2.0 authorization server for the
 [resource indicators](https://www.rfc-editor.org/rfc/rfc8707) and
 [token exchange](https://www.rfc-editor.org/rfc/rfc8693) for a service calling another on behalf of the user, and an
 [OpenID Connect](https://openid.net/specs/openid-connect-core-1_0.html) provider for web apps to sign users in with,
-and public clients that can't keep a secret, such as native apps and MCP clients, with PKCE, and with
-[refresh tokens](https://www.rfc-editor.org/rfc/rfc6749#section-6), rotated at each use, to keep the users signed in.
+and public clients that can't keep a secret, such as native apps and MCP clients, with PKCE, registered or identified
+by [Client ID Metadata Documents](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/), and
+with [refresh tokens](https://www.rfc-editor.org/rfc/rfc6749#section-6), rotated at each use, to keep the users
+signed in.
 Users sign in with an upstream OpenID Connect provider, e.g. Microsoft Entra ID, or choose one of several, e.g.
 Microsoft or Google, so they keep their single sign-on and no passwords are kept here. Clients get access tokens to
 call other services with, and the services verify the tokens with the identity provider's public keys, e.g. with the

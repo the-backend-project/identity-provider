@@ -29,6 +29,48 @@ public class ConfigTest {
     return env;
   }
 
+  private static final String[] upstream = {
+      "DATABASE_USER", "u", "DATABASE_PASSWORD", "p",
+      "UPSTREAM_ISSUER", "https://login.example.com/tenant/v2.0", "UPSTREAM_CLIENT_ID", "idp", "UPSTREAM_CLIENT_SECRET", "s"
+  };
+
+  private static Map<String, String> withUpstream(String... keysAndValues) {
+    var env = env(upstream);
+    for (int i = 0; i < keysAndValues.length; i += 2)
+      env.put(keysAndValues[i], keysAndValues[i + 1]);
+    return env;
+  }
+
+  @Test
+  public void whenClientIdMetadataDocumentsAreNotConfiguredThenNoneAreAccepted() {
+    assertThat(Config.forServing(withUpstream()).metadataDocuments()).isEqualTo(MetadataDocumentPolicy.Disabled);
+  }
+
+  @Test
+  public void whenClientIdMetadataDocumentsAreConfiguredThenTheModeAndTrustedHostsAreRead() {
+    var policy = Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "any", "CLIENT_ID_METADATA_HOSTS", "agent.example.com, *.example.org, dev.example.com:8443")).metadataDocuments();
+    assertThat(policy.mode()).isEqualTo(MetadataDocumentPolicy.Mode.Any);
+    assertThat(policy.trustedHosts()).containsExactly("agent.example.com", "*.example.org", "dev.example.com:8443");
+    assertThat(Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "any")).metadataDocuments().trustedHosts()).isEmpty();
+    assertThat(Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "trusted", "CLIENT_ID_METADATA_HOSTS", "agent.example.com")).metadataDocuments().mode()).isEqualTo(MetadataDocumentPolicy.Mode.Trusted);
+  }
+
+  @Test
+  public void whenClientIdMetadataDocumentsAreMisconfiguredThenServingFails() {
+    assertThatThrownBy(() -> Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "all")))
+        .hasMessageContaining("CLIENT_ID_METADATA_DOCUMENTS must be none, trusted or any");
+    assertThatThrownBy(() -> Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "trusted")))
+        .hasMessageContaining("CLIENT_ID_METADATA_HOSTS is required");
+    assertThatThrownBy(() -> Config.forServing(withUpstream("CLIENT_ID_METADATA_HOSTS", "agent.example.com")))
+        .hasMessageContaining("no effect");
+    for (String hosts : List.of("Agent.example.com", "https://agent.example.com", "*.", "agent.example.com/x", "*example.com", "a..b"))
+      assertThatThrownBy(() -> Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "any", "CLIENT_ID_METADATA_HOSTS", hosts)))
+          .as(hosts)
+          .hasMessageContaining("CLIENT_ID_METADATA_HOSTS must be");
+    assertThatThrownBy(() -> Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "CLIENT_ID_METADATA_DOCUMENTS", "any")))
+        .hasMessageContaining("requires an upstream provider");
+  }
+
   @Test
   public void whenNoAuthenticationThenSqlPasswordWithUserAndPassword() {
     var config = Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p")).databaseConfig();

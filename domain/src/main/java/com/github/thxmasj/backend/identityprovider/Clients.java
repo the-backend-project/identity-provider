@@ -112,6 +112,10 @@ public interface Clients {
   /// @param defaultResource the resource of a client, which the tokens of the client are for when its token request or
   ///                        authorization request names none, or null for none. Clients registered before there was one
   ///                        have none.
+  /// @param clientName   the `client_name` of a client of a Client ID Metadata Document, which the consent page shows, or
+  ///                     null
+  /// @param expiresAt    when the Client ID Metadata Document of a client of one is to be fetched again, in seconds since
+  ///                     the epoch, or null for a registered client
   record Registration(
       String clientId,
       String subject,
@@ -126,7 +130,9 @@ public interface Clients {
       boolean dpopBoundAccessTokens,
       String resource,
       List<String> tokenExchangeTargets,
-      String defaultResource
+      String defaultResource,
+      String clientName,
+      Long expiresAt
   ) {
 
     public Registration {
@@ -141,12 +147,12 @@ public interface Clients {
     /// The registration without the hash of the client's secret, for the event of a registration refused as its client
     /// id is this client's
     Registration withoutSecretHash() {
-      return new Registration(clientId, subject, null, scopes, registeredBy, grantTypes, redirectUris, tokenEndpointAuthMethod, jwks, claims, dpopBoundAccessTokens, resource, tokenExchangeTargets, defaultResource);
+      return new Registration(clientId, subject, null, scopes, registeredBy, grantTypes, redirectUris, tokenEndpointAuthMethod, jwks, claims, dpopBoundAccessTokens, resource, tokenExchangeTargets, defaultResource, clientName, expiresAt);
     }
 
     /// The registration on behalf of the client
     public Registration registeredBy(String clientId) {
-      return new Registration(clientId(), subject, secretHash, scopes, clientId, grantTypes, redirectUris, tokenEndpointAuthMethod, jwks, claims, dpopBoundAccessTokens, resource, tokenExchangeTargets, defaultResource);
+      return new Registration(clientId(), subject, secretHash, scopes, clientId, grantTypes, redirectUris, tokenEndpointAuthMethod, jwks, claims, dpopBoundAccessTokens, resource, tokenExchangeTargets, defaultResource, clientName, expiresAt);
     }
 
     /// The `sub` of the client's tokens: its subject, or its client id if it has none
@@ -191,6 +197,14 @@ public interface Clients {
   );
   IdEntityType ClientIds = IdEntityType.of("ClientIds", UUID.fromString("5e8b2d7a-1f4c-4a93-b6e0-8c3d9f2a7b15"), ClientIdClaimed, ResourceClaimed);
 
+  /// The registration of a client of a Client ID Metadata Document, made from the document fetched at its client id,
+  /// the first time or again, as its cached copy expired. The client is created with the first, and its client id
+  /// claimed, so that the token endpoint finds it as it finds a registered client.
+  EventType<Registration, Registration> ClientDocumentCached = EventType.of(
+      "Client document cached",
+      UUID.fromString("b7e2d9a4-3c18-4f65-8a0e-5d1c7b3f9e26"),
+      DataType.json(Registration.class)
+  );
   EventType<Registration, Registration> ClientRegistered = EventType.of(
       "Client registered",
       UUID.fromString("a9d4f1c7-3e62-4b8a-9f05-6c2e8d1b4a37"),
@@ -281,6 +295,31 @@ public interface Clients {
     return clientId != null && clientIdPattern.matcher(clientId).matches();
   }
 
+  int maxMetadataDocumentClientIdLength = 1000;
+
+  /// Whether the client id is the URL of a Client ID Metadata Document, draft-ietf-oauth-client-id-metadata-document
+  /// section 3: an `https` URL with a path, without dot segments, a fragment, a user name, a password or a query, of
+  /// ASCII characters. It is never a client id of a registered client, which can't have a colon, so the two kinds
+  /// don't clash.
+  static boolean isMetadataDocumentClientId(String clientId) {
+    if (clientId == null || clientId.length() > maxMetadataDocumentClientIdLength || !clientId.startsWith("https://")
+        || clientId.chars().anyMatch(c -> c <= ' ' || c >= 127))
+      return false;
+    URI uri;
+    try {
+      uri = new URI(clientId);
+    } catch (URISyntaxException e) {
+      return false;
+    }
+    String path = uri.getPath();
+    return uri.getHost() != null
+        && uri.getRawUserInfo() == null
+        && uri.getRawQuery() == null
+        && uri.getRawFragment() == null
+        && path != null && path.length() > 1
+        && List.of(path.split("/", -1)).stream().noneMatch(segment -> segment.equals(".") || segment.equals(".."));
+  }
+
   int maxSubjectLength = 255;
 
   /// Subjects can be any text, e.g. a URL or a URN, but not blank, too long or with control characters
@@ -347,6 +386,15 @@ public interface Clients {
   /// The loopback IP literals of an `http` redirect URI whose port may vary, RFC 8252 section 7.3. Not `localhost`,
   /// which may resolve to another address, section 8.3.
   List<String> loopbackHosts = List.of("127.0.0.1", "[::1]");
+
+  /// Whether the redirect URI is an `http` URI of the local host, which redirects the user to a program on the user's
+  /// own machine
+  static boolean isLoopbackRedirectUri(String redirectUri) {
+    if (!isValidRedirectUri(redirectUri))
+      return false;
+    URI uri = URI.create(redirectUri);
+    return "http".equals(uri.getScheme());
+  }
 
   /// Whether the redirect URI of an authorization request is the registered one with another port, or none: an `http`
   /// URI of a loopback IP literal, with the same host, path and query, as a native app listens on a port the operating
@@ -457,10 +505,13 @@ public interface Clients {
   private static Map<State, List<TransitionModel<?, ?>>> clientTransitions() {
     return Map.of(
         Begin, List.of(
-            onEvent(ClientRegistered).to(States.Registered).assembleInput().output(d -> d)
+            onEvent(ClientRegistered).to(States.Registered).assembleInput().output(d -> d),
+            onEvent(ClientDocumentCached).to(States.Registered).assembleInput().output(d -> d)
         ),
         States.Registered, List.of(
-            onEvent(ClientLookedUp).toSelf().assemble((_, log) -> log.one(ClientRegistered)).output(d -> d)
+            // A client of a metadata document is as its document was last fetched
+            onEvent(ClientLookedUp).toSelf().assemble((_, log) -> log.lastIfExists(ClientDocumentCached).orElseGet(() -> log.one(ClientRegistered))).output(d -> d),
+            onEvent(ClientDocumentCached).toSelf().assembleInput().output(d -> d)
         )
     );
   }

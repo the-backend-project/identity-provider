@@ -32,6 +32,7 @@ import com.github.thxmasj.backend.http.outbox.JdkHttpClient;
 import com.github.thxmasj.backend.identityprovider.Authorizations;
 import com.github.thxmasj.backend.identityprovider.Clients.Registration;
 import com.github.thxmasj.backend.identityprovider.Clients;
+import com.github.thxmasj.backend.identityprovider.MetadataDocuments;
 import com.github.thxmasj.backend.identityprovider.Replies.Reply;
 import com.github.thxmasj.backend.identityprovider.Scopes;
 import com.github.thxmasj.backend.identityprovider.Tokens;
@@ -162,14 +163,37 @@ public interface Inbox {
 
   /// An authorization request of a user, `GET /authorize`, which redirects the user to the upstream provider chosen
   /// with the secret of the sign-in in a cookie, which the event log masks. One which hasn't chosen one of several
-  /// providers is answered at once with a page to choose one on, see [Endpoints#immediate(HttpRequest)].
-  static HttpInboxRequest<Authorizations.Request> authorizationHttpRequest(Endpoints endpoints) {
+  /// providers is answered at once with a page to choose one on, see [Endpoints#immediate(HttpRequest)]. One of a
+  /// client of a Client ID Metadata Document starts at a [MetadataDocuments] fetch, which passes its client on to the
+  /// authorization, or shows the user the consent page first, if its host isn't trusted.
+  static HttpInboxRequest<Authorizations.Request> authorizationHttpRequest(Endpoints endpoints, EntityType metadataDocuments) {
     return HttpInboxRequest
         .matching(m -> m.method() == Method.GET && m.uri().getPath().equals("/authorize"))
-        .contentParser(m -> authorizationRequest(m, endpoints.upstreams()))
+        .contentParser(m -> authorizationRequest(m, endpoints.upstreams(), endpoints.metadataDocuments()))
+        // The consent page has the token which its answer must have
+        .masking(Masking.responseBody())
+        .process(when("client_id is a URL", r -> r.trust() != null), MetadataDocuments.MetadataDocumentRequested, metadataDocuments, r -> r.body(), newEntity())
         .process(Authorizations.AuthorizationRequested, Authorizations.Authorization, r -> r.body(), newEntity())
         .response(ReplyCreated, endpoints::authorizationResponse)
         .build("AuthorizationHttpRequest", UUID.fromString("709a9c55-28ab-4aaf-83b6-b5755fc4c50b"));
+  }
+
+  /// The answer of the user on the consent page, `POST /authorize/consent`, to the authorization waiting for it, which
+  /// redirects the user to the upstream provider if the user allowed the client, or to the client with
+  /// `access_denied`. One without the cookie of the page, which binds the answer to the browser the page was shown in,
+  /// is answered at once with an error page, see [Endpoints#immediate(HttpRequest)].
+  static HttpInboxRequest<Endpoints.ConsentAnswer> consentHttpRequest(Endpoints endpoints) {
+    return HttpInboxRequest
+        .matching(m -> m.method() == Method.POST && m.uri().getPath().equals(Endpoints.consentPath))
+        .contentParser(endpoints::consentAnswer)
+        .masking(Masking.formFields("token"))
+        .process(when("allowed", Endpoints.ConsentAnswer::allowed), Authorizations.ConsentGiven, Authorizations.Authorization, r -> r.body().tokenHash(), (_, answer) -> HttpInboxRequest.entityId(answer.authorization()))
+        .process(Authorizations.ConsentDenied, Authorizations.Authorization, r -> r.body().tokenHash(), (_, answer) -> HttpInboxRequest.entityId(answer.authorization()))
+        // As the response to the authorization request would have been: the consent cookie is left to expire, rather than
+        // cleared, so that an answer sent again after the first was answered, e.g. by a user who clicked twice, is still
+        // the browser's, and answered as the first was
+        .response(ReplyCreated, endpoints::authorizationResponse)
+        .build("ConsentHttpRequest", UUID.fromString("b4e8d2a6-9c13-4f57-a1e0-6d3f8b5c2a94"));
   }
 
   /// The user returning from an upstream provider to its callback, `GET /callback/<id>`, or `GET /callback` from the
@@ -214,7 +238,7 @@ public interface Inbox {
   /// The inbox of the identity provider for its entity types only, e.g. for a backoffice or a diagram. Its requests
   /// can't be served, as it has no keys.
   static HttpInbox inbox(Duration tokenLifetime) {
-    return inbox(new Tokens.Lifetimes(tokenLifetime, Config.DefaultRefreshTokenLifetime, null), new Endpoints(null, List.of(), Map.of()), new JdkHttpClient(), true);
+    return inbox(new Tokens.Lifetimes(tokenLifetime, Config.DefaultRefreshTokenLifetime, null), new Endpoints(null, List.of(), Map.of(), MetadataDocumentPolicy.Disabled), new JdkHttpClient(), new MetadataDocumentClient(), true);
   }
 
   /// The inbox of the identity provider, whose requests trigger events on the clients, the token requests, whose tokens
@@ -225,10 +249,18 @@ public interface Inbox {
   /// @param importedSecretHashes the BCrypt hashes of the secrets of the imported clients, by client id
   /// @param forwarder            the HTTP client the token requests to the upstream providers are sent with
   static HttpInbox inbox(Tokens.Lifetimes lifetimes, Keys keys, List<Upstream> upstreams, Map<String, String> importedSecretHashes, HttpClient forwarder) {
-    return inbox(lifetimes, new Endpoints(keys, upstreams, importedSecretHashes), forwarder, !upstreams.isEmpty());
+    return inbox(lifetimes, keys, upstreams, importedSecretHashes, forwarder, MetadataDocumentPolicy.Disabled, new MetadataDocumentClient());
   }
 
-  private static HttpInbox inbox(Tokens.Lifetimes lifetimes, Endpoints endpoints, HttpClient forwarder, boolean signIn) {
+  /// The inbox of the identity provider, as [#inbox(Tokens.Lifetimes, Keys, List, Map, HttpClient)], with the clients
+  /// of Client ID Metadata Documents the policy accepts
+  ///
+  /// @param documents the HTTP client the documents are fetched with, see [MetadataDocumentClient]
+  static HttpInbox inbox(Tokens.Lifetimes lifetimes, Keys keys, List<Upstream> upstreams, Map<String, String> importedSecretHashes, HttpClient forwarder, MetadataDocumentPolicy metadataDocuments, HttpClient documents) {
+    return inbox(lifetimes, new Endpoints(keys, upstreams, importedSecretHashes, metadataDocuments), forwarder, documents, !upstreams.isEmpty());
+  }
+
+  private static HttpInbox inbox(Tokens.Lifetimes lifetimes, Endpoints endpoints, HttpClient forwarder, HttpClient documents, boolean signIn) {
     EntityType tokenRequest = Tokens.tokenRequest(lifetimes);
     // In the order they are matched in, as the first matching one takes a request
     var requests = new ArrayList<HttpInboxRequest<?>>(List.of(
@@ -239,7 +271,8 @@ public interface Inbox {
     ));
     if (signIn)
       requests.addAll(List.of(
-          authorizationHttpRequest(endpoints),
+          authorizationHttpRequest(endpoints, new MetadataDocuments(documents).entityType()),
+          consentHttpRequest(endpoints),
           callbackHttpRequest(endpoints, new UpstreamSignIn(endpoints.upstreams(), forwarder).entityType()),
           userInfoHttpRequest(tokenRequest, endpoints)
       ));
@@ -254,7 +287,10 @@ public interface Inbox {
   /// the client as `invalid_request`, except with the only provider of `UPSTREAM_ISSUER`, which has no id and ignores
   /// `idp_hint`, as before there could be several. One naming none of several has no upstream provider, and is answered at once with
   /// a page to choose one on.
-  static Validated<Authorizations.Request> authorizationRequest(HttpRequest<byte[]> request, List<Upstream> upstreams) {
+  ///
+  /// The client id is that of a registered client, or the URL of a Client ID Metadata Document of a client the policy
+  /// may accept, with the trust of its host, which the [MetadataDocuments] fetch refuses if it is not allowed.
+  static Validated<Authorizations.Request> authorizationRequest(HttpRequest<byte[]> request, List<Upstream> upstreams, MetadataDocumentPolicy metadataDocuments) {
     Map<String, String> query;
     try {
       query = Form.parse(request.uri().getRawQuery());
@@ -262,7 +298,8 @@ public interface Inbox {
       return invalid(e.getMessage());
     }
     String clientId = query.get("client_id");
-    if (!Clients.isValidClientId(clientId))
+    boolean document = metadataDocuments.accepts(clientId);
+    if (!Clients.isValidClientId(clientId) && !document)
       return invalid("client_id is missing or invalid");
     String redirectUri = query.get("redirect_uri");
     if (redirectUri == null || redirectUri.length() > Clients.maxRedirectUriLength)
@@ -331,7 +368,8 @@ public interface Inbox {
         error != null ? error[0] : null,
         error != null ? error[1] : null,
         error == null ? upstream : null,
-        error == null ? Clients.normalized(resource) : null
+        error == null ? Clients.normalized(resource) : null,
+        document ? metadataDocuments.trust(clientId) : null
     ));
   }
 
@@ -453,7 +491,9 @@ public interface Inbox {
         dpopBound != null && dpopBound.asBoolean(),
         resource != null ? Clients.normalized(resource.asString()) : null,
         targets,
-        defaultResource != null ? Clients.normalized(defaultResource.asString()) : null
+        defaultResource != null ? Clients.normalized(defaultResource.asString()) : null,
+        null,
+        null
     ));
   }
 

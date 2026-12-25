@@ -3,8 +3,10 @@ package com.github.thxmasj.backend.identityprovider.diagrams;
 import com.github.thxmasj.backend.core.EntityType;
 import com.github.thxmasj.backend.diagram.EntityRelationshipDiagramFormatter;
 import com.github.thxmasj.backend.diagram.StateDiagramFormatter;
+import com.github.thxmasj.backend.http.outbox.JdkHttpClient;
 import com.github.thxmasj.backend.identityprovider.Authorizations;
 import com.github.thxmasj.backend.identityprovider.Clients;
+import com.github.thxmasj.backend.identityprovider.MetadataDocuments;
 import com.github.thxmasj.backend.identityprovider.Tokens;
 import com.github.thxmasj.backend.identityprovider.api.Inbox;
 import java.io.File;
@@ -15,7 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /// Draws the diagrams of `docs/identity-provider.md` into `docs/images`: the state diagrams of the clients, the client
-/// registrations, the token requests and the authorizations, and the ER diagram of the entity types of the API. Run
+/// registrations, the token requests, the authorizations and the metadata document fetches, and the ER diagram of the entity types of the API. Run
 /// from the repository root, in a clone of the repository: each diagram is signed `generated from <class>@<revision>`,
 /// with the class its model is in and the commit checked out, which is followed by `-dirty` if the working tree has
 /// changes.
@@ -34,6 +36,8 @@ public final class Main {
     stateDiagram(".ClientRegistration", Clients.ClientRegistration, Clients.class, revision);
     stateDiagram(".TokenRequest", Tokens.tokenRequest(new Tokens.Lifetimes(tokenLifetime, Duration.ofDays(1), null)), Tokens.class, revision);
     stateDiagram(".Authorization", Authorizations.Authorization, Authorizations.class, revision);
+    // The HTTP client fetching the documents doesn't change the entity type
+    stateDiagram(".MetadataDocumentFetch", new MetadataDocuments(new JdkHttpClient()).entityType(), MetadataDocuments.class, revision);
     System.out.println(new EntityRelationshipDiagramFormatter(name, Inbox.inbox(tokenLifetime).entityTypes())
         .compact()
         .generatedFrom(Inbox.class.getName(), revision)
