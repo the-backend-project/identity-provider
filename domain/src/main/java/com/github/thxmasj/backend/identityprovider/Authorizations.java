@@ -40,6 +40,8 @@ import java.util.UUID;
 /// the user it signed in on to the authorization. The code issued to the client is generated
 /// for the request, and only its hash enters the event log, as an id of the authorization, so the token endpoint finds
 /// the authorization by it. The code itself is only in the redirect to the client, which the event log masks.
+///
+/// A public client, which has no secret, must send a PKCE challenge, which binds the code to the request it made.
 public interface Authorizations {
 
   /// How long an authorization code is valid, RFC 6749 section 4.1.2
@@ -65,6 +67,7 @@ public interface Authorizations {
   /// @param codeChallenge the PKCE challenge of RFC 7636, with the method S256, or null
   /// @param upstream      the id of the upstream provider the user signs in with, or null for the only one, see
   ///                      [Upstream#id()]
+  /// @param resource      the resource of the client the access token is for, RFC 8707, or null for none
   record Request(
       String clientId,
       String redirectUri,
@@ -74,14 +77,16 @@ public interface Authorizations {
       String codeChallenge,
       String error,
       String errorDescription,
-      String upstream
+      String upstream,
+      String resource
   ) {}
 
   /// An authorization request with a valid client and redirect URI, for which the user is to sign in
   ///
   /// @param scope    the scope granted: the scopes of OpenID Connect requested
   /// @param upstream the id of the upstream provider the user signs in with, or null for the only one
-  record Started(String clientId, String redirectUri, String scope, String state, String nonce, String codeChallenge, String upstream) {}
+  /// @param resource the resource of the client the access token is for, which is that of a client, or null for none
+  record Started(String clientId, String redirectUri, String scope, String state, String nonce, String codeChallenge, String upstream, String resource) {}
 
   /// An authorization request refused or failed
   ///
@@ -132,6 +137,22 @@ public interface Authorizations {
       UUID.fromString("cade7e8d-d230-4e92-adc6-67cf9fa03fda"),
       DataType.json(Refusal.class)
   );
+  /// An authorization request for a resource of a client which may use the authorization code grant. Never stored, as
+  /// it chooses the transition of the outcome, by whether the resource is that of a client.
+  EventType<Tuple2<Request, UUID>, Void> AuthorizationForResourceRequested = EventType.of(
+      "Authorization for resource requested",
+      UUID.fromString("6e9a2c5f-1b84-4d37-a9e0-3f7c5b1d8e46"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// An authorization request which names no resource, of a client with a default resource, for which it is. Never
+  /// stored, as it chooses the transition of the outcome, by whether the default resource is that of a client.
+  EventType<Tuple2<Request, UUID>, Void> AuthorizationForDefaultResourceRequested = EventType.of(
+      "Authorization for default resource requested",
+      UUID.fromString("348ef6e2-ed43-4248-8249-96518b2da329"),
+      DataType.unknown(),
+      DataType.none()
+  );
   EventType<Refusal, Refusal> AuthorizationErrorReturned = EventType.of(
       "Authorization error returned",
       UUID.fromString("f8c88b2c-e9c9-4067-98a0-7ff11b000568"),
@@ -153,6 +174,14 @@ public interface Authorizations {
   EventType.NotStored<Void, Started> AuthorizationLookedUp = EventType.notStored(
       "Authorization looked up",
       UUID.fromString("7ad9635c-3c2a-48c5-b783-e0cc4d664adb"),
+      DataType.none(),
+      DataType.json(Started.class)
+  );
+  /// The request a code was issued for, looked up by a token request before it redeems the code, so that a client can't
+  /// use up the code of another
+  EventType.NotStored<Void, Started> CodeLookedUp = EventType.notStored(
+      "Code looked up",
+      UUID.fromString("6a7aaeea-46a9-4bc6-a78c-402ef8b92047"),
       DataType.none(),
       DataType.json(Started.class)
   );
@@ -183,7 +212,7 @@ public interface Authorizations {
                     refuse(),
                     d -> new Refusal(d.t1().t1().clientId(), "invalid_request", "The client is unknown", null, null)
                 )
-                .when(d -> !registration(d.t2()).redirectUris().contains(d.t1().t1().redirectUri())).then(
+                .when(d -> !registration(d.t2()).redirectsTo(d.t1().t1().redirectUri())).then(
                     refuse(),
                     d -> new Refusal(d.t1().t1().clientId(), "invalid_request", "The redirect URI is not registered for the client", null, null)
                 )
@@ -195,14 +224,16 @@ public interface Authorizations {
                     returnError(),
                     d -> refusal(d.t1().t1(), "unauthorized_client", "The client may not use the authorization code grant")
                 )
-                .otherwise(
-                    onEvent(AuthorizationStarted).to(States.Authenticating)
-                        .assemble(c -> tuple(c.input(), c.log().entityId()))
-                        // The response creator redirects the user to the upstream provider, with the authorization as state
-                        .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, started(d.t2(), d.t1().upstream()))).on(Request).identifiedBy(entityIdFromSession())
-                        .output(d -> d.t1().t1()),
-                    d -> started(d.t1().t1())
+                // A public client has no secret to prove that it is the client the code was issued to, so the code is
+                // bound to the client's request by PKCE, RFC 9700 section 2.1.1
+                .when(d -> registration(d.t2()).isPublic() && d.t1().t1().codeChallenge() == null).then(
+                    returnError(),
+                    d -> refusal(d.t1().t1(), "invalid_request", "A public client must send code_challenge, with code_challenge_method S256")
                 )
+                // A request which names no resource is for the default resource of the client, if it has one
+                .when(d -> d.t1().t1().resource() == null && registration(d.t2()).defaultResource() != null).then(forDefaultResource(), d -> tuple(withResource(d.t1().t1(), registration(d.t2()).defaultResource()), d.t1().t2()))
+                .when(d -> d.t1().t1().resource() != null).then(forResource(), Tuple2::t1)
+                .otherwise(authorizationStarted(), d -> started(d.t1().t1()))
         ),
         States.Authenticating, List.of(
             onEvent(AuthorizationLookedUp).toSelf().assemble((_, log) -> log.one(AuthorizationStarted)).output(d -> d),
@@ -219,6 +250,7 @@ public interface Authorizations {
         ),
         // A code can be redeemed once, whether or not the token request redeeming it succeeds
         States.CodeIssued, List.of(
+            onEvent(CodeLookedUp).toSelf().assemble((_, log) -> log.one(AuthorizationStarted)).output(d -> d),
             onEvent(CodeRedeemed).to(States.Redeemed)
                 .assemble((_, log) -> new Granted(log.one(AuthorizationStarted), log.one(UserAuthenticated)))
                 .output(d -> d)
@@ -227,6 +259,44 @@ public interface Authorizations {
         States.Refused, List.of(),
         States.Failed, List.of()
     );
+  }
+
+  /// The user is redirected to the upstream provider by the response creator, with the authorization as state
+  private static TransitionModel<Started, Started> authorizationStarted() {
+    return onEvent(AuthorizationStarted).to(States.Authenticating)
+        .assemble(c -> tuple(c.input(), c.log().entityId()))
+        .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, started(d.t2(), d.t1().upstream()))).on(Request).identifiedBy(entityIdFromSession())
+        .output(d -> d.t1().t1());
+  }
+
+  /// Starts a request for a resource, which must be that of a client, RFC 8707 section 2
+  private static TransitionModel<Tuple2<Request, UUID>, Void> forResource() {
+    return onEvent(AuthorizationForResourceRequested).to(States.Authenticating)
+        .assembleInput()
+        .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(Clients.ResourceClaimed, d.t1().resource()))
+        // isRejected() marks a rejected read of an unknown resource as handled
+        .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
+            returnError(),
+            d -> refusal(d.t1().t1(), "invalid_target", "The resource is unknown")
+        )
+        .otherwise(authorizationStarted(), d -> started(d.t1().t1()));
+  }
+
+  /// Starts a request for the default resource of the client, which must be that of a client
+  private static TransitionModel<Tuple2<Request, UUID>, Void> forDefaultResource() {
+    return onEvent(AuthorizationForDefaultResourceRequested).to(States.Authenticating)
+        .assembleInput()
+        .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(Clients.ResourceClaimed, d.t1().resource()))
+        // isRejected() marks a rejected read of an unknown resource as handled
+        .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
+            returnError(),
+            d -> refusal(d.t1().t1(), "invalid_target", "The default resource of the client is unknown")
+        )
+        .otherwise(authorizationStarted(), d -> started(d.t1().t1()));
+  }
+
+  private static Request withResource(Request request, String resource) {
+    return new Request(request.clientId(), request.redirectUri(), request.scope(), request.state(), request.nonce(), request.codeChallenge(), request.error(), request.errorDescription(), request.upstream(), resource);
   }
 
   /// A request with an invalid client or redirect URI, which is answered with an error page. As many of them may be
@@ -257,7 +327,7 @@ public interface Authorizations {
   /// The request with the scope granted: the scopes of OpenID Connect requested, in the order requested
   private static Started started(Request request) {
     List<String> scopes = Scopes.parse(request.scope()).stream().filter(SupportedScopes::contains).toList();
-    return new Started(request.clientId(), request.redirectUri(), Scopes.format(scopes), request.state(), request.nonce(), request.codeChallenge(), request.upstream());
+    return new Started(request.clientId(), request.redirectUri(), Scopes.format(scopes), request.state(), request.nonce(), request.codeChallenge(), request.upstream(), request.resource());
   }
 
   /// The reply to an authorization started, which the response creator redirects the user to the upstream provider by

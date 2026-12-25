@@ -60,6 +60,8 @@ final class Endpoints {
   private static final Duration signInLifetime = Duration.ofMinutes(10);
   /// The headers keeping a response out of caches, RFC 6749 section 5.1
   private static final Headers noCache = Headers.builder().add("Cache-Control", "no-store").add("Pragma", "no-cache").build();
+  /// The token type of an access token, RFC 8693 section 3, the only type of token exchanged
+  private static final String AccessTokenType = "urn:ietf:params:oauth:token-type:access_token";
   /// The value of [Inbox#InternalHeader] of the registrations of the identity provider itself, which no other request
   /// knows, as it is generated for the process and masked in the event log
   private static final String internalKey = Secrets.generate();
@@ -163,48 +165,62 @@ final class Endpoints {
   // The token endpoint
 
   /// A request to the token endpoint of RFC 6749 section 3.2, parsed once: refused at the endpoint, a token request of
-  /// the client credentials grant, or a code redemption of the authorization code grant, of which one is not null
+  /// the client credentials grant, a code redemption of the authorization code grant, or a token exchange of RFC 8693,
+  /// of which one is not null
   ///
   /// @param refusal           why the request is refused, if it is invalid or isn't authenticated
   /// @param clientCredentials a token request, with the hash of the secret of the client or its client assertion
   /// @param codeRedemption    a code redemption, with the hash of the secret of the client or its client assertion,
   ///                          and the hashes of the code and the code verifier, which is the S256 challenge of the
   ///                          verifier
-  record TokenEndpointRequest(Tokens.Refusal refusal, Tokens.Request clientCredentials, Tokens.CodeRequest codeRedemption) {
+  /// @param tokenExchange     a token exchange, with the hash of the secret of the client or its client assertion, and
+  ///                          the claims of the subject token, which is verified here
+  record TokenEndpointRequest(Tokens.Refusal refusal, Tokens.Request clientCredentials, Tokens.CodeRequest codeRedemption, Tokens.ExchangeRequest tokenExchange) {
 
     /// @param asserted whether the client authenticated with a client assertion, rather than by the Authorization header
     static TokenEndpointRequest refused(String clientId, boolean asserted, String error, String description) {
-      return new TokenEndpointRequest(new Tokens.Refusal(clientId, error, description, null, asserted), null, null);
+      return refused(new Tokens.Refusal(clientId, error, description, null, asserted));
+    }
+
+    static TokenEndpointRequest refused(Tokens.Refusal refusal) {
+      return new TokenEndpointRequest(refusal, null, null, null);
     }
 
   }
 
-  /// The credentials of a request to the token endpoint: its Basic credentials or its client assertion of a client, of
-  /// which one is not null, or the refusal of a request which isn't authenticated. They are parsed both by the requests
-  /// answered at once, to find those which aren't authenticated, and by the content parser of the token endpoint,
-  /// which the inbox asks separately, so that a request with a client assertion has its form and assertion parsed by
-  /// each. The form of a request with Basic credentials is only parsed by the content parser.
-  ///
-  /// @param unauthenticated why the request isn't authenticated, or null if it is. It is answered at once and not
-  ///                        stored, as anyone can send it.
-  /// @param form            the form of a request with a client assertion, or null
-  private record Credentials(
-      Tokens.Refusal unauthenticated,
-      String[] basic,
-      ClientAssertions.Assertion assertion,
-      Map<String, String> form
-  ) {
+  /// The credentials of a request to the token endpoint, or why it isn't authenticated. They are parsed both by the
+  /// requests answered at once, to find those which aren't authenticated, and by the content parser of the token
+  /// endpoint, which the inbox asks separately, so that a request with a client assertion has its form and assertion
+  /// parsed by each.
+  private sealed interface Credentials {
 
+    /// A request which isn't authenticated, answered at once and not stored, as anyone can send it
+    ///
     /// @param asserted whether the request has a client assertion, rather than an Authorization header or no
     ///                 credentials, so that its refusal has no challenge of HTTP Basic
     static Credentials refused(boolean asserted, String error, String description) {
-      return new Credentials(new Tokens.Refusal(null, error, description, null, asserted), null, null, null);
+      return new Unauthenticated(new Tokens.Refusal(null, error, description, null, asserted));
     }
+
+    /// A request which isn't authenticated
+    record Unauthenticated(Tokens.Refusal refusal) implements Credentials {}
+
+    /// The client id and secret of a Basic Authorization header. The form of the request is parsed only by the content
+    /// parser, so that an invalid form of an authenticated client is stored as a refusal of its token request.
+    record Basic(String clientId, String secret) implements Credentials {}
+
+    /// The client assertion of a client, with the form it was parsed from
+    record Asserted(ClientAssertions.Assertion assertion, Map<String, String> form) implements Credentials {}
+
+    /// The `client_id` of the form of a request without credentials, which the token request refuses unless it is
+    /// that of a public client
+    record Public(String clientId, Map<String, String> form) implements Credentials {}
 
   }
 
   /// The credentials of a request to the token endpoint. A request which isn't a form, has several Authorization
-  /// headers, or has neither Basic credentials nor a client assertion of a client isn't authenticated. A secret in the
+  /// headers, or has neither Basic credentials, a client assertion of a client nor, without an Authorization header,
+  /// the `client_id` of a public client, isn't authenticated. A secret in the
   /// form of a request without credentials is an invalid request, as RFC 6749 refuses it rather than as a failed client
   /// authentication, and so is a client assertion with an Authorization header of any kind, as a client authenticates
   /// with one method, RFC 6749 section 2.3.
@@ -215,10 +231,10 @@ final class Endpoints {
     if (!Masking.isForm(request))
       return Credentials.refused(false, "invalid_request", "Content-Type must be application/x-www-form-urlencoded");
     String authorization = request.singleHeaderValue("Authorization");
-    Optional<String[]> basic = basicCredentials(authorization);
+    Optional<Credentials.Basic> basic = basicCredentials(authorization);
     // A refusal of an authenticated client, e.g. of an invalid form, is stored as its token request
     if (basic.isPresent())
-      return new Credentials(null, basic.get(), null, null);
+      return basic.get();
     Map<String, String> form;
     try {
       form = Form.parse(request.body());
@@ -228,7 +244,11 @@ final class Endpoints {
     if (!form.containsKey("client_assertion") && !form.containsKey("client_assertion_type")) {
       if (form.containsKey("client_secret"))
         return Credentials.refused(false, "invalid_request", "Clients must authenticate with HTTP Basic or a client assertion");
-      return Credentials.refused(false, "invalid_client", "Clients must authenticate with HTTP Basic or a client assertion");
+      // A public client names itself by client_id, RFC 6749 section 3.2.1. Whether it is public is told by the token
+      // request, so that a confidential client without credentials is refused as any failed client authentication.
+      if (authorization == null && form.get("client_id") != null && !form.get("client_id").isEmpty())
+        return new Credentials.Public(form.get("client_id"), form);
+      return Credentials.refused(false, "invalid_client", "Clients must authenticate with HTTP Basic or a client assertion, or name themselves by client_id as public clients");
     }
     if (authorization != null)
       return Credentials.refused(true, "invalid_request", "Clients must authenticate with one method only");
@@ -245,15 +265,14 @@ final class Endpoints {
       return Credentials.refused(true, "invalid_request", "Clients must authenticate with one method only");
     if (assertion == null)
       return Credentials.refused(true, "invalid_client", "Client authentication failed");
-    return new Credentials(null, null, assertion, form);
+    return new Credentials.Asserted(assertion, form);
   }
 
   /// The error response of RFC 6749 section 5.2 to a request to the token endpoint which isn't authenticated, or null
   /// if it is. A failed client authentication is a 401 with the challenge of HTTP Basic, or a 400 if the request has a
   /// client assertion (see [Tokens#status(Tokens.Refusal)]).
   private HttpResponse<byte[]> unauthenticatedRefusal(HttpRequest<byte[]> request) {
-    Tokens.Refusal refusal = credentials(request).unauthenticated();
-    if (refusal == null)
+    if (!(credentials(request) instanceof Credentials.Unauthenticated(Tokens.Refusal refusal)))
       return null;
     int status = Tokens.status(refusal);
     var headers = noStore(Headers.none());
@@ -267,13 +286,19 @@ final class Endpoints {
   /// which isn't authenticated is answered at once, and doesn't get here. A request with a DPoP proof, RFC 9449
   /// section 5, has it verified here, and claimed by the token request, which binds the access token to its key.
   Validated<TokenEndpointRequest> tokenEndpointRequest(HttpRequest<byte[]> request) {
-    Credentials credentials = credentials(request);
-    if (credentials.unauthenticated() != null)
-      return valid(new TokenEndpointRequest(credentials.unauthenticated(), null, null));
+    return switch (credentials(request)) {
+      case Credentials.Unauthenticated(Tokens.Refusal refusal) -> valid(TokenEndpointRequest.refused(refusal));
+      case Credentials.Asserted(ClientAssertions.Assertion assertion, Map<String, String> form) ->
+          valid(assertedTokenEndpointRequest(form, assertion, proof(request)));
+      case Credentials.Public(String clientId, Map<String, String> form) ->
+          valid(tokenEndpointRequest(form, clientId, null, null, proof(request)));
+      case Credentials.Basic(String clientId, String secret) -> basicTokenEndpointRequest(request, clientId, secret);
+    };
+  }
+
+  /// The request to the token endpoint of a client with Basic credentials, whose form is parsed here
+  private Validated<TokenEndpointRequest> basicTokenEndpointRequest(HttpRequest<byte[]> request, String clientId, String secret) {
     Validated<Tokens.DPoPProof> proof = proof(request);
-    if (credentials.assertion() != null)
-      return valid(assertedTokenEndpointRequest(credentials.form(), credentials.assertion(), proof));
-    String clientId = credentials.basic()[0];
     Map<String, String> form;
     try {
       form = Form.parse(request.body());
@@ -283,7 +308,7 @@ final class Endpoints {
     // A client authenticates with one method, RFC 6749 section 2.3
     if (form.containsKey("client_secret") || form.containsKey("client_assertion") || form.containsKey("client_assertion_type"))
       return valid(TokenEndpointRequest.refused(clientId, false, "invalid_request", "Clients must authenticate with one method only"));
-    return valid(tokenEndpointRequest(form, clientId, credentials.basic()[1], null, proof));
+    return valid(tokenEndpointRequest(form, clientId, secret, null, proof));
   }
 
   /// The DPoP proof of a request to the token endpoint, verified for the endpoint, or null if it has none. The token
@@ -312,7 +337,7 @@ final class Endpoints {
       return TokenEndpointRequest.refused(clientId, true, "invalid_request", "Clients must authenticate with one method only");
     ClientAssertions.Checked checked = assertions().check(assertion);
     if (checked.jti() == null)
-      return new TokenEndpointRequest(new Tokens.Refusal(clientId, "invalid_client", "Client authentication failed", checked.invalid(), true), null, null);
+      return TokenEndpointRequest.refused(new Tokens.Refusal(clientId, "invalid_client", "Client authentication failed", checked.invalid(), true));
     return tokenEndpointRequest(form, clientId, null, new Tokens.ClientAssertion(assertion.jwt(), checked.jti()), proof);
   }
 
@@ -330,8 +355,8 @@ final class Endpoints {
     return proofs;
   }
 
-  /// @param secret    the secret of the client, or null if it authenticates with the assertion
-  /// @param assertion the client assertion of the client, or null if it authenticates with the secret
+  /// @param secret    the secret of the client, or null if it authenticates with the assertion or is public
+  /// @param assertion the client assertion of the client, or null if it authenticates with the secret or is public
   /// @param proof     the DPoP proof of the request, or null if it has none. An invalid one is refused, as RFC 9449
   ///                  section 5.1 says, with the reason in the event log only.
   private TokenEndpointRequest tokenEndpointRequest(Map<String, String> form, String clientId, String secret, Tokens.ClientAssertion assertion, Validated<Tokens.DPoPProof> proof) {
@@ -340,17 +365,26 @@ final class Endpoints {
     String grantType = form.get("grant_type");
     if (grantType == null)
       return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_request", "grant_type is missing");
-    if (!grantType.equals(Clients.ClientCredentials) && !grantType.equals(Clients.AuthorizationCode))
-      return TokenEndpointRequest.refused(clientId, assertion != null, "unsupported_grant_type", "Only the client_credentials and authorization_code grants are supported");
+    if (!Clients.grantTypes.contains(grantType))
+      return TokenEndpointRequest.refused(clientId, assertion != null, "unsupported_grant_type", "Only the grants " + String.join(", ", Clients.grantTypes) + " are supported");
     if (!Clients.isValidClientId(clientId))
       return TokenEndpointRequest.refused(null, assertion != null, "invalid_client", "Client authentication failed");
     if (proof != null && proof.isInvalid())
-      return new TokenEndpointRequest(Tokens.invalidProof(clientId, assertion != null, proof.invalidReason()), null, null);
+      return TokenEndpointRequest.refused(Tokens.invalidProof(clientId, assertion != null, proof.invalidReason()));
     Tokens.DPoPProof verifiedProof = proof != null ? proof.validValue() : null;
+    // One resource at most, as a token has one audience. A form with several is refused as a repeated parameter.
+    if (form.containsKey("resource") && !Clients.isValidResource(form.get("resource")))
+      return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_target", "resource must be an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters");
+    if (grantType.equals(Clients.TokenExchange))
+      return tokenExchange(form, clientId, secret, assertion, verifiedProof);
+    // RFC 8693 defines audience for the token exchange only. A client that names its target with it in another grant is
+    // refused, rather than given a token for another audience without knowing.
+    if (form.containsKey("audience"))
+      return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_request", "audience is only for the token exchange grant: name the resource with resource");
     if (grantType.equals(Clients.ClientCredentials)) {
       if (form.containsKey("scope") && !Scopes.isValid(form.get("scope")))
         return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_scope", "scope must be a space separated list of scopes");
-      return new TokenEndpointRequest(null, new Tokens.Request(clientId, secretHash(clientId, secret), assertion, form.get("scope"), verifiedProof), null);
+      return new TokenEndpointRequest(null, new Tokens.Request(clientId, secretHash(clientId, secret), assertion, form.get("scope"), verifiedProof, Clients.normalized(form.get("resource"))), null, null);
     }
     String code = form.get("code");
     String verifier = form.get("code_verifier");
@@ -367,7 +401,45 @@ final class Endpoints {
         Secrets.hash(code),
         form.get("redirect_uri"),
         verifier != null ? Secrets.hash(verifier) : null,
-        verifiedProof
+        verifiedProof,
+        Clients.normalized(form.get("resource"))
+    ), null);
+  }
+
+  /// A token exchange of RFC 8693 section 2.1, of an access token issued here for a token for a client, the target,
+  /// which the request names by `resource`, its resource, or by `audience`, its resource or client id. It names one
+  /// target, and has no actor token. The subject token is verified here, and the token exchange refuses it if it is
+  /// invalid, once the client is authenticated, with the reason in the event log only.
+  private TokenEndpointRequest tokenExchange(Map<String, String> form, String clientId, String secret, Tokens.ClientAssertion assertion, Tokens.DPoPProof proof) {
+    boolean asserted = assertion != null;
+    String subjectToken = form.get("subject_token");
+    if (subjectToken == null || subjectToken.isEmpty())
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_request", "subject_token is missing");
+    if (!AccessTokenType.equals(form.get("subject_token_type")))
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_request", "subject_token_type must be " + AccessTokenType);
+    if (form.containsKey("actor_token") || form.containsKey("actor_token_type"))
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_request", "Actor tokens are not supported");
+    if (form.containsKey("requested_token_type") && !AccessTokenType.equals(form.get("requested_token_type")))
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_request", "requested_token_type must be " + AccessTokenType);
+    if (form.containsKey("resource") && form.containsKey("audience"))
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_target", "Only one of resource and audience may be given");
+    String target = form.containsKey("resource") ? form.get("resource") : form.get("audience");
+    if (target == null)
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_request", "resource or audience is required");
+    if (!Clients.isValidTarget(target))
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_target", "audience must be a client id or an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters");
+    if (form.containsKey("scope") && !Scopes.isValid(form.get("scope")))
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_scope", "scope must be a space separated list of scopes");
+    Optional<Tokens.SubjectToken> verified = keys.subjectToken(subjectToken);
+    return new TokenEndpointRequest(null, null, null, new Tokens.ExchangeRequest(
+        clientId,
+        secretHash(clientId, secret),
+        assertion,
+        verified.orElse(null),
+        verified.isEmpty() ? keys.invalidSubjectToken(subjectToken) : null,
+        Clients.normalized(target),
+        form.get("scope"),
+        proof
     ));
   }
 
@@ -381,8 +453,9 @@ final class Endpoints {
   }
 
   /// The response of the token endpoint: the access token response of RFC 6749 section 5.1, with the tokens signed from
-  /// the claims the state machine issued, and with the ID token of OpenID Connect Core section 3.1.3.3 for a code
-  /// redemption, or the error response of section 5.2, with the challenge of HTTP Basic for a failed client
+  /// the claims the state machine issued, with the ID token of OpenID Connect Core section 3.1.3.3 for a code
+  /// redemption, and the issued token type of RFC 8693 section 2.2.1 for a token exchange, or the error response of
+  /// section 5.2, with the challenge of HTTP Basic for a failed client
   /// authentication, which is a 401 only by the Authorization header (see [Tokens#status(Tokens.Refusal)])
   HttpResponse<byte[]> tokenEndpointResponse(TransitionContext<Reply> c) {
     HttpResponse<byte[]> issued = Inbox.reply(c);
@@ -409,6 +482,9 @@ final class Endpoints {
     body.put("scope", accessToken.scope());
     if (userTokens != null)
       body.put("id_token", keys.sign(userTokens.idToken()));
+    // Only a token exchanged has an actor
+    if (accessToken.act() != null)
+      body.put("issued_token_type", AccessTokenType);
     return body;
   }
 
@@ -418,7 +494,7 @@ final class Endpoints {
   /// Authorizes a registration for the client of its access token, a bearer token or one bound by DPoP with its proof,
   /// which must have the registration scope
   Authorization<Refused> registrationAuthorization(HttpRequest<byte[]> request, Clients.RegistrationRequest registration) {
-    return HttpInbox.<Clients.RegistrationRequest>accessToken(keys::verify, proofs(), realm(), (_, principal) -> Optional.of(principal.clientId()), Clients.RegistrationScope)
+    return HttpInbox.<Clients.RegistrationRequest>accessToken(keys::verifyForIdentityProvider, proofs(), realm(), (_, principal) -> Optional.of(principal.clientId()), Clients.RegistrationScope)
         .apply(request, registration);
   }
 
@@ -546,7 +622,7 @@ final class Endpoints {
   /// Authorizes a request to the UserInfo endpoint of OpenID Connect Core section 5.3 for the `jti` of its access
   /// token, a bearer token or one bound by DPoP with its proof, which must have the scope `openid`
   Authorization<Refused> userInfoAuthorization(HttpRequest<byte[]> request, String tokenId) {
-    return HttpInbox.<String>accessToken(keys::verify, proofs(), realm(), (token, _) -> Keys.tokenId(token), "openid")
+    return HttpInbox.<String>accessToken(keys::verifyForIdentityProvider, proofs(), realm(), (token, _) -> Keys.tokenId(token), "openid")
         .apply(request, tokenId);
   }
 
@@ -590,7 +666,7 @@ final class Endpoints {
   }
 
   /// The client id and secret of a Basic Authorization header, which are form-urlencoded, RFC 6749 section 2.3.1
-  private static Optional<String[]> basicCredentials(String authorization) {
+  private static Optional<Credentials.Basic> basicCredentials(String authorization) {
     if (authorization == null || !authorization.regionMatches(true, 0, "Basic ", 0, 6))
       return Optional.empty();
     try {
@@ -602,7 +678,7 @@ final class Endpoints {
       String secret = Form.decode(decoded.substring(colon + 1));
       if (clientId.isEmpty() || secret.isEmpty())
         return Optional.empty();
-      return Optional.of(new String[] {clientId, secret});
+      return Optional.of(new Credentials.Basic(clientId, secret));
     } catch (IllegalArgumentException e) {
       return Optional.empty();
     }
@@ -758,7 +834,7 @@ final class Endpoints {
       metadata.put("scopes_supported", Authorizations.SupportedScopes);
       metadata.put("response_types_supported", List.of("code"));
       metadata.put("response_modes_supported", List.of("query"));
-      metadata.put("grant_types_supported", List.of(Clients.AuthorizationCode, Clients.ClientCredentials));
+      metadata.put("grant_types_supported", List.of(Clients.AuthorizationCode, Clients.ClientCredentials, Clients.TokenExchange));
       metadata.put("subject_types_supported", List.of("public"));
       metadata.put("id_token_signing_alg_values_supported", List.of("RS256"));
       metadata.put("token_endpoint_auth_methods_supported", Clients.tokenEndpointAuthMethods);
@@ -768,8 +844,9 @@ final class Endpoints {
       metadata.put("request_parameter_supported", false);
       metadata.put("request_uri_parameter_supported", false);
     } else {
-      metadata.put("grant_types_supported", List.of(Clients.ClientCredentials));
-      metadata.put("token_endpoint_auth_methods_supported", Clients.tokenEndpointAuthMethods);
+      metadata.put("grant_types_supported", List.of(Clients.ClientCredentials, Clients.TokenExchange));
+      // A public client only signs users in
+      metadata.put("token_endpoint_auth_methods_supported", Clients.tokenEndpointAuthMethods.stream().filter(m -> !m.equals(Clients.None)).toList());
       metadata.put("token_endpoint_auth_signing_alg_values_supported", Clients.assertionSigningAlgorithms);
       metadata.put("response_types_supported", List.of());
     }

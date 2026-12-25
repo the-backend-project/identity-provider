@@ -2,15 +2,18 @@
 
 The identity provider is an OAuth 2.0 authorization server for the
 [client credentials grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.4) and the
-[authorization code grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.1) (see [Clients](#clients)), built with the
+[authorization code grant](https://www.rfc-editor.org/rfc/rfc6749#section-4.1), with
+[resource indicators](https://www.rfc-editor.org/rfc/rfc8707) and [token exchange](https://www.rfc-editor.org/rfc/rfc8693)
+for a service calling another on behalf of the user (see [Clients](#clients)), built with the
 state machine, the HTTP [inbox](https://the-backend-project.github.io/backend/inbox/), which receives its requests, and the HTTP [outbox](https://the-backend-project.github.io/backend/outbox/), with which it
 redeems codes at the upstream providers users sign in with. Clients get access tokens to call other services
 with, and the services verify the tokens with the identity provider's public keys, e.g. with the HTTP inbox's
 [`bearerToken` authorizer](https://the-backend-project.github.io/backend/http/#access-tokens).
 
 It is also an [OpenID Connect](https://openid.net/specs/openid-connect-core-1_0.html) provider for the
-[authorization code flow](https://www.rfc-editor.org/rfc/rfc6749#section-4.1), so web apps can sign users in with it
-(see [Signing users in](#signing-users-in)). Users sign in with an upstream OpenID Connect provider, e.g. Microsoft
+[authorization code flow](https://www.rfc-editor.org/rfc/rfc6749#section-4.1), so web apps can sign users in with it,
+and so can public clients that can't keep a secret, such as native apps and MCP clients (see
+[Signing users in](#signing-users-in) and [Public clients](#public-clients)). Users sign in with an upstream OpenID Connect provider, e.g. Microsoft
 Entra ID, or choose one of several, e.g. Microsoft or Google, so they keep their single sign-on and no passwords are
 kept here.
 
@@ -40,19 +43,24 @@ and the main class. `backoffice` holds the backoffice.
 
 A client is registered with `POST /clients` (see [Endpoints](#endpoints)), or imported from the configuration (see
 [Imported clients](#imported-clients)). It has grant types, which say how it gets tokens, and a method of client
-authentication, which says how it proves who it is at the token endpoint. Each grant type works with each method:
+authentication, which says how it proves who it is at the token endpoint. Each grant type works with each method of a
+confidential client, and a public client only signs users in:
 
-| Method of client authentication | `client_credentials` grant | `authorization_code` grant |
-|---|:-:|:-:|
-| `client_secret_basic` | ✅ | ✅ |
-| `private_key_jwt` | ✅ | ✅ |
+| Method of client authentication | `client_credentials` grant | `authorization_code` grant | Token exchange grant |
+|---|:-:|:-:|:-:|
+| `client_secret_basic` | ✅ | ✅ | ✅ |
+| `private_key_jwt` | ✅ | ✅ | ✅ |
+| `none` | ❌ | ✅ | ❌ |
 
-The grant types, `grant_types`, of which a client has one or both:
+The grant types, `grant_types`, of which a client has one or more:
 
 - `client_credentials`, the default: a service gets an access token of its own, with the scopes and the
   [claims](#claims-of-a-client) of its client, to call other services with.
-- `authorization_code`: a web app signs users in with OpenID Connect, with PKCE if it likes, and gets an access token and
-  an ID token of the user. Only if an upstream provider is configured. See [Signing users in](#signing-users-in).
+- `authorization_code`: a web app signs users in with OpenID Connect, with PKCE if it likes, or a public client with
+  PKCE, and gets an access token and an ID token of the user. Only if an upstream provider is configured. See [Signing users in](#signing-users-in).
+- `urn:ietf:params:oauth:grant-type:token-exchange`: a service exchanges a token sent to it for a token for another
+  service, one of its `token_exchange_targets`, on behalf of the subject of the token, e.g. an MCP server calling the
+  application behind it for the user of the agent. See [Token exchange](#token-exchange).
 
 The methods of client authentication, `token_endpoint_auth_method`:
 
@@ -62,6 +70,8 @@ The methods of client authentication, `token_endpoint_auth_method`:
   [RFC 7523 section 2.2](https://www.rfc-editor.org/rfc/rfc7523#section-2.2) and
   [OpenID Connect Core section 9](https://openid.net/specs/openid-connect-core-1_0.html#ClientAuthentication), as
   Norway's HelseID requires of its clients. See [Client assertions](#client-assertions).
+- `none`: a public client, which has no credentials, and names itself by `client_id` in the form, such as a native app
+  or an MCP client. See [Public clients](#public-clients).
 
 A client authenticates with its own method only, and with one method at a time: a request with a client assertion and
 an Authorization header of any kind, or a secret in its form, is refused with `invalid_request`. Errors are the error
@@ -75,7 +85,12 @@ before it is refused, while that of an unknown client or of a client of a secret
 
 A client of the `authorization_code` grant needs `redirect_uris`, the URIs the users are redirected back to it at.
 They are absolute `https` URIs without a fragment, or `http` URIs of `localhost`, `127.0.0.1` or `[::1]` for
-development, of at most 2000 characters, and an authorization request must give one of them exactly. A client may only
+development, of at most 2000 characters, and an authorization request must give one of them exactly. For a
+[public client](#public-clients), an `http` URI of `127.0.0.1` or `[::1]` matches with any port, or none, as a native
+app listens on a port the operating system gives it when it starts
+([RFC 8252 section 7.3](https://www.rfc-editor.org/rfc/rfc8252#section-7.3)): its host, path and query must still be
+the same. `localhost` is compared exactly, as RFC 8252 advises against it, and so are the loopback URIs of confidential
+clients. A client may only
 use its grant types, and is otherwise refused with `unauthorized_client`:
 
 ```json
@@ -96,17 +111,78 @@ use its grant types, and is otherwise refused with `unauthorized_client`:
 }
 ```
 
+A client which is a service that receives tokens may have a `resource`, the URI the tokens for it name it by, as the
+[resource indicators](#resource-indicators) of RFC 8707 do, e.g. the URL of an MCP server. It is unique: a
+registration with the resource of another client is refused with 409, without taking its client id, also when the
+other client is registered at the same time. A taken client id comes first: a registration whose client id and
+resource are both taken, by the same client or by two, is refused as a client id taken. A registration whose client
+id is taken is refused with 409, and its `error_description` names
+the resource of the client that has the client id, if it has one, e.g. `Client id orders is taken, by the client of
+the resource https://orders.example.com`. For programs, such as the import, a refusal for a taken id says which in the
+member `taken`, `client_id` or `resource`, beside `error` and `error_description`, as OAuth lets an error response have
+other members, and a taken client id has the member `registered_client` with the `client_id` of the client that has
+it, and its `resource` and `default_resource` if it has them, e.g. `{"error": "invalid_client_metadata",
+"error_description": "...", "taken": "client_id", "registered_client": {"client_id": "orders", "resource":
+"https://orders.example.com"}}`. Resources are no secret, as clients send them in token requests, while the rest of
+the client, such as its scopes, isn't given away. Neither
+RFC 7591 nor RFC 7592 has a way to say this: their only error code for it is `invalid_client_metadata`.
+
+A client may have a `default_resource`, the resource of a client, which its tokens are for when its token request, or
+for a web app its authorization request, names none, as most clients of OAuth don't (see
+[Resource indicators](#resource-indicators)). It is normalized as a resource is, and isn't checked when the client is
+registered, so that clients whose default resources are each other's can be registered, or imported, in any order: a
+token request for a default resource which is no client's is refused with `invalid_target`. Startup logs a warning for
+an imported client whose default resource is the resource of no imported client as they are registered, as it is then
+a mistake unless a client registered through `POST /clients` has it. It also warns of an imported client registered
+before with another `resource` or `default_resource` than the configuration gives it, or none. The client is kept as
+it was registered, and its default resource is judged as it was registered too.
+
 Not supported are other grant types, e.g. `refresh_token`, which are refused with `unsupported_grant_type`, the method
-`client_secret_post`, as a secret in the form is refused, public clients, of the method `none`, and keys a client
-publishes at a `jwks_uri`. Imported clients authenticate with `client_secret_basic` only. See also [Gaps](#gaps).
+`client_secret_post`, as a secret in the form is refused, and keys a client publishes at a `jwks_uri`. Imported clients
+authenticate with `client_secret_basic` only. See also [Gaps](#gaps).
+
+### Public clients
+
+A client that can't keep a secret, such as a desktop or command-line app, or an MCP client such as an agent in an
+editor, is a public client: it is registered with `"token_endpoint_auth_method": "none"`, and signs
+users in with the authorization code grant and PKCE, as the
+[MCP authorization spec](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization) has it do. It
+gets no secret and registers no keys:
+
+```json
+{"client_id": "cli", "token_endpoint_auth_method": "none", "grant_types": ["authorization_code"], "redirect_uris": ["http://127.0.0.1/callback"]}
+```
+
+- It has the `authorization_code` grant alone. A token of the `client_credentials` grant, or a token exchanged, would
+  be anyone's who knows its client id, so its registration is refused with 400 with any other grant type.
+- It has no `scope` and no `claims`, which are refused, as its tokens can't tell the client apart from anyone using its
+  client id: its access tokens have the scopes the sign-in of the user grants, as those of any web app do. It may have
+  a `default_resource`, e.g. the MCP server it signs in for, and `dpop_bound_access_tokens`.
+- Its authorization request must have a PKCE challenge, `code_challenge` with `code_challenge_method=S256`, and is
+  otherwise told `invalid_request` at its redirect URI. PKCE stays optional for confidential clients.
+- It names itself at the token endpoint by `client_id` in the form, with no `Authorization` header, no
+  `client_secret` and no client assertion. A confidential client that does so, or a public client that sends
+  credentials, is refused with 401 `invalid_client`, as any failed client authentication, before the code is
+  redeemed. A public client asking for another grant than `authorization_code` gets `unauthorized_client`.
+
+```http
+POST /token HTTP/1.1
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code&client_id=cli&code=...&redirect_uri=http%3A%2F%2F127.0.0.1%3A51004%2Fcallback&code_verifier=...
+```
+
+Public clients are registered with `POST /clients` as other clients are. MCP clients aren't known ahead of time, which
+[Client ID Metadata Documents](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/) or open
+dynamic client registration would fit better (see [Gaps](#gaps)).
 
 ## Model
 
 | Entity | Description |
 |---|---|
-| `Client` | A registered client, with its subject if it has one, the hash of its secret or its public keys, its scopes, its claims and the client id of the client which registered it. Found by its client id, which is an id event of `ClientIds` and therefore unique. |
-| `Client registration` | A registration request: accepted, creating a client, or rejected because the client id is taken. |
-| `Token request` | A token request, of either grant: the tokens issued, or why they were refused. Its entity id is the `jti` of the access token. The UserInfo endpoint reads the claims of the user from the token request of the access token. A token request of a client authenticating with a client assertion claims the client id and `jti` of the assertion as an id event of `CredentialIds`, so that the assertion can be used once, and one with a [DPoP proof](#dpop) the thumbprint of its key and its `jti`, so that the proof can be used once. |
+| `Client` | A registered client, with its subject if it has one, the hash of its secret or its public keys, its scopes, its claims, its resource and token exchange targets if it has them, and the client id of the client which registered it. Found by its client id, and as a target by its resource, which are id events of `ClientIds` and therefore unique. |
+| `Client registration` | A registration request: accepted, creating a client, or rejected because the client id or the resource is taken. |
+| `Token request` | A token request, of any grant: the tokens issued, or why they were refused. A token exchange records the claims of the subject token, never the token itself. Its entity id is the `jti` of the access token. The UserInfo endpoint reads the claims of the user from the token request of the access token. A token request of a client authenticating with a client assertion claims the client id and `jti` of the assertion as an id event of `CredentialIds`, so that the assertion can be used once, and one with a [DPoP proof](#dpop) the thumbprint of its key and its `jti`, so that the proof can be used once. |
 | `Authorization` | An authorization request of a web app: the user who signed in and the code issued, or why it was refused or failed. Found by the hash of its code, which is an id event of `Codes`. |
 | `Upstream sign-in` | The user returning from an upstream provider, which looks up the authorization, refusing a callback of another provider than it chose, redeems the code at the provider of the callback and passes the user on to the authorization: the redemption requested, with the provider and the nonce of the sign-in, and the user signed in or the failure passed on. The `Authorization` records the provider chosen too. |
 | `UpstreamTokenRequest` | The request redeeming the code of the upstream provider, an at-most-once [outbox](https://the-backend-project.github.io/backend/outbox/) request, as a code can be redeemed only once. Its code and PKCE verifier, the client secret of the identity provider and the tokens of its response are [masked](https://the-backend-project.github.io/backend/http/#masking-in-an-outbox). |
@@ -149,7 +225,7 @@ Open a diagram in full size and hover over the name of an event for its details.
 
 `Token request`:
 
-![State diagram of a token request: asserted, proven and authenticated, then issued or refused](images/com.github.thxmasj.backend.identityprovider.TokenRequest.svg)
+![State diagram of a token request: asserted, proven and authenticated, then issued, exchanged or refused](images/com.github.thxmasj.backend.identityprovider.TokenRequest.svg)
 
 [Open the diagram in full size](images/com.github.thxmasj.backend.identityprovider.TokenRequest.svg)
 
@@ -169,12 +245,12 @@ The entity types, with those of the [HTTP inbox](https://the-backend-project.git
 
 | Endpoint | Description |
 |---|---|
-| `POST /token` | The [token endpoint](https://www.rfc-editor.org/rfc/rfc6749#section-3.2), where clients authenticated with HTTP Basic or a client assertion (see [Clients](#clients)) get tokens of the `client_credentials` and `authorization_code` grants. See the token requests below. |
-| `POST /clients` | Registers a client, e.g. `{"client_id": "orders", "scope": "orders:read orders:write"}`, with an optional `subject`, `grant_types`, `redirect_uris`, `token_endpoint_auth_method`, `jwks`, `claims` and `dpop_bound_access_tokens` (see below). A member which is `null` is taken as absent, as many clients send every member they know. Without a `scope` the client has no scopes. Requires an access token with the scope `client-registration`, as a bearer token or by [DPoP](#dpop). Responds with the client's generated `client_secret`, which is shown only this once, unless the client authenticates with `private_key_jwt`, and with its `subject`, `jwks`, `claims` and `dpop_bound_access_tokens` if it has them. |
-| `GET /authorize` | The [authorization endpoint](https://openid.net/specs/openid-connect-core-1_0.html#AuthorizationEndpoint), where users sign in to web apps, with an optional `idp_hint` naming the upstream provider (see [Several upstream providers](#several-upstream-providers)). Only if an upstream provider is configured. |
+| `POST /token` | The [token endpoint](https://www.rfc-editor.org/rfc/rfc6749#section-3.2), where clients authenticated with HTTP Basic or a client assertion, and public clients named by `client_id` (see [Clients](#clients)), get tokens of the `client_credentials`, `authorization_code` and token exchange grants. See the token requests below. |
+| `POST /clients` | Registers a client, e.g. `{"client_id": "orders", "scope": "orders:read orders:write"}`, with an optional `subject`, `grant_types`, `redirect_uris`, `token_endpoint_auth_method`, `jwks`, `claims`, `dpop_bound_access_tokens`, `resource`, `token_exchange_targets` and `default_resource` (see below). A member which is `null` is taken as absent, as many clients send every member they know. Without a `scope` the client has no scopes. Requires an access token with the scope `client-registration`, as a bearer token or by [DPoP](#dpop). Responds with the client's generated `client_secret`, which is shown only this once, unless the client authenticates with `private_key_jwt` or is public (`none`), and with its `subject`, `jwks`, `claims`, `dpop_bound_access_tokens`, `resource`, `token_exchange_targets` and `default_resource` if it has them. |
+| `GET /authorize` | The [authorization endpoint](https://openid.net/specs/openid-connect-core-1_0.html#AuthorizationEndpoint), where users sign in to web apps and public clients, with an optional `idp_hint` naming the upstream provider (see [Several upstream providers](#several-upstream-providers)). Only if an upstream provider is configured. |
 | `GET /callback` | Where the upstream provider redirects users to after they signed in. Only if a single upstream provider is configured with `UPSTREAM_ISSUER`. |
 | `GET /callback/<id>` | Where the upstream provider `<id>` of `UPSTREAMS` redirects users to after they signed in. |
-| `GET /userinfo` | The [UserInfo endpoint](https://openid.net/specs/openid-connect-core-1_0.html#UserInfo), with the access token of a user, as a bearer token or by [DPoP](#dpop). Only if an upstream provider is configured. |
+| `GET /userinfo` | The [UserInfo endpoint](https://openid.net/specs/openid-connect-core-1_0.html#UserInfo), with the access token of a user, as a bearer token or by [DPoP](#dpop). The token must be for the identity provider itself, without an `aud`: a token for a resource is refused (see [Resource indicators](#resource-indicators)). Only if an upstream provider is configured. |
 | `GET /.well-known/jwks.json` | The public keys the tokens are signed with. |
 | `GET /.well-known/oauth-authorization-server` | The [authorization server metadata](https://www.rfc-editor.org/rfc/rfc8414). |
 | `GET /.well-known/openid-configuration` | The [OpenID provider metadata](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata), the same as the authorization server metadata. Only if an upstream provider is configured. |
@@ -182,13 +258,16 @@ The entity types, with those of the [HTTP inbox](https://the-backend-project.git
 
 A token request is a form, `application/x-www-form-urlencoded`, with the credentials of the client (see
 [Clients](#clients)), and `client_id` if the client likes, which must then be the authenticated client's, or it is an
-`invalid_request`. With `grant_type=client_credentials` it takes an optional `scope`, the scopes of the client it wants,
+`invalid_request`. A public client has no credentials, and names itself by `client_id` (see
+[Public clients](#public-clients)). With `grant_type=client_credentials` it takes an optional `scope`, the scopes of the client it wants,
 which must be some of those of the client (`invalid_scope`), and without which the token gets all the scopes of the
 client. An empty `scope` is an `invalid_scope`, not no scope. With `grant_type=authorization_code` it takes the `code`,
 the `redirect_uri` the code was issued for, and the `code_verifier` if the authorization request had a PKCE challenge,
 and only then: a verifier for a code issued without a challenge is an `invalid_grant`, as is a missing one (see
-[Signing users in](#signing-users-in)). A `scope` is ignored, as the code has its scopes. Other grant types are an
-`unsupported_grant_type`.
+[Signing users in](#signing-users-in)). A `scope` is ignored, as the code has its scopes. Both grants take an optional
+`resource` (see [Resource indicators](#resource-indicators)). With
+`grant_type=urn:ietf:params:oauth:grant-type:token-exchange` it takes a subject token and a target (see
+[Token exchange](#token-exchange)). Other grant types are an `unsupported_grant_type`.
 
 ```http
 POST /token HTTP/1.1
@@ -208,8 +287,9 @@ responses of RFC 6749 section 5.2 (see [Clients](#clients)).
 ```
 
 Access tokens are JWTs as profiled by [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068): of type `at+jwt`, signed with
-RS256, and with the claims `iss`, `sub`, `client_id`, `scope`, `jti`, `iat`, `exp`, `aud` if configured, and the claims
-of the client (see [Claims of a client](#claims-of-a-client)). The [`AccessTokenSupplier`](https://the-backend-project.github.io/backend/http/#access-tokens-of-a-client) of the http-outbox module
+RS256, and with the claims `iss`, `sub`, `client_id`, `scope`, `jti`, `iat`, `exp`, `aud`, the resource the token is for
+(see [Resource indicators](#resource-indicators)), if it is for one, `act` for a token exchanged,
+and the claims of the client (see [Claims of a client](#claims-of-a-client)). The [`AccessTokenSupplier`](https://the-backend-project.github.io/backend/http/#access-tokens-of-a-client) of the http-outbox module
 gets tokens from the identity provider as from any other, with a secret or `private_key_jwt`, and bound by DPoP if it
 is built so.
 
@@ -392,6 +472,109 @@ access tokens of users signed in to the client don't have them, as they are abou
 `subject`, which a service identifies the caller by, claims describe the caller, and a service reads them from the
 verified token as any other claim.
 
+### Resource indicators
+
+A token request may name the service the token is for by its resource, `resource`, as in
+[RFC 8707](https://www.rfc-editor.org/rfc/rfc8707): the resource of a client (see [Clients](#clients)), an absolute URI
+without a fragment of at most 1000 ASCII characters. The token's `aud` is then the resource, so that the service
+accepts only the tokens for it. Resources are normalized where they are registered and where they are asked for, as
+the MCP authorization spec asks of the canonical URI of a server, with `Resources.normalized` of the backend's
+http-inbox: the scheme and the host are lower case, a default port is dropped, also when written with leading zeros
+(`:0443`), and so are trailing slashes, so that `HTTPS://MCP.example.com:443/mcp/` is `https://mcp.example.com/mcp`,
+also for a host name with an underscore, as many service names in Docker have, e.g. `http://orders_api/mcp`.
+An empty query is dropped too, as the same as none. The rest of the path and the query are compared as they are. A
+URI whose normalized form is no URI, such as `x:/`, is no resource. A token request names one resource at most, as a
+token has one audience, and a resource which is invalid or of no client is refused with `invalid_target`. The
+parameter `audience` is only for a [token exchange](#token-exchange): a token request of another grant that has it is
+refused with `invalid_request`, rather than given a token for another audience, and so is an authorization request
+that has it.
+
+The `aud` of a token is its resource normalized. `AccessTokenVerifier` of the backend normalizes its configured
+audience and the `aud` of a token the same way before comparing them, so a service configured with
+`https://orders.example.com/` accepts the tokens for `https://orders.example.com`.
+
+A token request without a resource gets a token for the `default_resource` of its client, if it has one (see
+[Clients](#clients)), unless it asks for the scope `client-registration` alone, or asks for no scope and has no other,
+so that a registrar with a default resource still gets tokens for registering clients. A request for `client-registration` with other scopes gets a token
+for the default resource, and is refused with `invalid_scope`, as a token for a resource never has that scope. Otherwise the token is for the identity provider itself, its UserInfo
+endpoint and client registration, and has no `aud`. These accept only tokens without an `aud`: a token for a resource is
+for that service alone, as RFC 8707 and RFC 9068 expect, and is refused there with 401, as an invalid token, whatever its scopes.
+So a web app with a resource, or a default resource, doesn't call the UserInfo endpoint with its access token, but reads
+the claims of the user from the ID token, which has the same ones. A deployment which set `TOKEN_AUDIENCE`, the `aud` of every token for
+no resource before there were resources, gives the clients its value as their `default_resource` instead, and registers
+the service it named as a client with that resource, as startup refuses `TOKEN_AUDIENCE`.
+
+The client credentials grant takes `resource` at the token endpoint. The authorization code grant takes it on the
+authorization request, where an invalid or unknown one is told the web app with `invalid_target`, and the code
+redemption may give it again, the same one, or it is refused with `invalid_target` and the code is used up. An
+authorization request without a resource is for the `default_resource` of the web app, if it has one. The ID
+token is for the client, whatever the resource. Any client may get a token for any resource, with its own scopes: a
+resource only says which service the token is for, not what the client may do there. The scope `client-registration`
+is the exception: it is for the identity provider alone, and the service could register clients with it, so a token
+for a resource is issued without it, and asking for it with a resource is refused with `invalid_scope`.
+
+An MCP server is registered with its URL as its resource, and the MCP clients, which send the URL as `resource`, as the
+[MCP authorization spec](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization) requires, get
+tokens for it:
+
+```json
+{"client_id": "mcp-server", "resource": "https://mcp.example.com/mcp", "grant_types": ["urn:ietf:params:oauth:grant-type:token-exchange"], "token_exchange_targets": ["https://orders.example.com"]}
+```
+
+### Token exchange
+
+A service that a token was sent to, such as an MCP server, may exchange it for a token for another service, the target,
+by the token exchange grant of [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693), rather than pass the token on, which
+the MCP authorization spec forbids. The service is a client with the grant
+`urn:ietf:params:oauth:grant-type:token-exchange`, and the targets it may exchange tokens for, `token_exchange_targets`,
+which the grant requires: services by their resources, absolute URIs normalized as resources are, or clients by their
+client ids. A resource needn't be that of a client, so the services behind an MCP server, e.g. the APIs it calls, need
+no registration: whoever registers the MCP server names them. A client can also be named by its resource. The token
+request, authenticated as any other, has:
+
+- `subject_token`: an access token the identity provider issued, which must be valid and have the resource or client id
+  of the client in its `aud`, so that a service only exchanges the tokens sent to it.
+- `subject_token_type`: `urn:ietf:params:oauth:token-type:access_token`, the only type supported.
+- The target, as `resource`, its resource, or `audience`, its resource or client id, one of the two. A target which is
+  not one of the client's `token_exchange_targets`, or a client id of no client, is refused with `invalid_target`.
+- `scope`, optionally: some of the scopes of the subject token, or it is refused with `invalid_scope`. Without it, the
+  token gets all of them. The scope `client-registration` is never exchanged, as a client registers clients as itself:
+  it is left out of a token without `scope`, and asking for it is an `invalid_scope`, as is exchanging a subject token
+  of that scope alone.
+- `requested_token_type`, optionally, which can only be `urn:ietf:params:oauth:token-type:access_token`.
+
+```http
+POST /token HTTP/1.1
+Authorization: Basic bWNwLXNlcnZlcjouLi4=
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token=eyJ...&subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&resource=https%3A%2F%2Forders.example.com
+```
+
+The token is of the `sub` of the subject token, for the client which exchanged it, its `client_id`, with the target as
+its `aud`, the resource of the target, normalized, or else the client id of a client without one, and the claims of the client of the subject token, if any.
+It expires with the subject token at the latest. Its `act`, the actor of [RFC 8693 section
+4.1](https://www.rfc-editor.org/rfc/rfc8693#section-4.1), names the client which exchanged it by its `sub`, with the
+`act` of the subject token, if it was exchanged before, inside, so that the target, and its event log, sees which
+services the request came through. A token has 5 actors at most, so a subject token with 5 is refused with
+`invalid_request`, which keeps a chain of exchanges, e.g. of two services exchanging a token back and forth, from
+growing the token without bound:
+
+```json
+{"sub": "upstream-ada", "client_id": "mcp-server", "aud": "https://orders.example.com", "scope": "openid email", "act": {"sub": "mcp-server"}, "...": "..."}
+```
+
+The response is the access token response, with `issued_token_type`, `urn:ietf:params:oauth:token-type:access_token`.
+A token exchange with a [DPoP](#dpop) proof gets a token bound to its key, so that the target can require DPoP of the
+service too. A subject token bound by DPoP can only be exchanged with a proof, so that the token on behalf of the
+client is bound too, to the key of the service, as the service can't make a proof with the key of the client it got
+the token from. Without one the exchange is refused with `invalid_dpop_proof`. A subject token which is invalid, has
+expired or wasn't issued for the client is refused with `invalid_request`, as RFC 8693 section 2.2.2 says, with the
+reason in the event log only, after the client is authenticated: that the token has expired, if it is otherwise a
+valid access token of the identity provider, or else that it is not one. So is a request without the subject token or the
+target, or with an actor token, `actor_token`, which isn't supported. The token exchanged is not one of a user at the
+UserInfo endpoint, which refuses it as it does a token of a client.
+
 ## Signing users in
 
 A web app signs users in with the identity provider as with any OpenID Connect provider, configured with the issuer
@@ -408,11 +591,15 @@ spring.security.oauth2.client:
 ```
 
 The flow is the [authorization code flow](https://openid.net/specs/openid-connect-core-1_0.html#CodeFlowAuth), with
-the web app as a confidential client:
+the web app as a confidential client, or with a native app or MCP client as a public client, which must use PKCE (see
+[Public clients](#public-clients)):
 
 1. The web app redirects the user to `GET /authorize` with `response_type=code`, its `client_id` and `redirect_uri`,
    a `scope` with `openid`, and `state` and `nonce`. A PKCE challenge, `code_challenge` with
-   `code_challenge_method=S256`, is allowed, and then required at the token endpoint.
+   `code_challenge_method=S256`, is allowed, and required of a public client, and then its verifier is required at
+   the token endpoint. So is a
+   `resource`, the service the access token is for (see [Resource indicators](#resource-indicators)), which the code
+   redemption may repeat or leave out, but not change.
 2. The identity provider checks the request, and redirects the user to the upstream provider to sign in, the one
    `idp_hint` names or the only one, or shows the user a page to choose one of several on (see
    [Several upstream providers](#several-upstream-providers)). A request with
@@ -426,10 +613,12 @@ the web app as a confidential client:
    calculated again, and verifies its ID token against the nonce of the sign-in. The user is redirected to the web app with a `code` and the `state`, or
    with `access_denied` if the user cancelled.
 4. The web app redeems the code at `POST /token` with `grant_type=authorization_code`, authenticated with HTTP Basic or
-   a client assertion as for the client credentials grant. A code is valid for 60 seconds, for the client and redirect
+   a client assertion as for the client credentials grant, or a public client with its `client_id` alone. A code is valid for 60 seconds, for the client and redirect
    URI it was issued for, and can be redeemed once: any attempt to redeem it uses it up, also one refused for a wrong
-   code verifier. A client with a wrong secret or client assertion is refused before the code is redeemed. Refused codes
-   are `invalid_grant`.
+   code verifier. A client with a wrong secret or client assertion is refused before the code is redeemed, and so is a
+   code issued to another client, so that no client, public ones included, can use up the codes of others. Refused codes
+   are `invalid_grant`, and a code of another client is told as one that is invalid or used, so that naming a public
+   client doesn't tell a live code from a dead one.
 5. The token response has an access token and an ID token. The web app verifies the ID token with the keys of
    `jwks_uri`, and can call `GET /userinfo` with the access token.
 
@@ -437,7 +626,8 @@ Of the scopes requested, the identity provider grants `openid`, `email` and `pro
 token is a JWT of type `JWT`, signed with RS256, with the claims `iss`, `sub`, `aud` (the client id), `exp`, `iat`,
 `auth_time`, `nonce` if the request had one, `email` and `email_verified` with the scope `email`, and `name` with the
 scope `profile`. The UserInfo endpoint responds with `sub` and the same `email`, `email_verified` and `name`. The access
-token is that of the client credentials grant, with the scopes granted, and is valid at the UserInfo endpoint only.
+token is that of the client credentials grant, with the scopes granted. It is valid at the UserInfo endpoint if it is for
+no resource, or else only at the service of its resource.
 
 The claims of the user are those of the upstream provider's ID token: `sub`, `email`, `email_verified` and `name`.
 The `sub` of the user is the `sub` at the upstream provider, or with several, `<id>|<sub>` (see
@@ -523,18 +713,22 @@ the requests and responses in the event log, and keeps credentials out of it: th
 masks what else of its requests and responses has a credential (see [masking in an HTTP inbox](https://the-backend-project.github.io/backend/http/#masking-in-an-inbox)). The credentials are
 only in the session of a request, where its content parser, the transitions and its response creator handle them:
 
-- The content parser of the token endpoint parses its form with its Basic credentials or client assertion, as the
-  requests answered at once do to find those which aren't authenticated. It takes the client id and the hash of the
+- The content parser of the token endpoint parses its form with its Basic credentials or client assertion, or the
+  `client_id` of a public client, as the requests answered at once do to find those which aren't authenticated. It takes the client id and the hash of the
   secret from the credentials, which the state machine compares with that of the client, and chooses the event that
   begins the token request by its grant type: `Token requested` for the client credentials grant, `Code redemption
-  requested` for the authorization code grant, or `Token refused` for a request which is invalid. A request not authenticated by HTTP Basic or a client assertion is
-  answered at once, and not stored (see below). A secret the client wrongly put in the form is masked in the request
+  requested` for the authorization code grant, `Token exchange requested` for the token exchange grant, or `Token
+  refused` for a request which is invalid. A request not authenticated by HTTP Basic or a client assertion, and
+  without the `client_id` of a public client, is answered at once, and not stored (see below). One with a `client_id`
+  is stored as a token request, which refuses it as a failed client authentication unless the client is public. A secret the client wrongly put in the form is masked in the request
   stored.
 - The content parser checks the claims of a client assertion, and passes the assertion on to the token request as the
   input of its event, which is not stored. The transition verifies its signature with the public keys of the client,
   and the event log has the client id and `jti` it claims. The assertion is masked in the request stored.
 - The content parser verifies the DPoP proof of a token request, and passes on the thumbprint of its key and its
   `jti`, which the event log has. The `DPoP` header is masked in every request stored.
+- The content parser verifies the subject token of a token exchange, and passes on its claims, which the event log
+  has. The subject token, and an actor token sent by mistake, are masked in the request stored.
 - The state machine issues the claims of a token, which the response creator of the token endpoint signs. The response
   is masked in the event log, and the signing keys are never seen by the transitions.
 - The authorizer of a registration verifies its access token, and its DPoP proof if it has one, and its content parser generates the secret of the new
@@ -563,10 +757,10 @@ with the requests, a registration or a UserInfo request without an access token,
 headers, which is answered with 400 `invalid_request` (RFC 6750 section 3.1), an authorization request which can't be
 redirected to its client, and the requests of unknown paths or methods, which are answered with 404 and 405.
 Following the [strategy of not storing requests which aren't authenticated](https://the-backend-project.github.io/backend/inbox/#requests-which-arent-authenticated),
-a request to the token endpoint without client authentication by HTTP Basic or a client assertion of a client, with
-several `Authorization` headers, or whose body isn't a form, is answered at once with the error response of RFC 6749,
+a request to the token endpoint without client authentication by HTTP Basic or a client assertion of a client, and
+without a `client_id` in its form, as a public client names itself by, with several `Authorization` headers, or whose body isn't a form, is answered at once with the error response of RFC 6749,
 401 `invalid_client`, 400 `invalid_client` for a client assertion of no client, or 400 `invalid_request`, and not
-stored. A request with Basic credentials or a client assertion which is refused, e.g. for a wrong secret, an assertion
+stored. A request with Basic credentials, a client assertion or a `client_id` which is refused, e.g. for a wrong secret, an assertion
 signed with another key, a grant type it may not use or a secret in its form too, is stored as a token request refused
 with `Token refused`, with `Client assertion reused` for an assertion used before, or with `DPoP proof reused` for
 a DPoP proof used before, without its credentials, as is one
@@ -640,7 +834,7 @@ The identity provider is configured by environment variables:
 | `ISSUER` | Required to serve. The URL the identity provider is reached at, which is the `iss` of its tokens, e.g. `https://idp.example.com`. |
 | `SIGNING_KEYS` | Required to serve. A JWK set with private RSA keys with key ids. The first key signs, and the public keys of all are published. To rotate, add the new key last, wait for the services to have fetched it, then move it first, and remove the old key once its tokens have expired. Services verifying the tokens with `AccessTokenVerifier.fetchingKeys` fetch the keys again in the background when they see a token signed with a key they don't know, at most every 30 seconds, and refuse that token, so publishing the key before signing with it avoids refused tokens. |
 | `TOKEN_LIFETIME_SECONDS` | How long the tokens are valid, access tokens and ID tokens. Default 300. |
-| `TOKEN_AUDIENCE` | The `aud` of the tokens. Default none. |
+| `TOKEN_AUDIENCE` | No longer supported, and startup fails if it is set: give the clients a `default_resource` instead (see [Resource indicators](#resource-indicators)). |
 | `BOOTSTRAP_CLIENT_ID`, `BOOTSTRAP_CLIENT_SECRET` | A client registered at startup with the scope `client-registration`, so the first clients can be registered. The secret must have at least 32 characters. If the client id is taken, e.g. by an earlier start, the registered client is kept as is. |
 | `CLIENTS_FILE` | The path of a JSON file with clients to import at startup, see [Imported clients](#imported-clients) and below. |
 | `CLIENTS` | The JSON of `CLIENTS_FILE` itself, for when that is easier to provide. At most one of the two may be set. |
@@ -708,12 +902,18 @@ The clients to import are a JSON array:
 | `scope` | Optional. The space separated scopes of the client. Absent or empty for none. |
 | `grant_types` | Optional. The grant types of the client, as for a registration. Default `["client_credentials"]`. |
 | `redirect_uris` | Optional. The redirect URIs of the client, as for a registration. Required for `authorization_code`. |
+| `resource` | Optional. The resource of the client, as for a registration. |
+| `token_exchange_targets` | Optional. The targets of the client, as for a registration. Required for the token exchange grant. |
+| `default_resource` | Optional. The resource the client's tokens are for when it names none, as for a registration. |
 | `client_name` | Optional. Only logged. |
 
-Startup fails if the JSON is invalid, a field is unknown or invalid, a client id is repeated, or a client id is that of
-the bootstrap client. A client whose client id is taken, e.g. by an earlier start, is kept as is and logged: changing
-the subject, scope or secret hash of an imported client has no effect once it is registered, and a changed secret hash
-locks the client out, as the token endpoint verifies secrets against the hash in the configuration. Likewise, a client id taken by
+Startup fails if the JSON is invalid, a field is unknown or invalid, a client id or a resource is repeated, the resource
+of a client not registered yet is another client's, or a client id is that of
+the bootstrap client. A client whose client id is taken, e.g. by an earlier start, is kept as is and logged, also if
+its resource is now another client's, e.g. as the resources of two clients were swapped in the configuration: changing
+an imported client has no effect once it is registered, and a changed `resource` or `default_resource` is logged as a
+warning, while other changes, e.g. of the subject or scope, aren't, as a refused registration doesn't give them away: a
+changed secret hash locks the client out, as the token endpoint verifies secrets against the hash in the configuration. Likewise, a client id taken by
 a client registered through `POST /clients` must not be imported, as the token endpoint would no longer accept its
 secret.
 
@@ -747,9 +947,22 @@ and a stub upstream provider.
 - Tokens can't be revoked, which keeps their lifetime short. A code redeemed twice does not revoke the tokens issued
   for it, as [RFC 6749 section 4.1.2](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.2) suggests.
 - Signing users in has no refresh tokens, no session (so `prompt=none` always fails with `login_required`), and no
-  logout. Clients are confidential: there are no public clients, which would need PKCE and no secret.
+  logout.
+- [Public clients](#public-clients) are registered with `POST /clients` only, by a client with the scope
+  `client-registration`: neither
+  [Client ID Metadata Documents](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/), which
+  the MCP authorization spec prefers, nor open dynamic client registration (RFC 7591) are supported yet. Their redirect
+  URIs are `https` or loopback URIs: private-use URI schemes, e.g. `com.example.app:/callback`, which mobile apps use
+  (RFC 8252 section 7.1), are not supported. Nor are single-page apps, as the endpoints send no CORS headers, so a
+  browser keeps a page of another origin from reading the token response.
 - The claims of a user are only those the upstream provider gave when the user signed in. The `sub` is made from the
   upstream provider's, so the users get new subjects if the upstream provider is changed, or its id.
 - Accounts can't be linked: a person who signs in with two upstream providers is two users, with two subjects, even
   with the same verified email address.
+- A token is for one resource at most: a request with several `resource` parameters, which RFC 8707 allows, is refused
+  as a repeated parameter with `invalid_request`, and a token exchange names one target, by `resource` or `audience`.
+- Token exchange exchanges access tokens of the identity provider only, for access tokens, on behalf of their subject
+  (delegation, with `act`). Actor tokens, impersonation without `act`, `may_act`, and other token types, e.g. ID tokens,
+  refresh tokens or the tokens of other issuers, are not supported. Only the client in the `aud` of a token may
+  exchange it, and only for the targets registered with it, which can't be changed, as clients can't.
 - The image is only run on SQL Server. On PostgreSQL the identity provider is only tested on the JVM.

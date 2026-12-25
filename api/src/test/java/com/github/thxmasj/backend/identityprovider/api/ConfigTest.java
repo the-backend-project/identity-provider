@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -99,16 +100,18 @@ public class ConfigTest {
           {"client_id": "a", "secret_hash": "%s", "subject": "https://wallet.example.com/provider/example", "scope": "x y", "client_name": "A"},
           {"client_id": "b", "secret_hash": "%s", "scope": ""},
           {"client_id": "c", "secret_hash": "%s", "subject": null},
-          {"client_id": "d", "secret_hash": "%s", "grant_types": ["authorization_code"], "redirect_uris": ["https://app.example.com/callback"]}
+          {"client_id": "d", "secret_hash": "%s", "grant_types": ["authorization_code"], "redirect_uris": ["https://app.example.com/callback"], "default_resource": "HTTPS://api.example.com/"},
+          {"client_id": "e", "secret_hash": "%s", "resource": "https://mcp.example.com/mcp", "grant_types": ["urn:ietf:params:oauth:grant-type:token-exchange"], "token_exchange_targets": ["orders", "https://api.example.com"]}
         ]
-        """.formatted(hash, hash.replace("$2a$", "$2b$"), hash.replace("$2a$", "$2y$"), hash);
+        """.formatted(hash, hash.replace("$2a$", "$2b$"), hash.replace("$2a$", "$2y$"), hash, hash);
     var inline = Config.forServing(clients(json)).clients();
     var clientCredentials = List.of(Clients.ClientCredentials);
     assertThat(inline).containsExactly(
-        new ImportedClient("a", hash, "https://wallet.example.com/provider/example", "x y", "A", clientCredentials, List.of()),
-        new ImportedClient("b", hash.replace("$2a$", "$2b$"), null, "", null, clientCredentials, List.of()),
-        new ImportedClient("c", hash.replace("$2a$", "$2y$"), null, "", null, clientCredentials, List.of()),
-        new ImportedClient("d", hash, null, "", null, List.of(Clients.AuthorizationCode), List.of("https://app.example.com/callback"))
+        new ImportedClient("a", hash, "https://wallet.example.com/provider/example", "x y", "A", clientCredentials, List.of(), null, List.of(), null),
+        new ImportedClient("b", hash.replace("$2a$", "$2b$"), null, "", null, clientCredentials, List.of(), null, List.of(), null),
+        new ImportedClient("c", hash.replace("$2a$", "$2y$"), null, "", null, clientCredentials, List.of(), null, List.of(), null),
+        new ImportedClient("d", hash, null, "", null, List.of(Clients.AuthorizationCode), List.of("https://app.example.com/callback"), null, List.of(), "https://api.example.com"),
+        new ImportedClient("e", hash, null, "", null, List.of(Clients.TokenExchange), List.of(), "https://mcp.example.com/mcp", List.of("orders", "https://api.example.com"), null)
     );
     Path file = Files.createTempFile("clients", ".json");
     try {
@@ -119,6 +122,12 @@ public class ConfigTest {
       Files.delete(file);
     }
     assertThat(Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p")).clients()).isEmpty();
+    // The default resource of d is the resource of no imported client, as they are registered
+    assertThat(ImportedClients.unknownDefaultResources(inline)).singleElement().asString()
+        .contains("https://api.example.com").contains("imported client d");
+    var withApi = new ArrayList<>(inline);
+    withApi.add(new ImportedClient("api", hash, null, "", null, clientCredentials, List.of(), "https://api.example.com", List.of(), null));
+    assertThat(ImportedClients.unknownDefaultResources(withApi)).isEmpty();
   }
 
   @Test
@@ -142,9 +151,21 @@ public class ConfigTest {
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"grant_types\": [\"authorization_code\"]}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"grant_types\": [\"authorization_code\"], \"redirect_uris\": [\"http://app.example.com/callback\"]}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"redirect_uris\": [\"https://app.example.com/callback\"]}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"no-uri\"}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"https://x.example.com\"}, {\"client_id\": \"b\", \"secret_hash\": \"%s\", \"resource\": \"HTTPS://x.example.com/\"}]".formatted(hash, hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"https://mcp.example.com/#fragment\"}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"default_resource\": \"no-uri\"}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"grant_types\": [\"urn:ietf:params:oauth:grant-type:token-exchange\"]}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"token_exchange_targets\": [\"orders\"]}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\"}, {\"client_id\": \"a\", \"secret_hash\": \"%s\"}]".formatted(hash, hash)
     ))
       assertThatThrownBy(() -> Config.forServing(clients(json))).as(json).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  public void whenTokenAudienceIsSetThenFails() {
+    assertThatThrownBy(() -> Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "TOKEN_AUDIENCE", "api")))
+        .hasMessageContaining("default_resource");
   }
 
   @Test

@@ -30,6 +30,16 @@ public interface Replies {
       return new Reply(status, errorBody(error, description));
     }
 
+    /// An error with members beside `error` and `error_description`, which OAuth lets an error response have, for a
+    /// caller to read what the description says for people
+    public static Reply error(int status, String error, String description, Map<String, ?> members) {
+      var body = new LinkedHashMap<String, Object>();
+      body.put("error", error);
+      body.put("error_description", description);
+      body.putAll(members);
+      return json(status, body);
+    }
+
     /// The refusal of an access token of the token type, as section 3 of RFC 6750 and section 7.1 of RFC 9449 say
     public static Reply tokenError(int status, String error, String description, String tokenType) {
       return new Reply(status, errorBody(error, description), tokenType);
