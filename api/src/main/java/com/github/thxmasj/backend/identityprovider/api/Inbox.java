@@ -189,7 +189,10 @@ public interface Inbox {
         .masking(Masking.formFields("token"))
         .process(when("allowed", Endpoints.ConsentAnswer::allowed), Authorizations.ConsentGiven, Authorizations.Authorization, r -> r.body().tokenHash(), (_, answer) -> HttpInboxRequest.entityId(answer.authorization()))
         .process(Authorizations.ConsentDenied, Authorizations.Authorization, r -> r.body().tokenHash(), (_, answer) -> HttpInboxRequest.entityId(answer.authorization()))
-        .response(ReplyCreated, endpoints::consentResponse)
+        // As the response to the authorization request would have been: the consent cookie is left to expire, rather than
+        // cleared, so that an answer sent again after the first was answered, e.g. by a user who clicked twice, is still
+        // the browser's, and answered as the first was
+        .response(ReplyCreated, endpoints::authorizationResponse)
         .build("ConsentHttpRequest", UUID.fromString("b4e8d2a6-9c13-4f57-a1e0-6d3f8b5c2a94"));
   }
 

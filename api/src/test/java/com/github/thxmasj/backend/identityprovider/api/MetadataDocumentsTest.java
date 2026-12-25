@@ -295,6 +295,24 @@ public class MetadataDocumentsTest {
     code(follow(browser, URI.create(issuer + Endpoints.consentPath), again));
   }
 
+  /// A user who clicks Continue again once the response of the first has arrived, e.g. while the upstream provider's page
+  /// loads, answers in the same browser, whose cookies the first response has set, and still signs in
+  @Test
+  public void whenTheUserAllowsAgainAfterTheFirstResponseThenTheLastAnswerSignsIn() throws Exception {
+    String clientId = "https://untrusted.example.net/after-response";
+    documents.serve(clientId, document(clientId, "Agent", List.of(appRedirectUri.toString()), Map.of()), null);
+    upstream.signInAs(new UpstreamStub.User("impatient-user", "kim@example.com", "Kim"));
+    var browser = new CookieJar();
+    HttpResponse<String> page = browser.send(HttpRequest.newBuilder(authorizeUri(clientId, appRedirectUri.toString())).GET().build());
+    HttpRequest answer = answerRequest(page.body(), "allow");
+    assertThat(browser.send(answer).statusCode()).isEqualTo(302);
+
+    HttpResponse<String> again = browser.send(answer);
+
+    assertThat(again.statusCode()).as(again.body()).isEqualTo(302);
+    code(follow(browser, URI.create(issuer + Endpoints.consentPath), again));
+  }
+
   /// Clicking Cancel twice tells the client `access_denied` again
   @Test
   public void whenTheUserCancelsTwiceThenTheClientIsToldAccessDeniedAgain() throws Exception {
@@ -469,13 +487,19 @@ public class MetadataDocumentsTest {
 
   /// Answers the consent page as the user, in the browser of the cookies, and follows the redirects
   private static Landing answer(CookieJar cookies, String page, String decision) throws IOException, InterruptedException {
+    HttpResponse<String> response = cookies.send(answerRequest(page, decision));
+    // The cookie of the page is left to expire, so that the page can still be answered again, e.g. by a second click
+    assertThat(response.headers().allValues("Set-Cookie")).noneSatisfy(cookie -> assertThat(cookie).startsWith(Endpoints.consentCookiePrefix));
+    return follow(cookies, URI.create(issuer + Endpoints.consentPath), response);
+  }
+
+  /// The answer to the consent page, without cookies, which the browser adds
+  private static HttpRequest answerRequest(String page, String decision) {
     Map<String, String> fields = hiddenFields(page);
-    HttpResponse<String> response = cookies.send(HttpRequest.newBuilder(URI.create(issuer + Endpoints.consentPath))
+    return HttpRequest.newBuilder(URI.create(issuer + Endpoints.consentPath))
         .header("Content-Type", "application/x-www-form-urlencoded")
         .POST(BodyPublishers.ofString("authorization=" + fields.get("authorization") + "&token=" + URLEncoder.encode(fields.get("token"), UTF_8) + "&decision=" + decision))
-        .build());
-    assertThat(response.headers().allValues("Set-Cookie")).anySatisfy(cookie -> assertThat(cookie).startsWith(Endpoints.consentCookiePrefix).contains("Max-Age=0"));
-    return follow(cookies, URI.create(issuer + Endpoints.consentPath), response);
+        .build();
   }
 
   private static Map<String, String> hiddenFields(String page) {

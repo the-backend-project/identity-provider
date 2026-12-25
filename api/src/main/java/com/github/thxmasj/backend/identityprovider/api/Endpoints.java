@@ -640,18 +640,6 @@ final class Endpoints {
     return valid(new ConsentAnswer(UUID.fromString(form.get("authorization")), "allow".equals(form.get("decision")), Secrets.hash(form.get("token"))));
   }
 
-  /// The redirect of the user to the upstream provider, or to the client with `access_denied`, or the error page, and
-  /// the cookie of the consent page cleared
-  HttpResponse<byte[]> consentResponse(TransitionContext<Reply> c) {
-    HttpRequest<byte[]> answer = c.log().oneIfExists(HttpInbox.RequestAccepted)
-        .map(accepted -> accepted.t1())
-        .orElseThrow(() -> new IllegalStateException("The answer of the response is not in the session"));
-    String authorization = Form.parse(answer.body()).get("authorization");
-    HttpResponse<byte[]> response = authorizationResponse(c);
-    // Beside the cookie of the sign-in with the upstream provider, if the user allowed the client
-    return new HttpResponse<>(response.statusCode(), response.reasonPhrase(), response.headers().plus("Set-Cookie", consentCookie(authorization, "", Duration.ZERO)), response.body());
-  }
-
   /// The refusal of an answer on the consent page which isn't one, or isn't sent from the browser the page was shown in,
   /// or null. The page has a token which is also in a cookie sent to the path of the answer only, and only from the
   /// identity provider's own pages (`SameSite=Strict`), so that another site can't answer for the user, nor a link skip
