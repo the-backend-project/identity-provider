@@ -214,7 +214,10 @@ trusts clients by their host, as other providers do, by a list of hosts, an allo
   are asked first, on a consent page, whether to allow the client. The page shows the host of the client id, with its
   port if it isn't 443, as the
   draft recommends, and the `client_name` of the document, if it has one, as the name the client gives itself, and
-  warns of a redirect URI on the user's own machine, a loopback URI, which may be any program there. If the user
+  warns of a redirect URI on the user's own machine, a loopback URI, which may be any program there, and of one on
+  another host than the client id's, which it names, as the code goes there: a document on a host which serves the
+  files of its users, e.g. a code hosting site, could otherwise borrow the name of that host. It names the resource the
+  client gets access tokens for, if any, which the client may then use as the user. If the user
   allows the client, the sign-in goes on with the upstream provider, and if not, the client is told `access_denied` at
   its redirect URI. The answer is only taken from the page shown, in the browser it was shown in (see
   [Credentials](#credentials)), and the page may not be framed by other sites. The user is asked at every sign-in, as
@@ -237,7 +240,8 @@ outbox request, so a request is never sent twice, also if the transition is calc
   nor IPv6 addresses outside global unicast (2000::/3) or embedding such an IPv4 address, so that the identity
   provider can't be made to call the services next to it. Hosts are resolved on a small pool of threads of their own,
   so that name servers which are slow or never answer can't hold the threads the database driver needs, and a fetch
-  that finds the pool busy is refused at once, as unavailable. The document is never fetched through a proxy, e.g. of the
+  that finds the pool busy is refused at once, as unavailable. The trusted hosts are resolved on a pool of theirs, so
+  that filling the other can't keep their clients from signing users in. The document is never fetched through a proxy, e.g. of the
   JVM's `https.proxyHost`, which would resolve the host again itself. Redirects aren't followed, the whole response, its body
   included, must come within 5 seconds, and a document of more than 5 KB is refused as soon as it is seen to be.
 - The document must be a JSON object, with `client_id` the URL itself, and `redirect_uris`, which follow the rules of
@@ -1159,7 +1163,9 @@ and a stub upstream provider.
   host, so that it may be used to send requests to a third party. Each stores a `Metadata document fetch` and its
   outbox request, and each URL with a valid document a `Client` and the id event of its client id, which are never
   removed, so the event log can be made to grow without bound. A document refused or unavailable isn't cached, and is
-  fetched again at the next request. Limiting the fetches, per host and overall, and caching failures for a while, are
+  fetched again at the next request. Client ids of a domain whose name server never answers can fill the pool the
+  hosts not trusted are resolved on, so that the documents of the other hosts not trusted are refused while it is
+  full, though those of the trusted hosts are still fetched. Limiting the fetches, per host and overall, and caching failures for a while, are
   not done yet. With `trusted`, only the documents of the hosts trusted are fetched.
 - The keys of a client of a Client ID Metadata Document are those in its document, `jwks`: `jwks_uri` is not
   supported. The token endpoint uses the document as it was last fetched, and doesn't fetch it again when it has

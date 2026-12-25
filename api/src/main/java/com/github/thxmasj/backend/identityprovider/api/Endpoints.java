@@ -695,6 +695,15 @@ final class Endpoints {
     String loopback = consent.get("loopback").asBoolean() ?
         "<p class=\"warning\">You will be sent back to a program on this computer, which may be any program on it. Continue only if you started signing in from a program you trust.</p>\n" :
         "";
+    // The code goes to the redirect URI, which the document may put on another host than its own, e.g. a document on a
+    // host which serves the files of its users, so the user is told where it goes
+    String redirect = consent.has("redirect_host") ?
+        "<p class=\"warning\">You will be sent on to <strong>%s</strong>, not to <strong>%s</strong>, which gets your sign-in. Continue only if you trust it too.</p>\n".formatted(html(consent.get("redirect_host").asString()), html(host)) :
+        "";
+    // The access tokens of the client may be for a resource, which the user lets it use as the user
+    String resource = consent.has("resource") ?
+        "<p>It will be able to use <strong>%s</strong> as you.</p>\n".formatted(html(consent.get("resource").asString())) :
+        "";
     String page = """
         <!DOCTYPE html>
         <html lang="en">
@@ -711,8 +720,8 @@ final class Endpoints {
         <body>
         <h1>Allow the application?</h1>
         <p>%s wants you to sign in to it.</p>
-        <p>Its name is the one it gives itself: only the address <strong>%s</strong> tells who it is. Continue only if you trust it.</p>
-        %s<form method="post" action="%s">
+        %s<p>Its name is the one it gives itself: only the address <strong>%s</strong> tells who it is. Continue only if you trust it.</p>
+        %s%s<form method="post" action="%s">
         <input type="hidden" name="authorization" value="%s">
         <input type="hidden" name="token" value="%s">
         <button type="submit" name="decision" value="allow">Continue</button>
@@ -720,7 +729,7 @@ final class Endpoints {
         </form>
         </body>
         </html>
-        """.formatted(client, html(host), loopback, html(keys.issuer() + consentPath), html(authorization), html(token));
+        """.formatted(client, resource, html(host), redirect, loopback, html(keys.issuer() + consentPath), html(authorization), html(token));
     var headers = noCache.plus("Content-Type", "text/html;charset=UTF-8")
         .with("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
         .with("X-Frame-Options", "DENY")

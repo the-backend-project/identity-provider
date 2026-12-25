@@ -117,9 +117,20 @@ public interface Authorizations {
   /// document gives it, if any, and the host of its client id, which is all that tells who the client is, as anyone can
   /// publish a document, draft-ietf-oauth-client-id-metadata-document section 8.5
   ///
-  /// @param loopback whether the user is redirected back to a program on the user's own machine, which any program
-  ///                 there may be, as it publishes nothing
-  record ConsentPrompt(String clientName, String host, boolean loopback) {}
+  /// @param loopback     whether the user is redirected back to a program on the user's own machine, which any program
+  ///                     there may be, as it publishes nothing
+  /// @param redirectHost the host the code is sent to, with its port if it isn't 443, if it isn't the host of the
+  ///                     client id nor the loopback, or null: the document may send the code anywhere, e.g. a document
+  ///                     on a host which serves the files of its users has the code sent to another host of its own
+  /// @param resource     the resource the client gets access tokens for as the user, or null for none but the
+  ///                     identity provider's own
+  record ConsentPrompt(String clientName, String host, boolean loopback, String redirectHost, String resource) {
+
+    ConsentPrompt withResource(String resource) {
+      return new ConsentPrompt(clientName, host, loopback, redirectHost, resource);
+    }
+
+  }
 
   /// An authorization request of a client of a Client ID Metadata Document, with the registration of its document, as
   /// the metadata document fetch passes it on
@@ -628,7 +639,9 @@ public interface Authorizations {
     return onEvent(ConsentRequested).to(States.AwaitingConsent)
         .assemble(c -> {
           String token = Secrets.generate();
-          return tuple(new Consent(started(c.input().request()), c.input().consent(), Secrets.hash(token)), c.log().entityId(), token);
+          // The resource as it is checked, or the client's default, which the user is told the client gets access to
+          ConsentPrompt prompt = c.input().consent().withResource(c.input().request().resource());
+          return tuple(new Consent(started(c.input().request()), prompt, Secrets.hash(token)), c.log().entityId(), token);
         })
         .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, consent(d.t2(), d.t1().prompt(), d.t3()))).on(Request).identifiedBy(entityIdFromSession())
         .output(d -> d.t1().t1());
@@ -638,17 +651,23 @@ public interface Authorizations {
   private static ConsentPrompt consentPrompt(DocumentClient client) {
     if (!ConsentRequired.equals(client.request().trust()))
       return null;
+    String host = hostOf(client.request().clientId());
+    boolean loopback = Clients.isLoopbackRedirectUri(client.request().redirectUri());
+    String redirectHost = hostOf(client.request().redirectUri());
     return new ConsentPrompt(
         client.registration().clientName(),
-        hostOf(client.request().clientId()),
-        Clients.isLoopbackRedirectUri(client.request().redirectUri())
+        host,
+        loopback,
+        loopback || redirectHost.equalsIgnoreCase(host) ? null : redirectHost,
+        // The resource, if any, is checked and given the default of the client before the user is asked
+        null
     );
   }
 
-  /// The host of a client id, with its port if it isn't the default one of https, 443, as the server on another port of
-  /// a host may be another party's
-  private static String hostOf(String clientId) {
-    URI uri = URI.create(clientId);
+  /// The host of a client id or redirect URI, with its port if it isn't the default one of https, 443, as the server on
+  /// another port of a host may be another party's
+  private static String hostOf(String url) {
+    URI uri = URI.create(url);
     return uri.getPort() == -1 || uri.getPort() == 443 ? uri.getHost() : uri.getHost() + ":" + uri.getPort();
   }
 
@@ -659,6 +678,10 @@ public interface Authorizations {
       consent.put("client_name", prompt.clientName());
     consent.put("host", prompt.host());
     consent.put("loopback", prompt.loopback());
+    if (prompt.redirectHost() != null)
+      consent.put("redirect_host", prompt.redirectHost());
+    if (prompt.resource() != null)
+      consent.put("resource", prompt.resource());
     var reply = new LinkedHashMap<String, Object>();
     reply.put("authorization", authorization.toString());
     reply.put("consent", consent);

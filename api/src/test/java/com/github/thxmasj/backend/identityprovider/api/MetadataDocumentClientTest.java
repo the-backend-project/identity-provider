@@ -118,18 +118,21 @@ public class MetadataDocumentClientTest {
   }
 
   /// Hosts are resolved on a pool of their own, so a name server that never answers holds only its threads: the deadline
-  /// gives up waiting for the lookup, and a fetch that finds the pool and its queue full is refused at once
+  /// gives up waiting for the lookup, and a fetch that finds the pool and its queue full is refused at once, while the
+  /// trusted hosts, on a pool of theirs, are still resolved
   @Test
   public void whenTheNameServerDoesNotAnswerThenTheLookupsHoldOnlyTheirOwnThreads() throws Exception {
     var answer = new CountDownLatch(1);
-    var client = new MetadataDocumentClient(false, host -> {
+    var client = new MetadataDocumentClient(true, host -> {
+      if (host.equals("127.0.0.1"))
+        return new InetAddress[] {InetAddress.getLoopbackAddress()};
       try {
         answer.await();
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
       }
       throw new UnknownHostException(host);
-    }, 1, 1);
+    }, new MetadataDocumentPolicy(MetadataDocumentPolicy.Mode.Any, List.of("127.0.0.1:" + server.getAddress().getPort())), 1, 1);
     try {
       var first = client.exchange(new HttpRequest<>(HttpRequest.Method.GET, URI.create("https://slow.example.com/a"), Headers.of(), null), Duration.ofMillis(500)).toFuture();
       var second = client.exchange(new HttpRequest<>(HttpRequest.Method.GET, URI.create("https://slow.example.com/b"), Headers.of(), null), Duration.ofSeconds(5)).toFuture();
@@ -138,6 +141,8 @@ public class MetadataDocumentClientTest {
       assertThatThrownBy(() -> fetch(client, "https://slow.example.com/c")).hasMessageContaining("too many documents are being fetched");
       assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(1));
       assertThatThrownBy(first::get).hasMessageContaining("didn't arrive within 500 ms");
+      // The hosts trusted are resolved on a pool of their own, which the others can't fill
+      assertThat(fetch(client, base + "/client.json").statusCode()).isEqualTo(200);
       second.cancel(true);
     } finally {
       answer.countDown();

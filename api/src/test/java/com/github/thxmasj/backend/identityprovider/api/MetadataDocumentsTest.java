@@ -38,6 +38,7 @@ import java.time.Duration;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Base64;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -193,7 +194,10 @@ public class MetadataDocumentsTest {
     assertThat(page.headers().firstValue("Cache-Control")).hasValue("no-store");
     assertThat(page.headers().firstValue("Content-Security-Policy")).hasValueSatisfying(csp -> assertThat(csp).contains("frame-ancestors 'none'"));
     assertThat(page.headers().firstValue("Set-Cookie")).hasValueSatisfying(cookie -> assertThat(cookie).contains("Path=" + Endpoints.consentPath + ";").contains("SameSite=Strict"));
-    assertThat(page.body()).contains("Agent &lt;b&gt;X&lt;/b&gt;").doesNotContain("<b>X</b>").contains("untrusted.example.net").doesNotContain("class=\"warning\"");
+    assertThat(page.body()).contains("Agent &lt;b&gt;X&lt;/b&gt;").doesNotContain("<b>X</b>").contains("untrusted.example.net")
+        .doesNotContain("program on this computer").doesNotContain("be able to use");
+    // The code goes to the app, on another host than the client id's, which the user is told
+    assertThat(page.body()).contains("sent on to <strong>app.example.com</strong>, not to <strong>untrusted.example.net</strong>");
 
     Landing landing = answer(cookies, page.body(), "allow");
 
@@ -385,6 +389,42 @@ public class MetadataDocumentsTest {
 
     assertThat(page.statusCode()).as(page.body()).isEqualTo(200);
     assertThat(page.body()).contains("<strong>untrusted.example.net:8443</strong>");
+  }
+
+  /// A client redirecting to its own host isn't warned of, as the host shown is where the code goes
+  @Test
+  public void whenTheClientRedirectsToItsOwnHostThenThePageDoesNotWarnOfIt() throws Exception {
+    String clientId = "https://untrusted.example.net/own-host";
+    documents.serve(clientId, document(clientId, "Own host", List.of("https://untrusted.example.net/callback"), Map.of()), null);
+
+    HttpResponse<String> page = send(HttpRequest.newBuilder(authorizeUri(clientId, "https://untrusted.example.net/callback")).GET().build());
+
+    assertThat(page.statusCode()).as(page.body()).isEqualTo(200);
+    assertThat(page.body()).doesNotContain("class=\"warning\"");
+  }
+
+  /// The user is told which resource the client gets access to as the user, as one click gives a client of any host the
+  /// user's access tokens for it
+  @Test
+  public void whenTheClientAsksForAResourceThenThePageNamesIt() throws Exception {
+    String token = json(send(HttpRequest.newBuilder(URI.create(issuer + "/token"))
+        .header("Authorization", "Basic " + Base64.getEncoder().encodeToString((adminId + ":" + adminSecret).getBytes(UTF_8)))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .POST(BodyPublishers.ofString("grant_type=client_credentials"))
+        .build())).get("access_token").asString();
+    HttpResponse<String> registered = send(HttpRequest.newBuilder(URI.create(issuer + "/clients"))
+        .header("Authorization", "Bearer " + token)
+        .header("Content-Type", "application/json")
+        .POST(BodyPublishers.ofString("{\"client_id\": \"hr-api\", \"resource\": \"https://hr-api.example.com\"}"))
+        .build());
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    String clientId = "https://untrusted.example.net/hr";
+    documents.serve(clientId, document(clientId, "HR", List.of(appRedirectUri.toString()), Map.of()), null);
+
+    HttpResponse<String> page = send(HttpRequest.newBuilder(URI.create(authorizeUri(clientId, appRedirectUri.toString()) + "&resource=" + URLEncoder.encode("https://hr-api.example.com", UTF_8))).GET().build());
+
+    assertThat(page.statusCode()).as(page.body()).isEqualTo(200);
+    assertThat(page.body()).contains("be able to use <strong>https://hr-api.example.com</strong> as you");
   }
 
   /// A client redirecting to the user's own machine, which any program there may be, is warned of on the page, and the
