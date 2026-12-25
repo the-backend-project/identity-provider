@@ -391,6 +391,21 @@ public class MetadataDocumentsTest {
     assertThat(page.body()).contains("<strong>untrusted.example.net:8443</strong>");
   }
 
+  /// A redirect URI without a host, or which isn't a URI, is one the client hasn't registered, which is answered with an
+  /// error page, also for a client whose host isn't trusted, before anything is made of it for the consent page
+  @Test
+  public void whenTheRedirectUriHasNoHostThenItIsAnErrorPage() throws Exception {
+    String clientId = "https://untrusted.example.net/no-host";
+    documents.serve(clientId, document(clientId, "No host", List.of(appRedirectUri.toString()), Map.of()), null);
+
+    for (String redirectUri : List.of("myapp:/cb", "https://my_host.example.com/cb", "https://app.example.com/a b")) {
+      HttpResponse<String> response = send(HttpRequest.newBuilder(authorizeUri(clientId, redirectUri)).GET().build());
+      assertThat(response.statusCode()).as(redirectUri).isEqualTo(400);
+      assertThat(response.headers().firstValue("Location")).as(redirectUri).isEmpty();
+      assertThat(response.body()).as(redirectUri).contains("not registered");
+    }
+  }
+
   /// A client redirecting to its own host isn't warned of, as the host shown is where the code goes
   @Test
   public void whenTheClientRedirectsToItsOwnHostThenThePageDoesNotWarnOfIt() throws Exception {

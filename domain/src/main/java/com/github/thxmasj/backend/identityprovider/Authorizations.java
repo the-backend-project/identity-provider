@@ -126,8 +126,11 @@ public interface Authorizations {
   ///                     identity provider's own
   record ConsentPrompt(String clientName, String host, boolean loopback, String redirectHost, String resource) {
 
-    ConsentPrompt withResource(String resource) {
-      return new ConsentPrompt(clientName, host, loopback, redirectHost, resource);
+    /// The prompt with what is known once the request is checked: the host of its redirect URI, which is registered, if
+    /// it isn't that of the client id nor the loopback, and its resource
+    ConsentPrompt checked(String redirectUri, String resource) {
+      String redirectHost = hostOf(redirectUri);
+      return new ConsentPrompt(clientName, host, loopback, loopback || redirectHost.equalsIgnoreCase(host) ? null : redirectHost, resource);
     }
 
   }
@@ -639,8 +642,9 @@ public interface Authorizations {
     return onEvent(ConsentRequested).to(States.AwaitingConsent)
         .assemble(c -> {
           String token = Secrets.generate();
-          // The resource as it is checked, or the client's default, which the user is told the client gets access to
-          ConsentPrompt prompt = c.input().consent().withResource(c.input().request().resource());
+          // The redirect URI as it is checked, registered for the client, and the resource as it is checked, or the
+          // client's default, which the user is told the client gets access to
+          ConsentPrompt prompt = c.input().consent().checked(c.input().request().redirectUri(), c.input().request().resource());
           return tuple(new Consent(started(c.input().request()), prompt, Secrets.hash(token)), c.log().entityId(), token);
         })
         .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, consent(d.t2(), d.t1().prompt(), d.t3()))).on(Request).identifiedBy(entityIdFromSession())
@@ -651,15 +655,13 @@ public interface Authorizations {
   private static ConsentPrompt consentPrompt(DocumentClient client) {
     if (!ConsentRequired.equals(client.request().trust()))
       return null;
-    String host = hostOf(client.request().clientId());
-    boolean loopback = Clients.isLoopbackRedirectUri(client.request().redirectUri());
-    String redirectHost = hostOf(client.request().redirectUri());
     return new ConsentPrompt(
         client.registration().clientName(),
-        host,
-        loopback,
-        loopback || redirectHost.equalsIgnoreCase(host) ? null : redirectHost,
-        // The resource, if any, is checked and given the default of the client before the user is asked
+        hostOf(client.request().clientId()),
+        Clients.isLoopbackRedirectUri(client.request().redirectUri()),
+        // The redirect URI and the resource are checked, and the resource given the default of the client, before the
+        // user is asked, which adds them, see ConsentPrompt#checked: the redirect URI may be anything until then
+        null,
         null
     );
   }
