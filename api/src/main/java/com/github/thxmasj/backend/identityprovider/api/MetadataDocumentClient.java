@@ -5,18 +5,22 @@ import com.github.thxmasj.backend.http.HttpRequest;
 import com.github.thxmasj.backend.http.HttpResponse;
 import com.github.thxmasj.backend.http.outbox.HttpClient;
 import com.github.thxmasj.backend.identityprovider.MetadataDocuments;
-import java.io.IOException;
-import java.io.InputStream;
+import java.io.ByteArrayOutputStream;
 import java.net.ConnectException;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
-import java.net.http.HttpResponse.BodyHandlers;
+import java.net.http.HttpResponse.BodySubscriber;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Flow;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
@@ -24,7 +28,8 @@ import reactor.core.scheduler.Schedulers;
 /// call, so it is kept from calling anything but a public web server, draft-ietf-oauth-client-id-metadata-document
 /// section 8.6 (SSRF): it fetches `https` URLs only, refuses a host with an address which isn't public, e.g. of the
 /// loopback, a private network, a link-local network such as that of cloud metadata services, or a multicast group,
-/// follows no redirects, waits 5 seconds at most, and reads at most [MetadataDocuments#MaxDocumentBytes] bytes.
+/// follows no redirects, waits 5 seconds at most for the whole response, its body included, and reads at most
+/// [MetadataDocuments#MaxDocumentBytes] bytes.
 ///
 /// The host is resolved to check its addresses before the request is sent, and again by the request, so a name server
 /// answering with a public address first and a private one next could still have it call its own network (see Gaps in
@@ -51,11 +56,19 @@ final class MetadataDocumentClient implements HttpClient {
 
   @Override
   public Mono<HttpResponse<byte[]>> exchange(HttpRequest<byte[]> message, Duration maxWait) {
-    // The host is resolved and the body read blocking, off the threads of the event loop
-    return Mono.fromCallable(() -> send(message)).subscribeOn(Schedulers.boundedElastic());
+    URI uri = message.uri();
+    Duration wait = maxWait != null && maxWait.compareTo(timeout) < 0 ? maxWait : timeout;
+    // The host is resolved blocking, off the threads of the event loop. The response is read without blocking, and the
+    // deadline is of the whole response, so that a server sending its body slowly can't hold the request: the request
+    // is cancelled when it passes.
+    return Mono.fromCallable(() -> request(message)).subscribeOn(Schedulers.boundedElastic())
+        .flatMap(request -> Mono.fromFuture(() -> client.sendAsync(request, info -> new LimitedBody(uri, info.headers().firstValueAsLong("Content-Length").orElse(-1)))))
+        .timeout(wait, Mono.error(() -> refused(uri, "it didn't arrive within " + wait.toMillis() + " ms")))
+        .map(MetadataDocumentClient::response);
   }
 
-  private HttpResponse<byte[]> send(HttpRequest<byte[]> message) throws IOException, InterruptedException {
+  /// The request of a document whose URL is `https`, and whose host has public addresses only
+  private java.net.http.HttpRequest request(HttpRequest<byte[]> message) throws ConnectException {
     URI uri = message.uri();
     boolean http = loopback && "http".equals(uri.getScheme());
     if (!"https".equals(uri.getScheme()) && !http)
@@ -71,22 +84,79 @@ final class MetadataDocumentClient implements HttpClient {
         throw refused(uri, "its host has an address which isn't public, " + address.getHostAddress());
     var request = java.net.http.HttpRequest.newBuilder(uri).timeout(timeout).GET();
     message.headers().forEach(request::header);
-    java.net.http.HttpResponse<InputStream> response = client.send(request.build(), BodyHandlers.ofInputStream());
-    byte[] body;
-    try (InputStream in = response.body()) {
-      if (response.headers().firstValueAsLong("Content-Length").orElse(0) > MetadataDocuments.MaxDocumentBytes)
-        throw refused(uri, "it is larger than " + MetadataDocuments.MaxDocumentBytes + " bytes");
-      body = in.readNBytes(MetadataDocuments.MaxDocumentBytes + 1);
-    }
-    if (body.length > MetadataDocuments.MaxDocumentBytes)
-      throw refused(uri, "it is larger than " + MetadataDocuments.MaxDocumentBytes + " bytes");
+    return request.build();
+  }
+
+  private static HttpResponse<byte[]> response(java.net.http.HttpResponse<byte[]> response) {
     var headers = new ArrayList<Map.Entry<String, String>>();
     response.headers().map().forEach((name, values) -> {
       // HTTP/2 pseudo-headers, e.g. :status, are not headers
       if (!name.startsWith(":"))
         values.forEach(value -> headers.add(Map.entry(name, value)));
     });
-    return new HttpResponse<>(response.statusCode(), "", Headers.ofResponseEntries(headers), body);
+    return new HttpResponse<>(response.statusCode(), "", Headers.ofResponseEntries(headers), response.body());
+  }
+
+  /// The body of a document, which is refused, and its response cancelled, as soon as it is larger than
+  /// [MetadataDocuments#MaxDocumentBytes], by its `Content-Length` or by the bytes received
+  private static final class LimitedBody implements BodySubscriber<byte[]> {
+
+    private final URI uri;
+    private final long contentLength;
+    private final CompletableFuture<byte[]> body = new CompletableFuture<>();
+    private final ByteArrayOutputStream received = new ByteArrayOutputStream();
+    private Flow.Subscription subscription;
+
+    /// @param contentLength the `Content-Length` of the response, or -1 if it has none
+    LimitedBody(URI uri, long contentLength) {
+      this.uri = uri;
+      this.contentLength = contentLength;
+    }
+
+    @Override
+    public void onSubscribe(Flow.Subscription subscription) {
+      this.subscription = subscription;
+      if (contentLength > MetadataDocuments.MaxDocumentBytes)
+        tooLarge();
+      else
+        subscription.request(Long.MAX_VALUE);
+    }
+
+    @Override
+    public void onNext(List<ByteBuffer> buffers) {
+      if (body.isDone())
+        return;
+      for (ByteBuffer buffer : buffers) {
+        if (received.size() + buffer.remaining() > MetadataDocuments.MaxDocumentBytes) {
+          tooLarge();
+          return;
+        }
+        byte[] bytes = new byte[buffer.remaining()];
+        buffer.get(bytes);
+        received.writeBytes(bytes);
+      }
+    }
+
+    @Override
+    public void onError(Throwable throwable) {
+      body.completeExceptionally(throwable);
+    }
+
+    @Override
+    public void onComplete() {
+      body.complete(received.toByteArray());
+    }
+
+    @Override
+    public CompletionStage<byte[]> getBody() {
+      return body;
+    }
+
+    private void tooLarge() {
+      subscription.cancel();
+      body.completeExceptionally(refused(uri, "it is larger than " + MetadataDocuments.MaxDocumentBytes + " bytes"));
+    }
+
   }
 
   /// The refusal to fetch a document, which isn't sent, with the reason, which is logged, as the event of a document
@@ -97,8 +167,10 @@ final class MetadataDocumentClient implements HttpClient {
   }
 
   /// Whether the address is one of the public internet: not the unspecified address, the loopback, a link-local,
-  /// private, shared (carrier-grade NAT), unique local, multicast, benchmarking, documentation or reserved address, nor
-  /// one of these embedded in an IPv6 address, as of IPv4-mapped, NAT64 or 6to4 addresses
+  /// private, shared (carrier-grade NAT), multicast, benchmarking, documentation or reserved IPv4 address, nor one of
+  /// these embedded in an IPv4-mapped, well-known NAT64 or 6to4 address. Of the other IPv6 addresses only global unicast
+  /// addresses (2000::/3) are, without the blocks of the IETF's protocols (2001::/23), e.g. Teredo, which embeds an IPv4
+  /// address, and the documentation blocks, so that e.g. a local-use NAT64 prefix (64:ff9b:1::/48) isn't.
   static boolean isPublic(InetAddress address) {
     if (address.isAnyLocalAddress() || address.isLoopbackAddress() || address.isLinkLocalAddress()
         || address.isSiteLocalAddress() || address.isMulticastAddress())
@@ -110,12 +182,7 @@ final class MetadataDocumentClient implements HttpClient {
       return false;
     int first = bytes[0] & 0xff;
     int second = bytes[1] & 0xff;
-    // fc00::/7, unique local addresses
-    if ((first & 0xfe) == 0xfc)
-      return false;
-    // 2001:db8::/32, documentation
-    if (first == 0x20 && second == 0x01 && (bytes[2] & 0xff) == 0x0d && (bytes[3] & 0xff) == 0xb8)
-      return false;
+    int third = bytes[2] & 0xff;
     // ::/96 and ::ffff:0:0/96, IPv4-compatible and IPv4-mapped, and 64:ff9b::/96, NAT64, with the IPv4 address last
     if (isZero(bytes, 0, 10) && (isZero(bytes, 10, 12) || (bytes[10] & 0xff) == 0xff && (bytes[11] & 0xff) == 0xff)
         || first == 0x00 && second == 0x64 && (bytes[2] & 0xff) == 0xff && (bytes[3] & 0xff) == 0x9b && isZero(bytes, 4, 12))
@@ -123,7 +190,15 @@ final class MetadataDocumentClient implements HttpClient {
     // 2002::/16, 6to4, with the IPv4 address next
     if (first == 0x20 && second == 0x02)
       return isPublicIpv4(new byte[] {bytes[2], bytes[3], bytes[4], bytes[5]});
-    return true;
+    // 2000::/3, global unicast, the only other public addresses
+    if ((first & 0xe0) != 0x20)
+      return false;
+    // 2001::/23, the IETF's protocols, e.g. Teredo (2001::/32) and benchmarking, and 2001:db8::/32, documentation
+    if (first == 0x20 && second == 0x01 && (third & 0xfe) == 0x00
+        || first == 0x20 && second == 0x01 && third == 0x0d && (bytes[3] & 0xff) == 0xb8)
+      return false;
+    // 3fff::/20, documentation, RFC 9637
+    return !(first == 0x3f && second == 0xff && (third & 0xf0) == 0x00);
   }
 
   private static boolean isPublicIpv4(byte[] bytes) {

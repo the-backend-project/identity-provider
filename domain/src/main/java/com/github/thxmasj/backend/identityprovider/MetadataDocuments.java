@@ -389,6 +389,12 @@ public final class MetadataDocuments {
   /// @param clientId  the client id, the URL the document was fetched from
   /// @param body      the document
   /// @param expiresAt when the document is to be fetched again, in seconds since the epoch
+  /// Whether the character is a control character, or a format character, e.g. a bidirectional override such as U+202E,
+  /// which could make the consent page read otherwise than it says
+  private static boolean isControl(int codePoint) {
+    return Character.isISOControl(codePoint) || Character.getType(codePoint) == Character.FORMAT;
+  }
+
   static Validated<Registration> registration(String clientId, String body, long expiresAt) {
     if (body == null || body.isEmpty())
       return Validated.invalid("The document is empty");
@@ -406,8 +412,8 @@ public final class MetadataDocuments {
     if (id == null || !id.isString() || !id.asString().equals(clientId))
       return Validated.invalid("client_id must be the URL of the document, " + clientId);
     JsonNode name = optional(document, "client_name");
-    if (name != null && (!name.isString() || name.asString().isBlank() || name.asString().length() > MaxClientNameLength || name.asString().codePoints().anyMatch(Character::isISOControl)))
-      return Validated.invalid("client_name must be a string of 1 to " + MaxClientNameLength + " characters, not blank and without control characters");
+    if (name != null && (!name.isString() || name.asString().isBlank() || name.asString().length() > MaxClientNameLength || name.asString().codePoints().anyMatch(MetadataDocuments::isControl)))
+      return Validated.invalid("client_name must be a string of 1 to " + MaxClientNameLength + " characters, not blank and without control or format characters");
     List<String> redirectUris = strings(optional(document, "redirect_uris"));
     if (redirectUris == null || redirectUris.isEmpty())
       return Validated.invalid("redirect_uris must be an array of one or more strings");

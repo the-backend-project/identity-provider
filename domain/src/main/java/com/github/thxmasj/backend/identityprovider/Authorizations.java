@@ -11,6 +11,7 @@ import static com.github.thxmasj.backend.core.Tuples.tuple;
 import static com.github.thxmasj.backend.http.inbox.HttpInbox.Request;
 import static com.github.thxmasj.backend.identityprovider.Clients.Client;
 import static com.github.thxmasj.backend.identityprovider.Clients.ClientIdClaimed;
+import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.github.thxmasj.backend.core.DataType;
 import com.github.thxmasj.backend.core.EntityType;
@@ -22,11 +23,13 @@ import com.github.thxmasj.backend.core.State;
 import com.github.thxmasj.backend.core.StateMachine.ProcessResult;
 import com.github.thxmasj.backend.core.TransitionModel;
 import com.github.thxmasj.backend.core.Tuples.Tuple2;
+import com.github.thxmasj.backend.http.inbox.Secrets;
 import com.github.thxmasj.backend.identityprovider.Clients.Registration;
 import com.github.thxmasj.backend.identityprovider.Replies.Redirect;
 import com.github.thxmasj.backend.identityprovider.Replies.Reply;
 import com.nimbusds.jwt.JWTClaimsSet;
 import java.net.URI;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -134,8 +137,10 @@ public interface Authorizations {
 
   /// An authorization request waiting for the user to allow its client
   ///
-  /// @param started the request as it is started once the user allows the client
-  record Consent(Started started, ConsentPrompt prompt) {}
+  /// @param started   the request as it is started once the user allows the client
+  /// @param tokenHash the hash of the token of the consent page, which the answer must have, so that only the page shown
+  ///                  can answer, of which only the hash is stored
+  record Consent(Started started, ConsentPrompt prompt, String tokenHash) {}
 
   /// An authorization request with a valid client and redirect URI, for which the user is to sign in
   ///
@@ -254,20 +259,34 @@ public interface Authorizations {
       DataType.none()
   );
   /// The user is asked to allow a client of a Client ID Metadata Document whose host isn't trusted
-  EventType<Consent, Consent> ConsentRequested = EventType.of(
+  EventType<Checking, Consent> ConsentRequested = EventType.of(
       "Consent requested",
       UUID.fromString("9a3c7e1d-4f28-4b65-a8d0-6e2b5c9f1a47"),
+      DataType.unknown(),
       DataType.json(Consent.class)
   );
-  /// The user allowed the client, which starts the request. Never stored, as the request started is.
-  EventType<Void, Void> ConsentGiven = EventType.of(
+  /// The user allowed the client, with the hash of the token of the answer, which starts the request if it is that of
+  /// the page shown. Never stored, as the outcome is.
+  EventType<String, Void> ConsentGiven = EventType.of(
       "Consent given",
-      UUID.fromString("4f8b2d6a-1c95-4e37-9a0f-7d3e5b8c2a61")
+      UUID.fromString("4f8b2d6a-1c95-4e37-9a0f-7d3e5b8c2a61"),
+      DataType.string(),
+      DataType.none()
   );
-  /// The user didn't allow the client, which is told so. Never stored, as the error returned is.
-  EventType<Void, Void> ConsentDenied = EventType.of(
+  /// The user didn't allow the client, with the hash of the token of the answer, which tells the client so if it is
+  /// that of the page shown. Never stored, as the outcome is.
+  EventType<String, Void> ConsentDenied = EventType.of(
       "Consent denied",
-      UUID.fromString("c6e1a9f4-2b87-4d03-b5e8-3f7a1d9c6b25")
+      UUID.fromString("c6e1a9f4-2b87-4d03-b5e8-3f7a1d9c6b25"),
+      DataType.string(),
+      DataType.none()
+  );
+  /// An answer to the consent page with another token than that of the page shown, e.g. made up by someone who knows
+  /// the authorization, which is refused, and leaves the authorization waiting for the user's answer
+  EventType<Refusal, Refusal> ConsentAnswerRefused = EventType.of(
+      "Consent answer refused",
+      UUID.fromString("7b3e9f1a-5d42-4c86-a0e7-2c8f6b1d4e93"),
+      DataType.json(Refusal.class)
   );
   EventType<Refusal, Refusal> AuthorizationErrorReturned = EventType.of(
       "Authorization error returned",
@@ -381,11 +400,16 @@ public interface Authorizations {
         ),
         States.AwaitingConsent, List.of(
             onEvent(ConsentGiven).to(States.Authenticating)
-                .assemble((_, log) -> log.one(ConsentRequested).started())
-                .otherwise(authorizationStarted(), d -> d),
+                .assemble(c -> tuple(c.input(), c.log().one(ConsentRequested)))
+                .when(d -> !isOfPage(d.t1(), d.t2())).then(consentAnswerRefused(), d -> answerRefusal(d.t2()))
+                .otherwise(authorizationStarted(), d -> d.t2().started()),
             onEvent(ConsentDenied).to(States.Refused)
-                .assemble((_, log) -> log.one(ConsentRequested).started())
-                .otherwise(returnError(), d -> new Refusal(d.clientId(), "access_denied", "The user did not allow the client", d.redirectUri(), d.state()))
+                .assemble(c -> tuple(c.input(), c.log().one(ConsentRequested)))
+                .when(d -> !isOfPage(d.t1(), d.t2())).then(consentAnswerRefused(), d -> answerRefusal(d.t2()))
+                .otherwise(returnError(), d -> {
+                  Started started = d.t2().started();
+                  return new Refusal(started.clientId(), "access_denied", "The user did not allow the client", started.redirectUri(), started.state());
+                })
         ),
         States.Authenticating, List.of(
             onEvent(AuthorizationLookedUp).toSelf().assemble((_, log) -> log.one(AuthorizationStarted)).output(d -> d),
@@ -450,39 +474,71 @@ public interface Authorizations {
             refuse(),
             d -> new Refusal(d.request().clientId(), "invalid_request", "The redirect URI is not registered for the client", null, null)
         )
-        .when(d -> d.request().error() != null).then(
-            returnError(),
-            d -> refusal(d.request(), d.request().error(), d.request().errorDescription())
-        )
-        .when(d -> !d.registration().grantTypes().contains(Clients.AuthorizationCode)).then(
-            returnError(),
-            d -> refusal(d.request(), "unauthorized_client", "The client may not use the authorization code grant")
-        )
-        // A public client has no secret to prove that it is the client the code was issued to, so the code is bound to
-        // the client's request by PKCE, RFC 9700 section 2.1.1
-        .when(d -> d.registration().isPublic() && d.request().codeChallenge() == null).then(
-            returnError(),
-            d -> refusal(d.request(), "invalid_request", "A public client must send code_challenge, with code_challenge_method S256")
-        )
+        // The redirect URI of a client whose host isn't trusted is anyone's, who publishes a document, so it isn't
+        // redirected to before the user allows the client, lest the identity provider be an open redirector, RFC 9700
+        // section 4.11.2
+        .when(d -> d.consent() != null && requestError(d) != null).then(refuse(), d -> withoutRedirect(requestError(d)))
+        .when(d -> requestError(d) != null).then(returnError(), Authorizations::requestError)
         // A request which names no resource is for the default resource of the client, if it has one
         .when(d -> d.request().resource() == null && d.registration().defaultResource() != null).then(forDefaultResource(), d -> d.withResource(d.registration().defaultResource()))
         .when(d -> d.request().resource() != null).then(forResource(), d -> d)
         .otherwise(checked(), d -> d);
   }
 
+  /// The error of a request whose client and redirect URI are valid, which the client is told about, or null
+  private static Refusal requestError(Checking d) {
+    if (d.request().error() != null)
+      return refusal(d.request(), d.request().error(), d.request().errorDescription());
+    if (!d.registration().grantTypes().contains(Clients.AuthorizationCode))
+      return refusal(d.request(), "unauthorized_client", "The client may not use the authorization code grant");
+    // A public client has no secret to prove that it is the client the code was issued to, so the code is bound to the
+    // client's request by PKCE, RFC 9700 section 2.1.1
+    if (d.registration().isPublic() && d.request().codeChallenge() == null)
+      return refusal(d.request(), "invalid_request", "A public client must send code_challenge, with code_challenge_method S256");
+    return null;
+  }
+
+  /// The refusal, answered with an error page rather than told the client at its redirect URI
+  private static Refusal withoutRedirect(Refusal refusal) {
+    return new Refusal(refusal.clientId(), refusal.error(), refusal.description(), null, null);
+  }
+
+  /// Whether an answer to the consent page, by the hash of its token, is of the page shown
+  private static boolean isOfPage(String tokenHash, Consent consent) {
+    return MessageDigest.isEqual(consent.tokenHash().getBytes(UTF_8), tokenHash.getBytes(UTF_8));
+  }
+
+  private static Refusal answerRefusal(Consent consent) {
+    return new Refusal(consent.started().clientId(), "invalid_request", "The answer is not of the consent page shown", null, null);
+  }
+
+  /// An answer refused, which is answered with an error page, and is a warning, as it may be an attempt to answer for
+  /// the user
+  private static TransitionModel<Refusal, Refusal> consentAnswerRefused() {
+    return onEvent(ConsentAnswerRefused).toSelf().severity(Severity.Warning)
+        .assembleInput()
+        .trigger(Replies.ReplyCreated).with(d -> Reply.error(400, d.error(), d.description())).on(Request).identifiedBy(entityIdFromSession())
+        .output(Tuple2::t1);
+  }
+
   /// Starts a valid request, or asks the user to allow its client first, if its host isn't trusted
   private static TransitionModel<Checking, Void> checked() {
     return onEvent(AuthorizationChecked).to(States.Authenticating)
         .assembleInput()
-        .when(d -> d.consent() != null).then(consentRequested(), d -> new Consent(started(d.request()), d.consent()))
+        .when(d -> d.consent() != null).then(consentRequested(), d -> d)
         .otherwise(authorizationStarted(), d -> started(d.request()));
   }
 
-  /// The user is shown the consent page by the response creator, which sends the user's answer to the authorization
-  private static TransitionModel<Consent, Consent> consentRequested() {
+  /// The user is shown the consent page by the response creator, which sends the user's answer to the authorization.
+  /// The token of the page is generated here, and only its hash is stored: the token is in the reply, which is not
+  /// stored, and the page, which the event log masks.
+  private static TransitionModel<Checking, Consent> consentRequested() {
     return onEvent(ConsentRequested).to(States.AwaitingConsent)
-        .assemble(c -> tuple(c.input(), c.log().entityId()))
-        .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, consent(d.t2(), d.t1().prompt()))).on(Request).identifiedBy(entityIdFromSession())
+        .assemble(c -> {
+          String token = Secrets.generate();
+          return tuple(new Consent(started(c.input().request()), c.input().consent(), Secrets.hash(token)), c.log().entityId(), token);
+        })
+        .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, consent(d.t2(), d.t1().prompt(), d.t3()))).on(Request).identifiedBy(entityIdFromSession())
         .output(d -> d.t1().t1());
   }
 
@@ -498,7 +554,7 @@ public interface Authorizations {
   }
 
   /// The reply to a request waiting for the user's consent, which the response creator makes the consent page of
-  private static Map<String, Object> consent(UUID authorization, ConsentPrompt prompt) {
+  private static Map<String, Object> consent(UUID authorization, ConsentPrompt prompt, String token) {
     var consent = new LinkedHashMap<String, Object>();
     if (prompt.clientName() != null)
       consent.put("client_name", prompt.clientName());
@@ -507,6 +563,7 @@ public interface Authorizations {
     var reply = new LinkedHashMap<String, Object>();
     reply.put("authorization", authorization.toString());
     reply.put("consent", consent);
+    reply.put("token", token);
     return reply;
   }
 
@@ -524,7 +581,11 @@ public interface Authorizations {
         .assembleInput()
         .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(Clients.ResourceClaimed, d.request().resource()))
         // isRejected() marks a rejected read of an unknown resource as handled
-        .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
+        .when(d -> isUnknown(d.t2()) && d.t1().consent() != null).then(
+            refuse(),
+            d -> withoutRedirect(refusal(d.t1().request(), "invalid_target", "The resource is unknown"))
+        )
+        .when(d -> isUnknown(d.t2())).then(
             returnError(),
             d -> refusal(d.t1().request(), "invalid_target", "The resource is unknown")
         )
@@ -537,7 +598,11 @@ public interface Authorizations {
         .assembleInput()
         .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(Clients.ResourceClaimed, d.request().resource()))
         // isRejected() marks a rejected read of an unknown resource as handled
-        .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
+        .when(d -> isUnknown(d.t2()) && d.t1().consent() != null).then(
+            refuse(),
+            d -> withoutRedirect(refusal(d.t1().request(), "invalid_target", "The default resource of the client is unknown"))
+        )
+        .when(d -> isUnknown(d.t2())).then(
             returnError(),
             d -> refusal(d.t1().request(), "invalid_target", "The default resource of the client is unknown")
         )
@@ -567,6 +632,11 @@ public interface Authorizations {
 
   private static Refusal refusal(Request request, String error, String description) {
     return new Refusal(request.clientId(), error, description, request.redirectUri(), request.state());
+  }
+
+  /// Whether the client looked up is unknown. isRejected() marks a rejected read as handled.
+  private static boolean isUnknown(ProcessResult<Registration> result) {
+    return result.isRejected() || !result.isAccepted();
   }
 
   private static Registration registration(ProcessResult<Registration> result) {

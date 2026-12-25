@@ -17,6 +17,7 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.Executors;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -49,6 +50,22 @@ public class MetadataDocumentClientTest {
       exchange.getResponseBody().write(body);
       exchange.close();
     });
+    server.createContext("/slow", exchange -> {
+      // The headers at once, and the body one byte at a time, too slowly to ever end within the deadline
+      exchange.sendResponseHeaders(200, 0);
+      try (var body = exchange.getResponseBody()) {
+        for (int i = 0; i < 20; i++) {
+          body.write('x');
+          body.flush();
+          Thread.sleep(500);
+        }
+      } catch (IOException | InterruptedException e) {
+        // The client gave up, as it should
+      }
+      exchange.close();
+    });
+    // A slow response doesn't hold up the others
+    server.setExecutor(Executors.newCachedThreadPool());
     server.start();
     base = "http://127.0.0.1:" + server.getAddress().getPort();
   }
@@ -86,13 +103,28 @@ public class MetadataDocumentClientTest {
     assertThatThrownBy(() -> fetch(new MetadataDocumentClient(true), base + "/large")).hasMessageContaining("larger than");
   }
 
+  /// The deadline is of the whole response, so a server that sends its headers at once and its body slowly can't hold
+  /// the request, and a shorter wait of the caller is kept
+  @Test
+  public void whenTheBodyIsSentSlowlyThenTheRequestIsCancelledAtTheDeadline() {
+    long start = System.nanoTime();
+
+    assertThatThrownBy(() -> new MetadataDocumentClient(true).exchange(new HttpRequest<>(HttpRequest.Method.GET, URI.create(base + "/slow"), Headers.of(), null), Duration.ofSeconds(1)).block())
+        .hasMessageContaining("didn't arrive within 1000 ms");
+
+    assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(4));
+  }
+
   @Test
   public void whenTheAddressIsOfAPrivateOrReservedNetworkThenItIsNotPublic() throws Exception {
     for (String address : List.of(
         "0.0.0.0", "10.1.2.3", "100.64.0.1", "127.0.0.1", "169.254.169.254", "172.16.0.1", "192.168.1.1", "192.0.2.1",
         "198.18.0.1", "203.0.113.5", "224.0.0.1", "255.255.255.255",
         "::", "::1", "fe80::1", "fc00::1", "fd12:3456::1", "2001:db8::1", "ff02::1", "::ffff:10.0.0.1", "64:ff9b::a9fe:a9fe",
-        "2002:0a00:0001::1"
+        "2002:0a00:0001::1",
+        // A local-use NAT64 prefix, Teredo, benchmarking, documentation, and others outside global unicast
+        "64:ff9b:1::a9fe:a9fe", "2001::a9fe:a9fe", "2001:0:4136:e378:8000:63bf:3fff:fdd2", "2001:2::1", "3fff::1",
+        "100::1", "5f00::1", "4000::1"
     ))
       assertThat(MetadataDocumentClient.isPublic(InetAddress.getByName(address))).as(address).isFalse();
     for (String address : List.of("93.184.215.14", "8.8.8.8", "2606:4700::6810:84e5", "::ffff:8.8.8.8", "64:ff9b::808:808"))

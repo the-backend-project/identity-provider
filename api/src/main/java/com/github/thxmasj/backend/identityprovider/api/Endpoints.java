@@ -608,7 +608,7 @@ final class Endpoints {
         String authorization = started.get("authorization").asString();
         // A client of a metadata document whose host isn't trusted, which the user is asked to allow first
         if (started.has("consent"))
-          yield consentPage(authorization, started.get("consent"));
+          yield consentPage(authorization, started.get("consent"), started.get("token").asString());
         Upstream upstream = upstream(started.has("upstream") ? started.get("upstream").asString() : null);
         String secret = Secrets.generate();
         // The upstream provider is discovered by the constructor, before any request, and its discovery is kept, so the
@@ -630,13 +630,14 @@ final class Endpoints {
 
   /// The answer of the user on the consent page, to the authorization waiting for it
   ///
-  /// @param allowed whether the user allowed the client
-  record ConsentAnswer(UUID authorization, boolean allowed) {}
+  /// @param allowed   whether the user allowed the client
+  /// @param tokenHash the hash of the token of the answer, which the authorization compares with that of the page shown
+  record ConsentAnswer(UUID authorization, boolean allowed, String tokenHash) {}
 
   /// The answer of the user on the consent page, which [#consentRefusal(HttpRequest)] has found valid
   Validated<ConsentAnswer> consentAnswer(HttpRequest<byte[]> request) {
     Map<String, String> form = Form.parse(request.body());
-    return valid(new ConsentAnswer(UUID.fromString(form.get("authorization")), "allow".equals(form.get("decision"))));
+    return valid(new ConsentAnswer(UUID.fromString(form.get("authorization")), "allow".equals(form.get("decision")), Secrets.hash(form.get("token"))));
   }
 
   /// The redirect of the user to the upstream provider, or to the client with `access_denied`, or the error page, and
@@ -654,7 +655,8 @@ final class Endpoints {
   /// The refusal of an answer on the consent page which isn't one, or isn't sent from the browser the page was shown in,
   /// or null. The page has a token which is also in a cookie sent to the path of the answer only, and only from the
   /// identity provider's own pages (`SameSite=Strict`), so that another site can't answer for the user, nor a link skip
-  /// the page.
+  /// the page. The authorization checks that the token is that of the page shown, of which it has the hash, so that no
+  /// one can make up a token and a cookie to match.
   private static HttpResponse<byte[]> consentRefusal(HttpRequest<byte[]> request) {
     if (!Masking.isForm(request))
       return errorPage("The answer is invalid");
@@ -696,12 +698,11 @@ final class Endpoints {
   /// of a redirect to the user's own machine, which any program there may be. Its answer is sent with a token, which is
   /// also in a cookie, so that it is answered in this browser only. It may not be framed by other sites, so that a user
   /// can't be tricked into allowing the client.
-  private HttpResponse<byte[]> consentPage(String authorization, JsonNode consent) {
-    String token = Secrets.generate();
+  private HttpResponse<byte[]> consentPage(String authorization, JsonNode consent, String token) {
     String host = consent.get("host").asString();
     String name = consent.has("client_name") ? consent.get("client_name").asString() : null;
     String client = name != null ?
-        "<strong>%s</strong>, an application at <strong>%s</strong>,".formatted(html(name), html(host)) :
+        "<strong><bdi>%s</bdi></strong>, an application at <strong>%s</strong>,".formatted(html(name), html(host)) :
         "An application at <strong>%s</strong>".formatted(html(host));
     String loopback = consent.get("loopback").asBoolean() ?
         "<p class=\"warning\">You will be sent back to a program on this computer, which may be any program on it. Continue only if you started signing in from a program you trust.</p>\n" :

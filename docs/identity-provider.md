@@ -214,9 +214,12 @@ trusts clients by their host, as other providers do, by a list of hosts, an allo
   draft recommends, and the `client_name` of the document, if it has one, as the name the client gives itself, and
   warns of a redirect URI on the user's own machine, a loopback URI, which may be any program there. If the user
   allows the client, the sign-in goes on with the upstream provider, and if not, the client is told `access_denied` at
-  its redirect URI. The answer is only taken from the browser the page was shown in (see [Credentials](#credentials)),
-  and the page may not be framed by other sites. The user is asked at every sign-in, as the identity provider keeps no
-  session.
+  its redirect URI. The answer is only taken from the page shown, in the browser it was shown in (see
+  [Credentials](#credentials)), and the page may not be framed by other sites. The user is asked at every sign-in, as
+  the identity provider keeps no session. As the redirect URI of such a client is anyone's who publishes a document,
+  an invalid request, e.g. without PKCE, with another `response_type` or with `prompt=none`, is answered with an error
+  page rather than told the client at its redirect URI before the user allows the client, so that the identity
+  provider isn't an open redirector (RFC 9700 section 4.11.2).
 
 The metadata advertises `client_id_metadata_document_supported` when they are on. The identity provider fetches the
 document at the authorization request, if it hasn't been fetched, or the one fetched has expired, by an at-most-once
@@ -225,12 +228,14 @@ outbox request, so a request is never sent twice, also if the transition is calc
 - The URL must be `https`, with a path, and without userinfo, query, fragment or dot segments, and of at most 1000
   characters.
 - The host must resolve to public addresses only, not to loopback, private, link-local or other reserved addresses,
-  so that the identity provider can't be made to call the services next to it. Redirects aren't followed, the
-  response must come within 5 seconds, and a document of more than 5 KB is refused.
+  nor IPv6 addresses outside global unicast (2000::/3) or embedding such an IPv4 address, so that the identity
+  provider can't be made to call the services next to it. Redirects aren't followed, the whole response, its body
+  included, must come within 5 seconds, and a document of more than 5 KB is refused as soon as it is seen to be.
 - The document must be a JSON object, with `client_id` the URL itself, and `redirect_uris`, which follow the rules of
   the redirect URIs of a public client (see [Clients](#clients)). `grant_types` defaults to `["authorization_code"]`,
   and may have `refresh_token` too. `response_types`, if present, must be `["code"]`. `client_name` is at most 200
-  characters, without control characters. `token_endpoint_auth_method` is `none`, the default, or `private_key_jwt`
+  characters, without control or format characters, e.g. bidirectional overrides, which could make the consent page
+  read otherwise than it says. `token_endpoint_auth_method` is `none`, the default, or `private_key_jwt`
   with the keys in `jwks`, for a client which keeps a key; `jwks_uri`, `client_secret` and `client_secret_*` methods
   are refused. `dpop_bound_access_tokens` is allowed. Other members are ignored.
 - The document is kept as long as its `Cache-Control` `max-age` or `Expires` header says, for at most an hour, and
@@ -251,7 +256,7 @@ whose document has never been fetched is refused with 401 `invalid_client`, as a
 | `Client` | A registered client, with its subject if it has one, the hash of its secret or its public keys, its scopes, its claims, its resource and token exchange targets if it has them, and the client id of the client which registered it, or, for a client of a [Client ID Metadata Document](#client-id-metadata-documents), its document as it was last fetched, with when it expires, a `Client document cached` for each fetch. Found by its client id, and as a target by its resource, which are id events of `ClientIds` and therefore unique. |
 | `Client registration` | A registration request: accepted, creating a client, or rejected because the client id or the resource is taken. |
 | `Token request` | A token request, of any grant: the tokens issued, or why they were refused. A token exchange records the claims of the subject token, never the token itself, and a code redemption or a refresh the user tokens, never the refresh token. Its entity id is the `jti` of the access token. The UserInfo endpoint reads the claims of the user from the token request of the access token. A token request of a client authenticating with a client assertion claims the client id and `jti` of the assertion as an id event of `CredentialIds`, so that the assertion can be used once, and one with a [DPoP proof](#dpop) the thumbprint of its key and its `jti`, so that the proof can be used once. |
-| `Authorization` | An authorization request of a web app: whether the user allowed a client of a [Client ID Metadata Document](#client-id-metadata-documents) whose host isn't trusted, the user who signed in and the code issued, or why it was refused or failed, and the code redeemed. With a refresh token, it is the family of the refresh tokens of the sign-in: the hash of each refresh token issued, the one which may be used, and whether they were revoked, by a refresh token used again or the code redeemed again. Found by the hash of its code, and by those of its refresh tokens, which are id events of `Codes`. |
+| `Authorization` | An authorization request of a web app: whether the user allowed a client of a [Client ID Metadata Document](#client-id-metadata-documents) whose host isn't trusted, with the hash of the token of the consent page, the user who signed in and the code issued, or why it was refused or failed, and the code redeemed. With a refresh token, it is the family of the refresh tokens of the sign-in: the hash of each refresh token issued, the one which may be used, and whether they were revoked, by a refresh token used again or the code redeemed again. Found by the hash of its code, and by those of its refresh tokens, which are id events of `Codes`. |
 | `Upstream sign-in` | The user returning from an upstream provider, which looks up the authorization, refusing a callback of another provider than it chose, redeems the code at the provider of the callback and passes the user on to the authorization: the redemption requested, with the provider and the nonce of the sign-in, and the user signed in or the failure passed on. The `Authorization` records the provider chosen too. |
 | `Metadata document fetch` | An authorization request of a client of a [Client ID Metadata Document](#client-id-metadata-documents): its document used as it was last fetched, or fetched, validated and cached on the `Client`, which it creates for the first document, before the request is passed on to a new `Authorization`, or why it was refused: a host which may not identify clients, an invalid document, or one which can't be fetched. |
 | `MetadataDocumentRequest` | The request fetching a Client ID Metadata Document, an at-most-once [outbox](https://the-backend-project.github.io/backend/outbox/) request. |
@@ -902,10 +907,13 @@ only in the session of a request, where its content parser, the transitions and 
   request stored and in the token request, its tokens in the response, and the client secret of the identity provider
   there and the secret of the cookie never reach an event.
 - The consent page of a client of a [Client ID Metadata Document](#client-id-metadata-documents) has a token generated by
-  the response creator of the authorization request, which is also in a cookie sent with the answer only, and only
-  from the identity provider's own pages (`SameSite=Strict`). The answer is refused with an error page unless its token
-  matches the cookie, so that another site can't answer for the user, and a link can't skip the page. The token never
-  reaches an event: it is masked in the answer stored, as the cookie is.
+  the authorization, which stores only its hash, in `Consent requested`, and passes the token on in the reply, which is
+  not stored. The token is also in a cookie sent with the answer only, and only from the identity provider's own pages
+  (`SameSite=Strict`). An answer whose token doesn't match the cookie is answered at once with an error page, so that
+  another site can't answer for the user, and a link can't skip the page, and one whose token isn't that of the page
+  shown, by its hash, e.g. made up with a cookie to match by someone who knows the authorization, is refused with
+  `Consent answer refused`, a warning, and leaves the authorization waiting for the user. The token is masked in the
+  response of the authorization request, whose body the event log masks, and in the answer stored, as the cookie is.
 - The authorizer of the UserInfo endpoint verifies the access token, and its DPoP proof if it has one, and its `jti` is the entity id of the token
   request with the claims of the user.
 

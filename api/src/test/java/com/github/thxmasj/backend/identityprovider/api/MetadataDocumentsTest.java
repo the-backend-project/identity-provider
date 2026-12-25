@@ -214,6 +214,49 @@ public class MetadataDocumentsTest {
     assertThat(response.body()).startsWith("Sign-in failed");
   }
 
+  /// The token must be that of the page shown, which the authorization has the hash of, so that someone who knows the
+  /// authorization can't answer for the user by making up a token and a cookie to match. The page can still be answered.
+  @Test
+  public void whenTheTokenIsMadeUpThenTheAnswerIsRefused() throws Exception {
+    String clientId = "https://untrusted.example.net/made-up";
+    documents.serve(clientId, document(clientId, "Made up", List.of(appRedirectUri.toString()), Map.of()), null);
+    upstream.signInAs(new UpstreamStub.User("made-up-user", "heidi@example.com", "Heidi"));
+    var cookies = new CookieJar();
+    HttpResponse<String> page = cookies.send(HttpRequest.newBuilder(authorizeUri(clientId, appRedirectUri.toString())).GET().build());
+    String authorization = hiddenFields(page.body()).get("authorization");
+
+    HttpResponse<String> response = send(HttpRequest.newBuilder(URI.create(issuer + Endpoints.consentPath))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Cookie", Endpoints.consentCookieName(authorization) + "=made-up")
+        .POST(BodyPublishers.ofString("authorization=" + authorization + "&token=made-up&decision=allow"))
+        .build());
+
+    assertThat(response.statusCode()).isEqualTo(400);
+    assertThat(response.headers().firstValue("Location")).isEmpty();
+    assertThat(response.body()).contains("not of the consent page");
+    code(answer(cookies, page.body(), "allow"));
+  }
+
+  /// The redirect URI of a client whose host isn't trusted is anyone's, who publishes a document, so an invalid request
+  /// is answered with an error page rather than redirected to it before the user allows the client
+  @Test
+  public void whenTheRequestOfAClientOfAnotherHostIsInvalidThenItIsNotRedirected() throws Exception {
+    String clientId = "https://untrusted.example.net/redirector";
+    documents.serve(clientId, document(clientId, "Redirector", List.of(appRedirectUri.toString()), Map.of()), null);
+    String authorize = authorizeUri(clientId, appRedirectUri.toString()).toString();
+
+    for (String uri : List.of(
+        authorize.replace("response_type=code", "response_type=token"),
+        authorize.replaceAll("&code_challenge=[^&]*&code_challenge_method=S256", ""),
+        authorize + "&prompt=none",
+        authorize + "&resource=" + URLEncoder.encode("https://unknown.example.com", UTF_8)
+    )) {
+      HttpResponse<String> response = send(HttpRequest.newBuilder(URI.create(uri)).GET().build());
+      assertThat(response.statusCode()).as(uri).isEqualTo(400);
+      assertThat(response.headers().firstValue("Location")).as(uri).isEmpty();
+    }
+  }
+
   /// An answer sent again, e.g. by a user clicking twice, finds the authorization no longer waiting for it, which the
   /// inbox answers as any request its entity refuses, with 422
   @Test
@@ -256,6 +299,8 @@ public class MetadataDocumentsTest {
     assertRefused("https://trusted.example.com/mismatch", document(other, "Mismatch", List.of(appRedirectUri.toString()), Map.of()), "client_id must be the URL of the document");
     String secret = "https://trusted.example.com/secret";
     assertRefused(secret, document(secret, "Secret", List.of(appRedirectUri.toString()), Map.of("token_endpoint_auth_method", "client_secret_basic")), "token_endpoint_auth_method");
+    String bidi = "https://trusted.example.com/bidi";
+    assertRefused(bidi, document(bidi, "Trusted Corp\u202E", List.of(appRedirectUri.toString()), Map.of()), "format characters");
     String service = "https://trusted.example.com/service";
     assertRefused(service, document(service, "Service", List.of(appRedirectUri.toString()), Map.of("grant_types", List.of("client_credentials"))), "grant_types");
     String keysUri = "https://trusted.example.com/keys";

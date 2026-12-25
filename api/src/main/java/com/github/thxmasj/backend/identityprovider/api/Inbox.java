@@ -170,6 +170,8 @@ public interface Inbox {
     return HttpInboxRequest
         .matching(m -> m.method() == Method.GET && m.uri().getPath().equals("/authorize"))
         .contentParser(m -> authorizationRequest(m, endpoints.upstreams(), endpoints.metadataDocuments()))
+        // The consent page has the token which its answer must have
+        .masking(Masking.responseBody())
         .process(when("client_id is a URL", r -> r.trust() != null), MetadataDocuments.MetadataDocumentRequested, metadataDocuments, r -> r.body(), newEntity())
         .process(Authorizations.AuthorizationRequested, Authorizations.Authorization, r -> r.body(), newEntity())
         .response(ReplyCreated, endpoints::authorizationResponse)
@@ -185,8 +187,8 @@ public interface Inbox {
         .matching(m -> m.method() == Method.POST && m.uri().getPath().equals(Endpoints.consentPath))
         .contentParser(endpoints::consentAnswer)
         .masking(Masking.formFields("token"))
-        .process(when("allowed", Endpoints.ConsentAnswer::allowed), Authorizations.ConsentGiven, Authorizations.Authorization, (_, answer) -> HttpInboxRequest.entityId(answer.authorization()))
-        .process(Authorizations.ConsentDenied, Authorizations.Authorization, (_, answer) -> HttpInboxRequest.entityId(answer.authorization()))
+        .process(when("allowed", Endpoints.ConsentAnswer::allowed), Authorizations.ConsentGiven, Authorizations.Authorization, r -> r.body().tokenHash(), (_, answer) -> HttpInboxRequest.entityId(answer.authorization()))
+        .process(Authorizations.ConsentDenied, Authorizations.Authorization, r -> r.body().tokenHash(), (_, answer) -> HttpInboxRequest.entityId(answer.authorization()))
         .response(ReplyCreated, endpoints::consentResponse)
         .build("ConsentHttpRequest", UUID.fromString("b4e8d2a6-9c13-4f57-a1e0-6d3f8b5c2a94"));
   }
