@@ -27,7 +27,7 @@ fully audited, and its behaviour can be read as diagrams:
   selection of log lines (see [Model](#model)). Requests that identify no client, e.g. without credentials, are
   answered at once and not stored, as anyone can send them (see [Credentials](#credentials)).
 - Each situation an operator needs to see has an event type of its own, with a [severity](https://the-backend-project.github.io/backend/monitoring/#severity),
-  e.g. `Token refused`, `Client assertion reused`, `DPoP proof reused` and `Refresh token reused`, so the monitoring alerts on event types rather than parsing logs.
+  e.g. `Token refused`, `Client assertion reused`, `DPoP proof reused`, `Refresh token reused` and `Code reused`, so the monitoring alerts on event types rather than parsing logs.
 - The event log never holds a secret, a code, a token, a refresh token, a client assertion or a DPoP proof, only their hashes or the claims of what
   was issued (see [Credentials](#credentials)).
 - The transitions of each entity are the code that runs, and the [state diagrams](#model) are generated from them, so
@@ -192,7 +192,7 @@ dynamic client registration would fit better (see [Gaps](#gaps)).
 | `Client` | A registered client, with its subject if it has one, the hash of its secret or its public keys, its scopes, its claims, its resource and token exchange targets if it has them, and the client id of the client which registered it. Found by its client id, and as a target by its resource, which are id events of `ClientIds` and therefore unique. |
 | `Client registration` | A registration request: accepted, creating a client, or rejected because the client id or the resource is taken. |
 | `Token request` | A token request, of any grant: the tokens issued, or why they were refused. A token exchange records the claims of the subject token, never the token itself, and a code redemption or a refresh the user tokens, never the refresh token. Its entity id is the `jti` of the access token. The UserInfo endpoint reads the claims of the user from the token request of the access token. A token request of a client authenticating with a client assertion claims the client id and `jti` of the assertion as an id event of `CredentialIds`, so that the assertion can be used once, and one with a [DPoP proof](#dpop) the thumbprint of its key and its `jti`, so that the proof can be used once. |
-| `Authorization` | An authorization request of a web app: the user who signed in and the code issued, or why it was refused or failed, and the code redeemed. With a refresh token, it is the family of the refresh tokens of the sign-in: the hash of each refresh token issued, the one which may be used, and whether they were revoked. Found by the hash of its code, and by those of its refresh tokens, which are id events of `Codes`. |
+| `Authorization` | An authorization request of a web app: the user who signed in and the code issued, or why it was refused or failed, and the code redeemed. With a refresh token, it is the family of the refresh tokens of the sign-in: the hash of each refresh token issued, the one which may be used, and whether they were revoked, by a refresh token used again or the code redeemed again. Found by the hash of its code, and by those of its refresh tokens, which are id events of `Codes`. |
 | `Upstream sign-in` | The user returning from an upstream provider, which looks up the authorization, refusing a callback of another provider than it chose, redeems the code at the provider of the callback and passes the user on to the authorization: the redemption requested, with the provider and the nonce of the sign-in, and the user signed in or the failure passed on. The `Authorization` records the provider chosen too. |
 | `UpstreamTokenRequest` | The request redeeming the code of the upstream provider, an at-most-once [outbox](https://the-backend-project.github.io/backend/outbox/) request, as a code can be redeemed only once. Its code and PKCE verifier, the client secret of the identity provider and the tokens of its response are [masked](https://the-backend-project.github.io/backend/http/#masking-in-an-outbox). |
 | `Answers` | The answer to a request answered at once, e.g. the health check, the public keys, the metadata, or a request without the access token it needs. An entity of the session only, which is not stored. |
@@ -207,7 +207,8 @@ up in the monitoring. A failed client authentication is a `Token refused` with t
 client, a wrong secret or a client assertion signed with another key, which the client isn't told. A client assertion
 used again is a `Client assertion reused` of its own, as it may have been stolen, a DPoP proof used again a
 `DPoP proof reused`, and a refresh token used again a `Refresh token reused`, which revokes the refresh tokens of its
-sign-in, a `Refresh tokens revoked` of the `Authorization`. So are an authorization request with
+sign-in, a `Refresh tokens revoked` of the `Authorization`, as does a code redeemed with a refresh token and redeemed
+again, a `Code reused`. So are an authorization request with
 an unknown client or redirect URI, and a failed sign-in with the upstream provider.
 
 The client id of a refused token request is the one the request claims, by its Basic credentials or the `iss` of its
@@ -455,7 +456,8 @@ The refresh token of a public client which redeemed its code with a proof is bou
 the refresh tokens which follow it, [RFC 9449 section 5](https://www.rfc-editor.org/rfc/rfc9449#section-5): a refresh
 with it needs a proof by the same key. One of a confidential client isn't bound, as it is bound to the client by its
 client authentication, so the client may change its key. The access tokens of a refresh are bound to the key of its
-proof, if it has one, as those of any token request (see [Refresh tokens](#refresh-tokens)).
+proof, if it has one, as those of any token request (see [Refresh tokens](#refresh-tokens)). A bound refresh token
+used before revokes the refresh tokens of its sign-in only with a proof of their key.
 
 A proof is used once: the token request claims the thumbprint of its key and its `jti` as an id event of
 `CredentialIds`, once the client is found to be allowed the grant, as client assertions are, and before the scope or
@@ -637,7 +639,10 @@ the web app as a confidential client, or with a native app or MCP client as a pu
    code verifier. A client with a wrong secret or client assertion is refused before the code is redeemed, and so is a
    code issued to another client, so that no client, public ones included, can use up the codes of others. Refused codes
    are `invalid_grant`, and a code of another client is told as one that is invalid or used, so that naming a public
-   client doesn't tell a live code from a dead one.
+   client doesn't tell a live code from a dead one. A code redeemed with a refresh token and redeemed again by its
+   client revokes the refresh tokens issued for it, as one of the two redeeming it may have stolen it,
+   [RFC 6749 section 4.1.2](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.2) (see
+   [Refresh tokens](#refresh-tokens)).
 5. The token response has an access token and an ID token, and a refresh token for a client of the `refresh_token`
    grant (see [Refresh tokens](#refresh-tokens)). The web app verifies the ID token with the keys of `jwks_uri`, and
    can call `GET /userinfo` with the access token.
@@ -699,7 +704,12 @@ grant_type=refresh_token&refresh_token=...
   [RFC 9700 section 4.14.2](https://www.rfc-editor.org/rfc/rfc9700#section-4.14.2) and OAuth 2.1 section 4.3.1 have it.
   A refresh token used again, which its client doesn't do, means that one of the two holding it is not the client: the
   refresh is a `Refresh token reused` of severity `Warning`, and all the refresh tokens of the sign-in, the latest
-  included, are revoked from then on. So is a refresh token used twice at the same time.
+  included, are revoked from then on. So is a refresh token used twice at the same time. A refresh token bound to a
+  key revokes them only with a proof of the key, as it is no use without it: anyone else who has one used before, e.g.
+  from a log, can't sign the user out with it. The code they were issued for, redeemed again by the client, revokes
+  them too, a `Code reused` of severity `Warning`, so that a code stolen and redeemed first doesn't give the thief
+  refresh tokens that outlive the client's notice. A code redeemed again by another client revokes nothing, as for a
+  refresh token.
 - **The tokens:** an access token as of the code, with the scopes of the refresh token, or the `scope` requested, which
   must be some of them (`invalid_scope`), and an ID token, without a `nonce` and with the `auth_time` of the sign-in,
   [OpenID Connect Core section 12.2](https://openid.net/specs/openid-connect-core-1_0.html#RefreshTokenResponse), with

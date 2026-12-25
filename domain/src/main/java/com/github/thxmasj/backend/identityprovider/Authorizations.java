@@ -230,6 +230,15 @@ public interface Authorizations {
       UUID.fromString("3b7e1d94-8c25-4f60-a9d3-6e0f2b8c5a17"),
       DataType.json(RefreshToken.class)
   );
+  /// What a code redeemed with a refresh token was issued for, looked up by a token request which redeems the code
+  /// again. The tokens issued for the code are revoked then, RFC 6749 section 4.1.2, as one of the two clients redeeming
+  /// it may have stolen it.
+  EventType.NotStored<Void, Granted> RedeemedCodeLookedUp = EventType.notStored(
+      "Redeemed code looked up",
+      UUID.fromString("7d2f4b8e-3a61-4c95-8e07-b5c1d9a6f243"),
+      DataType.none(),
+      DataType.json(Granted.class)
+  );
   /// The family looked up by a token request refreshing with one of its refresh tokens, which checks it before it uses
   /// the refresh token up, so that a client can't use up the refresh tokens of another
   EventType.NotStored<Void, Family> RefreshTokenLookedUp = EventType.notStored(
@@ -333,6 +342,7 @@ public interface Authorizations {
                     log.lastIfExists(TokenRefreshed).orElseGet(() -> log.one(CodeRedeemedWithRefreshToken))
                 ))
                 .output(d -> d),
+            onEvent(RedeemedCodeLookedUp).toSelf().assemble((_, log) -> new Granted(log.one(AuthorizationStarted), log.one(UserAuthenticated))).output(d -> d),
             rotate(TokenRefreshed),
             onEvent(RefreshTokensRevoked).to(States.Revoked).severity(Severity.Warning)
                 .assembleInput()

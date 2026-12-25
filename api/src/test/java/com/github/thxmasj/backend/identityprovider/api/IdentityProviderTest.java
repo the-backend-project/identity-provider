@@ -2384,6 +2384,32 @@ public class IdentityProviderTest {
     assertInvalidRefreshToken(refresh("racing-refresh-app", secret, refreshForm(json(refreshed).get("refresh_token").asString())));
   }
 
+  /// A code redeemed again, RFC 6749 section 4.1.2: one of the two redeeming it may have stolen it, so the refresh
+  /// tokens issued for it are revoked. A code of another client revokes nothing, as for a refresh token.
+  @Test
+  public void whenCodeRedeemedWithRefreshTokenIsRedeemedAgainThenItsRefreshTokensAreRevoked() throws Exception {
+    String secret = registerRefreshingWebApp("replayed-code-app");
+    String otherSecret = registerRefreshingWebApp("replaying-other-app");
+    String verifier = Secrets.generate();
+    String code = signIn("replayed-code-app", "openid", verifier);
+    HttpResponse<String> redeemed = kept(redeem("replayed-code-app", secret, code, verifier));
+    assertThat(redeemed.statusCode()).as(redeemed.body()).isEqualTo(200);
+    String refreshToken = json(redeemed).get("refresh_token").asString();
+
+    assertInvalidGrant(redeem("replaying-other-app", otherSecret, code, verifier));
+    HttpResponse<String> refreshed = refresh("replayed-code-app", secret, refreshForm(refreshToken));
+    assertThat(refreshed.statusCode()).as(refreshed.body()).isEqualTo(200);
+
+    HttpResponse<String> again = redeem("replayed-code-app", secret, code, verifier);
+    assertInvalidGrant(again);
+    assertThat(json(again).get("error_description").asString()).isEqualTo("The authorization code is invalid or used");
+    assertInvalidRefreshToken(refresh("replayed-code-app", secret, refreshForm(json(refreshed).get("refresh_token").asString())));
+    assertThat(eventLog()).contains("The authorization code was redeemed before, with a refresh token");
+
+    // Revoked once: the code redeemed yet again is refused as any used code
+    assertInvalidGrant(redeem("replayed-code-app", secret, code, verifier));
+  }
+
   /// A refresh token of another client, or an unknown one, is refused alike, and doesn't use up the refresh token
   @Test
   public void whenRefreshTokenIsOfAnotherClientThenItIsRefusedWithoutUsingItUp() throws Exception {
@@ -2481,6 +2507,39 @@ public class IdentityProviderTest {
 
     String next = refreshForm(json(refreshed).get("refresh_token").asString()) + "&client_id=dpop-native-app";
     assertDPoPProofRefused(kept(publicToken(next)), "The refresh token is bound by DPoP, so the client must send a DPoP proof");
+  }
+
+  /// A refresh token bound to a key and used before revokes the family only with a proof of the key, as it is no use
+  /// to anyone without it: anyone else who has it, e.g. from a log, can't sign the user out with it
+  @Test
+  public void whenBoundRefreshTokenIsUsedAgainWithoutTheKeyThenNothingIsRevoked() throws Exception {
+    HttpResponse<String> registered = register(Map.of(
+        "client_id", "dpop-reused-native-app",
+        "token_endpoint_auth_method", Clients.None,
+        "grant_types", List.of(Clients.AuthorizationCode, Clients.RefreshToken),
+        "redirect_uris", List.of("http://127.0.0.1/callback")
+    ));
+    assertThat(registered.statusCode()).as(registered.body()).isEqualTo(201);
+    String redirectUri = "http://127.0.0.1:51009/callback";
+    String verifier = "dpop-reused-native-verifier-" + "x".repeat(40);
+    Map<String, String> parameters = signInAt("dpop-reused-native-app", redirectUri, verifier);
+    HttpResponse<String> redeemed = kept(publicDPoPToken(publicRedeemForm("dpop-reused-native-app", parameters.get("code"), redirectUri, verifier), tokenProof(dpopKey)));
+    assertThat(redeemed.statusCode()).as(redeemed.body()).isEqualTo(200);
+    String used = refreshForm(json(redeemed).get("refresh_token").asString()) + "&client_id=dpop-reused-native-app";
+    HttpResponse<String> refreshed = kept(publicDPoPToken(used, tokenProof(dpopKey)));
+    assertThat(refreshed.statusCode()).as(refreshed.body()).isEqualTo(200);
+
+    assertDPoPProofRefused(kept(publicToken(used)), "The refresh token is bound by DPoP, so the client must send a DPoP proof");
+    assertInvalidRefreshToken(kept(publicDPoPToken(used, tokenProof(ecKey()))));
+
+    String current = refreshForm(json(refreshed).get("refresh_token").asString()) + "&client_id=dpop-reused-native-app";
+    HttpResponse<String> again = kept(publicDPoPToken(current, tokenProof(dpopKey)));
+    assertThat(again.statusCode()).as(again.body()).isEqualTo(200);
+
+    // With the key, it revokes the family
+    assertInvalidRefreshToken(kept(publicDPoPToken(used, tokenProof(dpopKey))));
+    String latest = refreshForm(json(again).get("refresh_token").asString()) + "&client_id=dpop-reused-native-app";
+    assertInvalidRefreshToken(kept(publicDPoPToken(latest, tokenProof(dpopKey))));
   }
 
   /// A public client without DPoP has refresh tokens that are only rotated, which OAuth 2.1 section 4.3.1 allows
