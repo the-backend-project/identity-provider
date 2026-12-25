@@ -2353,7 +2353,10 @@ public class IdentityProviderTest {
     String verifier = "victim-verifier-" + "v".repeat(40);
     String code = signIn("victim-app", "openid", verifier);
 
-    assertInvalidGrant(publicToken(publicRedeemForm("thief-app", code, appRedirectUri.toString(), verifier)));
+    HttpResponse<String> response = publicToken(publicRedeemForm("thief-app", code, appRedirectUri.toString(), verifier));
+    assertInvalidGrant(response);
+    // Told as any invalid code, so that a live code can't be told from a dead one
+    assertThat(json(response).get("error_description").asString()).isEqualTo("The authorization code is invalid or used");
     assertThat(eventLog()).contains("The authorization code was issued to another client");
     // The code is still the victim's to redeem
     assertThat(redeem("victim-app", secret, code, verifier).statusCode()).isEqualTo(200);

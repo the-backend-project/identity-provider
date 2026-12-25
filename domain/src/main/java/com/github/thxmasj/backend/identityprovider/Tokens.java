@@ -778,9 +778,11 @@ public interface Tokens {
             refuse(),
             d -> invalidGrant(d.t1().t1(), "The authorization code is invalid or used")
         )
+        // Told as a code which is invalid or used, so that no one can tell a live code from a dead one by naming a
+        // public client, which a code of another client wouldn't use up
         .when(d -> !d.t2().accepted().event().getUnmarshalledData().clientId().equals(d.t1().t1().clientId())).then(
             refuse(),
-            d -> invalidGrant(d.t1().t1(), "The authorization code was issued to another client")
+            d -> new Refusal(d.t1().t1().clientId(), "invalid_grant", "The authorization code is invalid or used", "The authorization code was issued to another client", d.t1().t1().assertion() != null)
         )
         .otherwise(redeemMatched(lifetime), Tuple2::t1);
   }

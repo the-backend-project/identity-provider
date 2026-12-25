@@ -617,7 +617,8 @@ the web app as a confidential client, or with a native app or MCP client as a pu
    URI it was issued for, and can be redeemed once: any attempt to redeem it uses it up, also one refused for a wrong
    code verifier. A client with a wrong secret or client assertion is refused before the code is redeemed, and so is a
    code issued to another client, so that no client, public ones included, can use up the codes of others. Refused codes
-   are `invalid_grant`.
+   are `invalid_grant`, and a code of another client is told as one that is invalid or used, so that naming a public
+   client doesn't tell a live code from a dead one.
 5. The token response has an access token and an ID token. The web app verifies the ID token with the keys of
    `jwks_uri`, and can call `GET /userinfo` with the access token.
 
