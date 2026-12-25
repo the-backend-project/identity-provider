@@ -1,0 +1,137 @@
+package com.github.thxmasj.backend.identityprovider.api;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.github.thxmasj.backend.http.Headers;
+import com.github.thxmasj.backend.http.HttpRequest;
+import com.github.thxmasj.backend.http.HttpResponse;
+import com.github.thxmasj.backend.identityprovider.Authorizations;
+import com.github.thxmasj.backend.identityprovider.MetadataDocuments;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.ConnectException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.time.Duration;
+import java.util.List;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
+/// The HTTP client the Client ID Metadata Documents are fetched with, and the policy of the hosts of their client ids
+public class MetadataDocumentClientTest {
+
+  private static HttpServer server;
+  private static String base;
+
+  @BeforeAll
+  public static void setUp() throws IOException {
+    server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+    server.createContext("/client.json", exchange -> {
+      byte[] body = "{\"client_id\": \"x\"}".getBytes(UTF_8);
+      exchange.getResponseHeaders().add("Cache-Control", "max-age=60");
+      exchange.sendResponseHeaders(200, body.length);
+      exchange.getResponseBody().write(body);
+      exchange.close();
+    });
+    server.createContext("/redirect", exchange -> {
+      exchange.getResponseHeaders().add("Location", base + "/client.json");
+      exchange.sendResponseHeaders(302, -1);
+      exchange.close();
+    });
+    server.createContext("/large", exchange -> {
+      byte[] body = "x".repeat(MetadataDocuments.MaxDocumentBytes + 1).getBytes(UTF_8);
+      // Chunked, without a Content-Length, so that the client must count the bytes it reads
+      exchange.sendResponseHeaders(200, 0);
+      exchange.getResponseBody().write(body);
+      exchange.close();
+    });
+    server.start();
+    base = "http://127.0.0.1:" + server.getAddress().getPort();
+  }
+
+  @AfterAll
+  public static void tearDown() {
+    server.stop(0);
+  }
+
+  @Test
+  public void whenTheDocumentIsFetchedThenItsBodyAndHeadersAreGiven() {
+    HttpResponse<byte[]> response = fetch(new MetadataDocumentClient(true), base + "/client.json");
+
+    assertThat(response.statusCode()).isEqualTo(200);
+    assertThat(new String(response.body(), UTF_8)).isEqualTo("{\"client_id\": \"x\"}");
+    assertThat(response.headers().firstValue("Cache-Control")).hasValue("max-age=60");
+  }
+
+  /// The loopback, as any address which isn't public, is refused before anything is sent, and so is plain http
+  @Test
+  public void whenTheHostIsNotPublicThenTheDocumentIsNotFetched() {
+    assertThatThrownBy(() -> fetch(new MetadataDocumentClient(), base + "/client.json")).hasRootCauseInstanceOf(ConnectException.class).hasMessageContaining("https");
+    assertThatThrownBy(() -> fetch(new MetadataDocumentClient(), "https://127.0.0.1:" + server.getAddress().getPort() + "/client.json")).hasRootCauseInstanceOf(ConnectException.class).hasMessageContaining("isn't public");
+    assertThatThrownBy(() -> fetch(new MetadataDocumentClient(), "https://localhost/client.json")).hasMessageContaining("isn't public");
+  }
+
+  @Test
+  public void whenTheServerRedirectsThenTheRedirectIsNotFollowed() {
+    HttpResponse<byte[]> response = fetch(new MetadataDocumentClient(true), base + "/redirect");
+    assertThat(response.statusCode()).isEqualTo(302);
+  }
+
+  @Test
+  public void whenTheDocumentIsTooLargeThenItIsNotRead() {
+    assertThatThrownBy(() -> fetch(new MetadataDocumentClient(true), base + "/large")).hasMessageContaining("larger than");
+  }
+
+  @Test
+  public void whenTheAddressIsOfAPrivateOrReservedNetworkThenItIsNotPublic() throws Exception {
+    for (String address : List.of(
+        "0.0.0.0", "10.1.2.3", "100.64.0.1", "127.0.0.1", "169.254.169.254", "172.16.0.1", "192.168.1.1", "192.0.2.1",
+        "198.18.0.1", "203.0.113.5", "224.0.0.1", "255.255.255.255",
+        "::", "::1", "fe80::1", "fc00::1", "fd12:3456::1", "2001:db8::1", "ff02::1", "::ffff:10.0.0.1", "64:ff9b::a9fe:a9fe",
+        "2002:0a00:0001::1"
+    ))
+      assertThat(MetadataDocumentClient.isPublic(InetAddress.getByName(address))).as(address).isFalse();
+    for (String address : List.of("93.184.215.14", "8.8.8.8", "2606:4700::6810:84e5", "::ffff:8.8.8.8", "64:ff9b::808:808"))
+      assertThat(MetadataDocumentClient.isPublic(InetAddress.getByName(address))).as(address).isTrue();
+  }
+
+  /// The trusted hosts are hosts, or `*.` and a domain for the hosts below it, but not the domain itself
+  @Test
+  public void whenTheHostIsTrustedThenItsClientsAreTrustedAndOthersAsTheModeSays() {
+    var any = new MetadataDocumentPolicy(MetadataDocumentPolicy.Mode.Any, List.of("agent.example.com", "*.example.org"));
+    var trusted = new MetadataDocumentPolicy(MetadataDocumentPolicy.Mode.Trusted, List.of("agent.example.com", "*.example.org"));
+
+    assertThat(any.trust("https://agent.example.com/client.json")).isEqualTo(Authorizations.Trusted);
+    assertThat(any.trust("https://AGENT.example.com:8443/client.json")).isEqualTo(Authorizations.Trusted);
+    assertThat(any.trust("https://a.b.example.org/client.json")).isEqualTo(Authorizations.Trusted);
+    assertThat(any.trust("https://example.org/client.json")).isEqualTo(Authorizations.ConsentRequired);
+    assertThat(any.trust("https://evil-agent.example.com/client.json")).isEqualTo(Authorizations.ConsentRequired);
+    assertThat(trusted.trust("https://evil-agent.example.com/client.json")).isEqualTo(Authorizations.NotAllowed);
+    assertThat(trusted.trust("https://agent.example.com.evil.net/client.json")).isEqualTo(Authorizations.NotAllowed);
+  }
+
+  /// A client id of a document is an https URL with a path, without a query, fragment, user info or dot segments
+  @Test
+  public void whenTheClientIdIsNotTheUrlOfADocumentThenItIsNotAccepted() {
+    var policy = new MetadataDocumentPolicy(MetadataDocumentPolicy.Mode.Any, List.of());
+    assertThat(policy.accepts("https://agent.example.com/client.json")).isTrue();
+    assertThat(policy.accepts("https://agent.example.com:8443/oauth/client")).isTrue();
+    for (String clientId : List.of(
+        "http://agent.example.com/client.json", "https://agent.example.com", "https://agent.example.com/",
+        "https://agent.example.com/client.json?x=1", "https://agent.example.com/client.json#x",
+        "https://user@agent.example.com/client.json", "https://agent.example.com/a/../client.json",
+        "https://agent.example.com/./client.json", "https://agent.example.com/a/%2e%2e/client.json", "orders"
+    ))
+      assertThat(policy.accepts(clientId)).as(clientId).isFalse();
+    assertThat(MetadataDocumentPolicy.Disabled.accepts("https://agent.example.com/client.json")).isFalse();
+  }
+
+  private static HttpResponse<byte[]> fetch(MetadataDocumentClient client, String url) {
+    return client.exchange(new HttpRequest<>(HttpRequest.Method.GET, URI.create(url), Headers.of("Accept", "application/json"), null), Duration.ofSeconds(5)).block();
+  }
+
+}

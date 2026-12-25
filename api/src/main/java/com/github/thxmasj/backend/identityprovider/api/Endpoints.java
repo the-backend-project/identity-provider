@@ -54,6 +54,11 @@ final class Endpoints {
   /// The start of the name of the cookie holding the secret of a sign-in with an upstream provider, see
   /// [#cookieName(String, String)]
   static final String cookiePrefix = "idp_authorization_";
+  /// The start of the name of the cookie binding the answer of the consent page to the browser it was shown in, see
+  /// [#consentCookieName(String)]
+  static final String consentCookiePrefix = "idp_consent_";
+  /// The path the consent page sends the user's answer to
+  static final String consentPath = "/authorize/consent";
   /// The path of the callback of the only upstream provider, and the start of those of several
   private static final String callbackPath = "/callback";
   /// How long a user has to sign in with the upstream provider
@@ -75,6 +80,8 @@ final class Endpoints {
   private final String metadata;
   /// The BCrypt hashes of the secrets of the imported clients, by client id
   private final Map<String, String> importedSecretHashes;
+  /// Which clients of Client ID Metadata Documents are accepted
+  private final MetadataDocumentPolicy metadataDocuments;
 
   /// @param keys      the signing keys, or null for an inbox only giving its entity types
   /// @param upstreams the providers users sign in with, none if users can't sign in. They are discovered here, if they
@@ -82,7 +89,8 @@ final class Endpoints {
   ///                  the provider, so this blocks until each provider has answered, or fails if one can't be used.
   ///                  Serving discovers them before, waiting for a provider that is starting, see
   ///                  [OpenIdConnectClient#discover(Duration)].
-  Endpoints(Keys keys, List<Upstream> upstreams, Map<String, String> importedSecretHashes) {
+  /// @param metadataDocuments which clients of Client ID Metadata Documents are accepted
+  Endpoints(Keys keys, List<Upstream> upstreams, Map<String, String> importedSecretHashes, MetadataDocumentPolicy metadataDocuments) {
     this.keys = keys;
     this.assertions = keys != null ? new ClientAssertions(keys.issuer(), keys.clock()) : null;
     this.proofs = keys != null ? new DPoPProofs(keys.issuer(), keys.clock()) : null;
@@ -92,12 +100,17 @@ final class Endpoints {
         upstream.client().discover()
             .onErrorMap(e -> new IllegalStateException("The upstream provider " + (upstream.id() != null ? upstream.id() + " " : "") + "can't be used: " + e.getMessage(), e))
             .block();
-    this.metadata = keys != null ? metadata(keys, !upstreams.isEmpty()) : null;
+    this.metadataDocuments = metadataDocuments;
+    this.metadata = keys != null ? metadata(keys, !upstreams.isEmpty(), metadataDocuments.enabled()) : null;
     this.importedSecretHashes = Map.copyOf(importedSecretHashes);
   }
 
   List<Upstream> upstreams() {
     return upstreams;
+  }
+
+  MetadataDocumentPolicy metadataDocuments() {
+    return metadataDocuments;
   }
 
   /// The path of the callback of an upstream provider, where it redirects users back to: `/callback/<id>`, or
@@ -137,7 +150,7 @@ final class Endpoints {
           if (request.method() != Method.GET)
             return methodNotAllowed("GET");
           // A request without a valid client id and redirect URI can't be redirected to the client
-          Validated<Authorizations.Request> parsed = Inbox.authorizationRequest(request, upstreams);
+          Validated<Authorizations.Request> parsed = Inbox.authorizationRequest(request, upstreams, metadataDocuments);
           if (parsed.isInvalid())
             return errorPage("The sign-in request is invalid or has already been used");
           // A request which hasn't chosen one of several providers, and has no error to tell the client, is answered
@@ -145,6 +158,9 @@ final class Endpoints {
           if (parsed.validValue().error() == null && parsed.validValue().upstream() == null && upstreams.size() > 1)
             return chooser(request);
           return null;
+        }
+        case consentPath -> {
+          return request.method() == Method.POST ? consentRefusal(request) : methodNotAllowed("POST");
         }
         case "/userinfo" -> {
           return request.method() == Method.GET ? withoutToken(request) : methodNotAllowed("GET");
@@ -369,7 +385,7 @@ final class Endpoints {
       return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_request", "grant_type is missing");
     if (!Clients.grantTypes.contains(grantType))
       return TokenEndpointRequest.refused(clientId, assertion != null, "unsupported_grant_type", "Only the grants " + String.join(", ", Clients.grantTypes) + " are supported");
-    if (!Clients.isValidClientId(clientId))
+    if (!Clients.isValidClientId(clientId) && !acceptsDocumentClient(clientId))
       return TokenEndpointRequest.refused(null, assertion != null, "invalid_client", "Client authentication failed");
     if (proof != null && proof.isInvalid())
       return TokenEndpointRequest.refused(Tokens.invalidProof(clientId, assertion != null, proof.invalidReason()));
@@ -473,6 +489,12 @@ final class Endpoints {
         form.get("scope"),
         proof
     ), null);
+  }
+
+  /// Whether the client id is that of a client of a Client ID Metadata Document which the policy accepts, now that it
+  /// redeems a code or refreshes, as its host may no longer be allowed since the user signed in
+  private boolean acceptsDocumentClient(String clientId) {
+    return metadataDocuments.accepts(clientId) && !Authorizations.NotAllowed.equals(metadataDocuments.trust(clientId));
   }
 
   /// The hash the state machine compares with that of the client, or null if the client authenticates with a client
@@ -584,6 +606,9 @@ final class Endpoints {
       case 200 -> {
         JsonNode started = DataType.objectMapper.readTree(response.body());
         String authorization = started.get("authorization").asString();
+        // A client of a metadata document whose host isn't trusted, which the user is asked to allow first
+        if (started.has("consent"))
+          yield consentPage(authorization, started.get("consent"));
         Upstream upstream = upstream(started.has("upstream") ? started.get("upstream").asString() : null);
         String secret = Secrets.generate();
         // The upstream provider is discovered by the constructor, before any request, and its discovery is kept, so the
@@ -601,6 +626,117 @@ final class Endpoints {
       case 302 -> redirect(response);
       default -> errorPage(response);
     };
+  }
+
+  /// The answer of the user on the consent page, to the authorization waiting for it
+  ///
+  /// @param allowed whether the user allowed the client
+  record ConsentAnswer(UUID authorization, boolean allowed) {}
+
+  /// The answer of the user on the consent page, which [#consentRefusal(HttpRequest)] has found valid
+  Validated<ConsentAnswer> consentAnswer(HttpRequest<byte[]> request) {
+    Map<String, String> form = Form.parse(request.body());
+    return valid(new ConsentAnswer(UUID.fromString(form.get("authorization")), "allow".equals(form.get("decision"))));
+  }
+
+  /// The redirect of the user to the upstream provider, or to the client with `access_denied`, or the error page, and
+  /// the cookie of the consent page cleared
+  HttpResponse<byte[]> consentResponse(TransitionContext<Reply> c) {
+    HttpRequest<byte[]> answer = c.log().oneIfExists(HttpInbox.RequestAccepted)
+        .map(accepted -> accepted.t1())
+        .orElseThrow(() -> new IllegalStateException("The answer of the response is not in the session"));
+    String authorization = Form.parse(answer.body()).get("authorization");
+    HttpResponse<byte[]> response = authorizationResponse(c);
+    // Beside the cookie of the sign-in with the upstream provider, if the user allowed the client
+    return new HttpResponse<>(response.statusCode(), response.reasonPhrase(), response.headers().plus("Set-Cookie", consentCookie(authorization, "", Duration.ZERO)), response.body());
+  }
+
+  /// The refusal of an answer on the consent page which isn't one, or isn't sent from the browser the page was shown in,
+  /// or null. The page has a token which is also in a cookie sent to the path of the answer only, and only from the
+  /// identity provider's own pages (`SameSite=Strict`), so that another site can't answer for the user, nor a link skip
+  /// the page.
+  private static HttpResponse<byte[]> consentRefusal(HttpRequest<byte[]> request) {
+    if (!Masking.isForm(request))
+      return errorPage("The answer is invalid");
+    Map<String, String> form;
+    try {
+      form = Form.parse(request.body());
+    } catch (IllegalArgumentException e) {
+      return errorPage("The answer is invalid");
+    }
+    String authorization = form.get("authorization");
+    try {
+      UUID.fromString(authorization != null ? authorization : "");
+    } catch (IllegalArgumentException e) {
+      return errorPage("The answer is invalid");
+    }
+    if (!"allow".equals(form.get("decision")) && !"deny".equals(form.get("decision")))
+      return errorPage("The answer is invalid");
+    String cookie = Cookies.value(request, consentCookieName(authorization));
+    if (cookie == null || form.get("token") == null || !Secrets.matches(form.get("token"), cookie))
+      return errorPage("The sign-in has expired, or was started in another browser. Please sign in again.");
+    return null;
+  }
+
+  /// The name of the cookie of the consent page of an authorization, `idp_consent_<authorization>`
+  static String consentCookieName(String authorization) {
+    return consentCookiePrefix + authorization;
+  }
+
+  /// The cookie of the consent page, only sent with the answer, and only from the identity provider's own pages
+  private String consentCookie(String authorization, String token, Duration maxAge) {
+    return consentCookieName(authorization) + "=" + token
+        + "; Path=" + consentPath + "; Max-Age=" + maxAge.toSeconds() + "; HttpOnly; SameSite=Strict"
+        + ("https".equals(keys.issuer().getScheme()) ? "; Secure" : "");
+  }
+
+  /// The page on which a user is asked to allow a client of a Client ID Metadata Document whose host isn't trusted, as
+  /// anyone can publish a document: it shows the host of the client id, which is all that tells who the client is, and
+  /// the name the document gives the client, if any, draft-ietf-oauth-client-id-metadata-document section 8.5, and warns
+  /// of a redirect to the user's own machine, which any program there may be. Its answer is sent with a token, which is
+  /// also in a cookie, so that it is answered in this browser only. It may not be framed by other sites, so that a user
+  /// can't be tricked into allowing the client.
+  private HttpResponse<byte[]> consentPage(String authorization, JsonNode consent) {
+    String token = Secrets.generate();
+    String host = consent.get("host").asString();
+    String name = consent.has("client_name") ? consent.get("client_name").asString() : null;
+    String client = name != null ?
+        "<strong>%s</strong>, an application at <strong>%s</strong>,".formatted(html(name), html(host)) :
+        "An application at <strong>%s</strong>".formatted(html(host));
+    String loopback = consent.get("loopback").asBoolean() ?
+        "<p class=\"warning\">You will be sent back to a program on this computer, which may be any program on it. Continue only if you started signing in from a program you trust.</p>\n" :
+        "";
+    String page = """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Allow the application?</title>
+        <style>
+        body { font-family: system-ui, sans-serif; max-width: 28rem; margin: 4rem auto; padding: 0 1rem; }
+        .warning { padding: 0.75rem 1rem; border-left: 0.25rem solid #c60; background: #fff4e5; }
+        button { margin: 0.5rem 0.5rem 0 0; padding: 0.75rem 1.5rem; border: 1px solid #888; border-radius: 0.5rem; font: inherit; cursor: pointer; }
+        </style>
+        </head>
+        <body>
+        <h1>Allow the application?</h1>
+        <p>%s wants you to sign in to it.</p>
+        <p>Its name is the one it gives itself: only the address <strong>%s</strong> tells who it is. Continue only if you trust it.</p>
+        %s<form method="post" action="%s">
+        <input type="hidden" name="authorization" value="%s">
+        <input type="hidden" name="token" value="%s">
+        <button type="submit" name="decision" value="allow">Continue</button>
+        <button type="submit" name="decision" value="deny">Cancel</button>
+        </form>
+        </body>
+        </html>
+        """.formatted(client, html(host), loopback, html(keys.issuer() + consentPath), html(authorization), html(token));
+    var headers = noCache.plus("Content-Type", "text/html;charset=UTF-8")
+        .with("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+        .with("X-Frame-Options", "DENY")
+        .with("Set-Cookie", consentCookie(authorization, token, signInLifetime));
+    return new HttpResponse<>(200, "OK", headers, page.getBytes(UTF_8));
   }
 
   /// The refusal of a return from the upstream provider which isn't to an authorization, or is in another browser than
@@ -853,7 +989,9 @@ final class Endpoints {
 
   /// The authorization server metadata of RFC 8414, which is also the provider metadata of OpenID Connect Discovery
   /// section 3 if users can sign in
-  private static String metadata(Keys keys, boolean signIn) {
+  ///
+  /// @param metadataDocuments whether clients may be identified by Client ID Metadata Documents
+  private static String metadata(Keys keys, boolean signIn, boolean metadataDocuments) {
     String issuer = keys.issuer().toString();
     var metadata = new LinkedHashMap<String, Object>();
     metadata.put("issuer", issuer);
@@ -878,6 +1016,8 @@ final class Endpoints {
       metadata.put("claims_supported", List.of("iss", "sub", "aud", "exp", "iat", "auth_time", "nonce", "email", "email_verified", "name"));
       metadata.put("request_parameter_supported", false);
       metadata.put("request_uri_parameter_supported", false);
+      if (metadataDocuments)
+        metadata.put("client_id_metadata_document_supported", true);
     } else {
       metadata.put("grant_types_supported", List.of(Clients.ClientCredentials, Clients.TokenExchange));
       // A public client only signs users in

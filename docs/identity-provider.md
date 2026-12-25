@@ -181,19 +181,80 @@ Content-Type: application/x-www-form-urlencoded
 grant_type=authorization_code&client_id=cli&code=...&redirect_uri=http%3A%2F%2F127.0.0.1%3A51004%2Fcallback&code_verifier=...
 ```
 
-Public clients are registered with `POST /clients` as other clients are. MCP clients aren't known ahead of time, which
-[Client ID Metadata Documents](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/) or open
-dynamic client registration would fit better (see [Gaps](#gaps)).
+Public clients are registered with `POST /clients` as other clients are, or, as MCP clients aren't known ahead of
+time, identified by a Client ID Metadata Document instead, which needs no registration (see below).
+
+### Client ID Metadata Documents
+
+With [Client ID Metadata Documents](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/),
+which the [MCP authorization spec](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+prefers, a client's `client_id` is an `https` URL, and the document at that URL is its registration, published by the
+client itself, e.g. by an MCP client such as an agent in an editor:
+
+```json
+{
+  "client_id": "https://agent.example.com/oauth/client.json",
+  "client_name": "Example agent",
+  "redirect_uris": ["http://127.0.0.1/callback"],
+  "grant_types": ["authorization_code", "refresh_token"]
+}
+```
+
+They are off by default, and are turned on with `CLIENT_ID_METADATA_DOCUMENTS` (see [Configuration](#configuration)),
+which requires an upstream provider, as such a client only signs users in. A client id only claims who the client is,
+anyone can publish a document, and the host of the URL is all that tells who the client is, so the identity provider
+trusts clients by their host, as other providers do, by a list of hosts, an allowlist, or by asking the user:
+
+- `trusted`: only the clients of the hosts of `CLIENT_ID_METADATA_HOSTS` are accepted, and their users sign in without
+  being asked, as with a registered client. A host is a name, e.g. `agent.example.com`, or `*.` and a domain, e.g.
+  `*.example.com`, for its subdomains but not the domain itself. The authorization request of a client of another host
+  is answered with an error page, and its document isn't fetched.
+- `any`: the clients of any host are accepted, and the users of the clients of hosts not in `CLIENT_ID_METADATA_HOSTS`
+  are asked first, on a consent page, whether to allow the client. The page shows the host of the client id, as the
+  draft recommends, and the `client_name` of the document, if it has one, as the name the client gives itself, and
+  warns of a redirect URI on the user's own machine, a loopback URI, which may be any program there. If the user
+  allows the client, the sign-in goes on with the upstream provider, and if not, the client is told `access_denied` at
+  its redirect URI. The answer is only taken from the browser the page was shown in (see [Credentials](#credentials)),
+  and the page may not be framed by other sites. The user is asked at every sign-in, as the identity provider keeps no
+  session.
+
+The metadata advertises `client_id_metadata_document_supported` when they are on. The identity provider fetches the
+document at the authorization request, if it hasn't been fetched, or the one fetched has expired, by an at-most-once
+outbox request, so a request is never sent twice, also if the transition is calculated again:
+
+- The URL must be `https`, with a path, and without userinfo, query, fragment or dot segments, and of at most 1000
+  characters.
+- The host must resolve to public addresses only, not to loopback, private, link-local or other reserved addresses,
+  so that the identity provider can't be made to call the services next to it. Redirects aren't followed, the
+  response must come within 5 seconds, and a document of more than 5 KB is refused.
+- The document must be a JSON object, with `client_id` the URL itself, and `redirect_uris`, which follow the rules of
+  the redirect URIs of a public client (see [Clients](#clients)). `grant_types` defaults to `["authorization_code"]`,
+  and may have `refresh_token` too. `response_types`, if present, must be `["code"]`. `client_name` is at most 200
+  characters, without control characters. `token_endpoint_auth_method` is `none`, the default, or `private_key_jwt`
+  with the keys in `jwks`, for a client which keeps a key; `jwks_uri`, `client_secret` and `client_secret_*` methods
+  are refused. `dpop_bound_access_tokens` is allowed. Other members are ignored.
+- The document is kept as long as its `Cache-Control` `max-age` or `Expires` header says, for at most an hour, and
+  5 minutes if the response says neither. With `no-store` or `no-cache` it is fetched again at every authorization
+  request. A document changed since it was last fetched changes the client.
+
+A document which is invalid, or can't be fetched, is refused with an error page and a warning in the event log,
+`Metadata document refused` with the reason, or `Metadata document unavailable`. The client is otherwise as a
+registered public client: it must use PKCE, has no scopes, and names itself at the token endpoint by its `client_id`,
+or with a client assertion of the keys of its document, whose `iss` and `sub` are the URL. The token endpoint uses the
+document as it was last fetched, also when it has expired, as the authorization request fetches it again: a client
+whose document has never been fetched is refused with 401 `invalid_client`, as an unknown client is.
 
 ## Model
 
 | Entity | Description |
 |---|---|
-| `Client` | A registered client, with its subject if it has one, the hash of its secret or its public keys, its scopes, its claims, its resource and token exchange targets if it has them, and the client id of the client which registered it. Found by its client id, and as a target by its resource, which are id events of `ClientIds` and therefore unique. |
+| `Client` | A registered client, with its subject if it has one, the hash of its secret or its public keys, its scopes, its claims, its resource and token exchange targets if it has them, and the client id of the client which registered it, or, for a client of a [Client ID Metadata Document](#client-id-metadata-documents), its document as it was last fetched, with when it expires, a `Client document cached` for each fetch. Found by its client id, and as a target by its resource, which are id events of `ClientIds` and therefore unique. |
 | `Client registration` | A registration request: accepted, creating a client, or rejected because the client id or the resource is taken. |
 | `Token request` | A token request, of any grant: the tokens issued, or why they were refused. A token exchange records the claims of the subject token, never the token itself, and a code redemption or a refresh the user tokens, never the refresh token. Its entity id is the `jti` of the access token. The UserInfo endpoint reads the claims of the user from the token request of the access token. A token request of a client authenticating with a client assertion claims the client id and `jti` of the assertion as an id event of `CredentialIds`, so that the assertion can be used once, and one with a [DPoP proof](#dpop) the thumbprint of its key and its `jti`, so that the proof can be used once. |
-| `Authorization` | An authorization request of a web app: the user who signed in and the code issued, or why it was refused or failed, and the code redeemed. With a refresh token, it is the family of the refresh tokens of the sign-in: the hash of each refresh token issued, the one which may be used, and whether they were revoked, by a refresh token used again or the code redeemed again. Found by the hash of its code, and by those of its refresh tokens, which are id events of `Codes`. |
+| `Authorization` | An authorization request of a web app: whether the user allowed a client of a [Client ID Metadata Document](#client-id-metadata-documents) whose host isn't trusted, the user who signed in and the code issued, or why it was refused or failed, and the code redeemed. With a refresh token, it is the family of the refresh tokens of the sign-in: the hash of each refresh token issued, the one which may be used, and whether they were revoked, by a refresh token used again or the code redeemed again. Found by the hash of its code, and by those of its refresh tokens, which are id events of `Codes`. |
 | `Upstream sign-in` | The user returning from an upstream provider, which looks up the authorization, refusing a callback of another provider than it chose, redeems the code at the provider of the callback and passes the user on to the authorization: the redemption requested, with the provider and the nonce of the sign-in, and the user signed in or the failure passed on. The `Authorization` records the provider chosen too. |
+| `Metadata document fetch` | An authorization request of a client of a [Client ID Metadata Document](#client-id-metadata-documents): its document used as it was last fetched, or fetched, validated and cached on the `Client`, which it creates for the first document, before the request is passed on to a new `Authorization`, or why it was refused: a host which may not identify clients, an invalid document, or one which can't be fetched. |
+| `MetadataDocumentRequest` | The request fetching a Client ID Metadata Document, an at-most-once [outbox](https://the-backend-project.github.io/backend/outbox/) request. |
 | `UpstreamTokenRequest` | The request redeeming the code of the upstream provider, an at-most-once [outbox](https://the-backend-project.github.io/backend/outbox/) request, as a code can be redeemed only once. Its code and PKCE verifier, the client secret of the identity provider and the tokens of its response are [masked](https://the-backend-project.github.io/backend/http/#masking-in-an-outbox). |
 | `Answers` | The answer to a request answered at once, e.g. the health check, the public keys, the metadata, or a request without the access token it needs. An entity of the session only, which is not stored. |
 
@@ -224,7 +285,7 @@ Open a diagram in full size and hover over the name of an event for its details.
 
 `Client`:
 
-![State diagram of a client: registered, and looked up](images/com.github.thxmasj.backend.identityprovider.Client.svg)
+![State diagram of a client: registered, or its document cached, and looked up](images/com.github.thxmasj.backend.identityprovider.Client.svg)
 
 [Open the diagram in full size](images/com.github.thxmasj.backend.identityprovider.Client.svg)
 
@@ -242,9 +303,15 @@ Open a diagram in full size and hover over the name of an event for its details.
 
 `Authorization`:
 
-![State diagram of an authorization: started, the user authenticated, the code issued and redeemed, with refresh tokens which are refreshed or revoked, or refused or failed](images/com.github.thxmasj.backend.identityprovider.Authorization.svg)
+![State diagram of an authorization: started, after the user's consent for some clients of metadata documents, the user authenticated, the code issued and redeemed, with refresh tokens which are refreshed or revoked, or refused or failed](images/com.github.thxmasj.backend.identityprovider.Authorization.svg)
 
 [Open the diagram in full size](images/com.github.thxmasj.backend.identityprovider.Authorization.svg)
+
+`Metadata document fetch`:
+
+![State diagram of a metadata document fetch: the cached document used, or the document fetched, then fetched for the first time or again, refused or unavailable, or a host not allowed](images/com.github.thxmasj.backend.identityprovider.MetadataDocumentFetch.svg)
+
+[Open the diagram in full size](images/com.github.thxmasj.backend.identityprovider.MetadataDocumentFetch.svg)
 
 The entity types, with those of the [HTTP inbox](https://the-backend-project.github.io/backend/inbox/), and how they relate through triggers:
 
@@ -259,11 +326,12 @@ The entity types, with those of the [HTTP inbox](https://the-backend-project.git
 | `POST /token` | The [token endpoint](https://www.rfc-editor.org/rfc/rfc6749#section-3.2), where clients authenticated with HTTP Basic or a client assertion, and public clients named by `client_id` (see [Clients](#clients)), get tokens of the `client_credentials`, `authorization_code`, `refresh_token` and token exchange grants. See the token requests below. |
 | `POST /clients` | Registers a client, e.g. `{"client_id": "orders", "scope": "orders:read orders:write"}`, with an optional `subject`, `grant_types`, `redirect_uris`, `token_endpoint_auth_method`, `jwks`, `claims`, `dpop_bound_access_tokens`, `resource`, `token_exchange_targets` and `default_resource` (see below). A member which is `null` is taken as absent, as many clients send every member they know. Without a `scope` the client has no scopes. Requires an access token with the scope `client-registration`, as a bearer token or by [DPoP](#dpop). Responds with the client's generated `client_secret`, which is shown only this once, unless the client authenticates with `private_key_jwt` or is public (`none`), and with its `subject`, `jwks`, `claims`, `dpop_bound_access_tokens`, `resource`, `token_exchange_targets` and `default_resource` if it has them. |
 | `GET /authorize` | The [authorization endpoint](https://openid.net/specs/openid-connect-core-1_0.html#AuthorizationEndpoint), where users sign in to web apps and public clients, with an optional `idp_hint` naming the upstream provider (see [Several upstream providers](#several-upstream-providers)). Only if an upstream provider is configured. |
+| `POST /authorize/consent` | Where the consent page of a client of a [Client ID Metadata Document](#client-id-metadata-documents) sends the user's answer, `decision=allow` or `deny`. Only with `CLIENT_ID_METADATA_DOCUMENTS=any`. |
 | `GET /callback` | Where the upstream provider redirects users to after they signed in. Only if a single upstream provider is configured with `UPSTREAM_ISSUER`. |
 | `GET /callback/<id>` | Where the upstream provider `<id>` of `UPSTREAMS` redirects users to after they signed in. |
 | `GET /userinfo` | The [UserInfo endpoint](https://openid.net/specs/openid-connect-core-1_0.html#UserInfo), with the access token of a user, as a bearer token or by [DPoP](#dpop). The token must be for the identity provider itself, without an `aud`: a token for a resource is refused (see [Resource indicators](#resource-indicators)). Only if an upstream provider is configured. |
 | `GET /.well-known/jwks.json` | The public keys the tokens are signed with. |
-| `GET /.well-known/oauth-authorization-server` | The [authorization server metadata](https://www.rfc-editor.org/rfc/rfc8414). |
+| `GET /.well-known/oauth-authorization-server` | The [authorization server metadata](https://www.rfc-editor.org/rfc/rfc8414), with `client_id_metadata_document_supported` if [Client ID Metadata Documents](#client-id-metadata-documents) are on. |
 | `GET /.well-known/openid-configuration` | The [OpenID provider metadata](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata), the same as the authorization server metadata. Only if an upstream provider is configured. |
 | `GET /health` | Responds 200 while the process is serving. |
 
@@ -833,6 +901,11 @@ only in the session of a request, where its content parser, the transitions and 
   response against the nonce, and passes on the claims of the user. The upstream provider's code is masked in the
   request stored and in the token request, its tokens in the response, and the client secret of the identity provider
   there and the secret of the cookie never reach an event.
+- The consent page of a client of a [Client ID Metadata Document](#client-id-metadata-documents) has a token generated by
+  the response creator of the authorization request, which is also in a cookie sent with the answer only, and only
+  from the identity provider's own pages (`SameSite=Strict`). The answer is refused with an error page unless its token
+  matches the cookie, so that another site can't answer for the user, and a link can't skip the page. The token never
+  reaches an event: it is masked in the answer stored, as the cookie is.
 - The authorizer of the UserInfo endpoint verifies the access token, and its DPoP proof if it has one, and its `jti` is the entity id of the token
   request with the claims of the user.
 
@@ -937,6 +1010,8 @@ The identity provider is configured by environment variables:
 | `UPSTREAM_<ID>_SCOPE` | As `UPSTREAM_SCOPE`. Default `openid email profile`. |
 | `UPSTREAM_<ID>_NAME` | The name of the provider shown to users, e.g. `Google`. Default the id. |
 | `UPSTREAM_<ID>_KEEP_SUBJECTS` | `true` for the users of the provider to get the `sub` at the provider as it is, rather than `<id>\|<sub>`, as with `UPSTREAM_ISSUER`, except a `sub` starting with the id of another provider and `\|`, whose user isn't signed in. For one provider at most. Default `false`. |
+| `CLIENT_ID_METADATA_DOCUMENTS` | Whether clients may be identified by [Client ID Metadata Documents](#client-id-metadata-documents): `none`, `trusted` for the clients of the hosts of `CLIENT_ID_METADATA_HOSTS` only, or `any` for the clients of any host, whose users are asked unless the host is in `CLIENT_ID_METADATA_HOSTS`. Requires an upstream provider. Default `none`. |
+| `CLIENT_ID_METADATA_HOSTS` | The trusted hosts of the clients of Client ID Metadata Documents, separated by commas, each a host name in lowercase, e.g. `agent.example.com`, or `*.` and a domain, e.g. `*.example.com`, for its subdomains. Required with `trusted`, optional with `any`, and not allowed with `none`. |
 | `UPSTREAM_TIMEOUT_SECONDS` | How long startup waits for each upstream provider to be discovered. Default 120. |
 | `PORT` | Default 8080. |
 | `DATABASE` | `mssql` or `pgsql`. Default `mssql`. |
@@ -1048,13 +1123,24 @@ and a stub upstream provider.
 - The hashes of the refresh tokens are kept for good, one id event for each refresh token issued, as those of client
   assertions are, so that one used again is still found.
 - Signing users in has no session (so `prompt=none` always fails with `login_required`), and no logout.
-- [Public clients](#public-clients) are registered with `POST /clients` only, by a client with the scope
-  `client-registration`: neither
-  [Client ID Metadata Documents](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/), which
-  the MCP authorization spec prefers, nor open dynamic client registration (RFC 7591) are supported yet. Their redirect
+- [Public clients](#public-clients) are registered with `POST /clients`, by a client with the scope
+  `client-registration`, or identified by [Client ID Metadata Documents](#client-id-metadata-documents): open dynamic
+  client registration (RFC 7591) is not supported
+  ([#10](https://github.com/the-backend-project/identity-provider/issues/10)). Their redirect
   URIs are `https` or loopback URIs: private-use URI schemes, e.g. `com.example.app:/callback`, which mobile apps use
   (RFC 8252 section 7.1), are not supported. Nor are single-page apps, as the endpoints send no CORS headers, so a
   browser keeps a page of another origin from reading the token response.
+- The host of a Client ID Metadata Document is resolved and checked to be public before it is fetched, and resolved
+  again by the connection, so a host whose name server answers with a public address first and a private one next (DNS
+  rebinding) could have the identity provider fetch from a private address. Pinning the address checked is not done
+  yet. The response isn't shown to anyone, only validated as a document, which limits what such a fetch reveals.
+- The keys of a client of a Client ID Metadata Document are those in its document, `jwks`: `jwks_uri` is not
+  supported. The token endpoint uses the document as it was last fetched, and doesn't fetch it again when it has
+  expired, so a client whose document no longer exists can redeem its codes and refresh its tokens until the refresh
+  tokens of its sign-in expire.
+- The consent page of a client of a Client ID Metadata Document is shown at every sign-in, as the consent isn't
+  remembered, and the identity provider keeps no session. An answer sent twice, e.g. by going back in the browser, is
+  refused with 422, as the authorization no longer waits for it.
 - The claims of a user are only those the upstream provider gave when the user signed in. The `sub` is made from the
   upstream provider's, so the users get new subjects if the upstream provider is changed, or its id.
 - Accounts can't be linked: a person who signs in with two upstream providers is two users, with two subjects, even

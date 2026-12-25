@@ -26,6 +26,7 @@ import com.github.thxmasj.backend.identityprovider.Clients.Registration;
 import com.github.thxmasj.backend.identityprovider.Replies.Redirect;
 import com.github.thxmasj.backend.identityprovider.Replies.Reply;
 import com.nimbusds.jwt.JWTClaimsSet;
+import java.net.URI;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -62,6 +63,9 @@ public interface Authorizations {
   EntityType Authorization = EntityType.of("Authorization", UUID.fromString("7ff5bfea-81ed-4e10-aa73-e80e69884814"), Authorizations::authorizationTransitions);
 
   enum States implements State {
+    /// The request of a client of a Client ID Metadata Document whose host isn't trusted, waiting for the user to
+    /// allow the client
+    AwaitingConsent,
     Authenticating,
     CodeIssued,
     Redeemed,
@@ -81,6 +85,8 @@ public interface Authorizations {
   /// @param upstream      the id of the upstream provider the user signs in with, or null for the only one, see
   ///                      [Upstream#id()]
   /// @param resource      the resource of the client the access token is for, RFC 8707, or null for none
+  /// @param trust         how far the host of a client id which is the URL of a Client ID Metadata Document is trusted,
+  ///                      [#Trusted], [#ConsentRequired] or [#NotAllowed], or null for a registered client
   record Request(
       String clientId,
       String redirectUri,
@@ -91,8 +97,45 @@ public interface Authorizations {
       String error,
       String errorDescription,
       String upstream,
-      String resource
+      String resource,
+      String trust
   ) {}
+
+  /// The host of the client id of a Client ID Metadata Document is trusted: its users sign in without being asked
+  String Trusted = "trusted";
+  /// The host of the client id of a Client ID Metadata Document isn't trusted: its users are asked to allow the client
+  /// before they sign in
+  String ConsentRequired = "consent";
+  /// The host of the client id of a Client ID Metadata Document may not identify clients: its document isn't fetched
+  String NotAllowed = "not_allowed";
+
+  /// What a user is asked to allow a client of a Client ID Metadata Document whose host isn't trusted: the name the
+  /// document gives it, if any, and the host of its client id, which is all that tells who the client is, as anyone can
+  /// publish a document, draft-ietf-oauth-client-id-metadata-document section 8.5
+  ///
+  /// @param loopback whether the user is redirected back to a program on the user's own machine, which any program
+  ///                 there may be, as it publishes nothing
+  record ConsentPrompt(String clientName, String host, boolean loopback) {}
+
+  /// An authorization request of a client of a Client ID Metadata Document, with the registration of its document, as
+  /// the metadata document fetch passes it on
+  record DocumentClient(Request request, Registration registration) {}
+
+  /// An authorization request whose client is found, to be checked
+  ///
+  /// @param consent what the user is to be asked to allow, or null if the user signs in without being asked
+  record Checking(Request request, UUID authorization, Registration registration, ConsentPrompt consent) {
+
+    Checking withResource(String resource) {
+      return new Checking(Authorizations.withResource(request, resource), authorization, registration, consent);
+    }
+
+  }
+
+  /// An authorization request waiting for the user to allow its client
+  ///
+  /// @param started the request as it is started once the user allows the client
+  record Consent(Started started, ConsentPrompt prompt) {}
 
   /// An authorization request with a valid client and redirect URI, for which the user is to sign in
   ///
@@ -172,7 +215,7 @@ public interface Authorizations {
   );
   /// An authorization request for a resource of a client which may use the authorization code grant. Never stored, as
   /// it chooses the transition of the outcome, by whether the resource is that of a client.
-  EventType<Tuple2<Request, UUID>, Void> AuthorizationForResourceRequested = EventType.of(
+  EventType<Checking, Void> AuthorizationForResourceRequested = EventType.of(
       "Authorization for resource requested",
       UUID.fromString("6e9a2c5f-1b84-4d37-a9e0-3f7c5b1d8e46"),
       DataType.unknown(),
@@ -180,11 +223,51 @@ public interface Authorizations {
   );
   /// An authorization request which names no resource, of a client with a default resource, for which it is. Never
   /// stored, as it chooses the transition of the outcome, by whether the default resource is that of a client.
-  EventType<Tuple2<Request, UUID>, Void> AuthorizationForDefaultResourceRequested = EventType.of(
+  EventType<Checking, Void> AuthorizationForDefaultResourceRequested = EventType.of(
       "Authorization for default resource requested",
       UUID.fromString("348ef6e2-ed43-4248-8249-96518b2da329"),
       DataType.unknown(),
       DataType.none()
+  );
+  /// An authorization request of a client of a Client ID Metadata Document, as the metadata document fetch passes it on
+  /// with the registration of the document. Never stored, as it chooses the transition of the outcome.
+  EventType<DocumentClient, Void> AuthorizationOfDocumentClientRequested = EventType.of(
+      "Authorization of document client requested",
+      UUID.fromString("5c1e8a3f-7d24-4b96-a0e5-2f9b6d4c8a13"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// An authorization request whose client is found, registered or of a metadata document. Never stored, as it chooses
+  /// the transition of the outcome.
+  EventType<Checking, Void> AuthorizationOfClientRequested = EventType.of(
+      "Authorization of client requested",
+      UUID.fromString("e8a4c2f1-9b37-4d50-86e3-1a7f5c9d2b64"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// An authorization request which is valid, to be started, or to wait for the user to allow its client. Never
+  /// stored, as it chooses the transition of the outcome.
+  EventType<Checking, Void> AuthorizationChecked = EventType.of(
+      "Authorization checked",
+      UUID.fromString("2d7f9b4e-6a13-4c85-b0f2-8e3a5d1c7f96"),
+      DataType.unknown(),
+      DataType.none()
+  );
+  /// The user is asked to allow a client of a Client ID Metadata Document whose host isn't trusted
+  EventType<Consent, Consent> ConsentRequested = EventType.of(
+      "Consent requested",
+      UUID.fromString("9a3c7e1d-4f28-4b65-a8d0-6e2b5c9f1a47"),
+      DataType.json(Consent.class)
+  );
+  /// The user allowed the client, which starts the request. Never stored, as the request started is.
+  EventType<Void, Void> ConsentGiven = EventType.of(
+      "Consent given",
+      UUID.fromString("4f8b2d6a-1c95-4e37-9a0f-7d3e5b8c2a61")
+  );
+  /// The user didn't allow the client, which is told so. Never stored, as the error returned is.
+  EventType<Void, Void> ConsentDenied = EventType.of(
+      "Consent denied",
+      UUID.fromString("c6e1a9f4-2b87-4d03-b5e8-3f7a1d9c6b25")
   );
   EventType<Refusal, Refusal> AuthorizationErrorReturned = EventType.of(
       "Authorization error returned",
@@ -290,28 +373,19 @@ public interface Authorizations {
                     refuse(),
                     d -> new Refusal(d.t1().t1().clientId(), "invalid_request", "The client is unknown", null, null)
                 )
-                .when(d -> !registration(d.t2()).redirectsTo(d.t1().t1().redirectUri())).then(
-                    refuse(),
-                    d -> new Refusal(d.t1().t1().clientId(), "invalid_request", "The redirect URI is not registered for the client", null, null)
-                )
-                .when(d -> d.t1().t1().error() != null).then(
-                    returnError(),
-                    d -> refusal(d.t1().t1(), d.t1().t1().error(), d.t1().t1().errorDescription())
-                )
-                .when(d -> !registration(d.t2()).grantTypes().contains(Clients.AuthorizationCode)).then(
-                    returnError(),
-                    d -> refusal(d.t1().t1(), "unauthorized_client", "The client may not use the authorization code grant")
-                )
-                // A public client has no secret to prove that it is the client the code was issued to, so the code is
-                // bound to the client's request by PKCE, RFC 9700 section 2.1.1
-                .when(d -> registration(d.t2()).isPublic() && d.t1().t1().codeChallenge() == null).then(
-                    returnError(),
-                    d -> refusal(d.t1().t1(), "invalid_request", "A public client must send code_challenge, with code_challenge_method S256")
-                )
-                // A request which names no resource is for the default resource of the client, if it has one
-                .when(d -> d.t1().t1().resource() == null && registration(d.t2()).defaultResource() != null).then(forDefaultResource(), d -> tuple(withResource(d.t1().t1(), registration(d.t2()).defaultResource()), d.t1().t2()))
-                .when(d -> d.t1().t1().resource() != null).then(forResource(), Tuple2::t1)
-                .otherwise(authorizationStarted(), d -> started(d.t1().t1()))
+                .otherwise(clientFound(), d -> new Checking(d.t1().t1(), d.t1().t2(), registration(d.t2()), null)),
+            // The client of a metadata document, fetched or cached, whose host may need the user's consent
+            onEvent(AuthorizationOfDocumentClientRequested).to(States.Authenticating)
+                .assemble(c -> new Checking(c.input().request(), c.log().entityId(), c.input().registration(), consentPrompt(c.input())))
+                .otherwise(clientFound(), d -> d)
+        ),
+        States.AwaitingConsent, List.of(
+            onEvent(ConsentGiven).to(States.Authenticating)
+                .assemble((_, log) -> log.one(ConsentRequested).started())
+                .otherwise(authorizationStarted(), d -> d),
+            onEvent(ConsentDenied).to(States.Refused)
+                .assemble((_, log) -> log.one(ConsentRequested).started())
+                .otherwise(returnError(), d -> new Refusal(d.clientId(), "access_denied", "The user did not allow the client", d.redirectUri(), d.state()))
         ),
         States.Authenticating, List.of(
             onEvent(AuthorizationLookedUp).toSelf().assemble((_, log) -> log.one(AuthorizationStarted)).output(d -> d),
@@ -368,6 +442,74 @@ public interface Authorizations {
         .output(d -> d.t1().t1());
   }
 
+  /// Checks an authorization request whose client is found
+  private static TransitionModel<Checking, Void> clientFound() {
+    return onEvent(AuthorizationOfClientRequested).to(States.Authenticating)
+        .assembleInput()
+        .when(d -> !d.registration().redirectsTo(d.request().redirectUri())).then(
+            refuse(),
+            d -> new Refusal(d.request().clientId(), "invalid_request", "The redirect URI is not registered for the client", null, null)
+        )
+        .when(d -> d.request().error() != null).then(
+            returnError(),
+            d -> refusal(d.request(), d.request().error(), d.request().errorDescription())
+        )
+        .when(d -> !d.registration().grantTypes().contains(Clients.AuthorizationCode)).then(
+            returnError(),
+            d -> refusal(d.request(), "unauthorized_client", "The client may not use the authorization code grant")
+        )
+        // A public client has no secret to prove that it is the client the code was issued to, so the code is bound to
+        // the client's request by PKCE, RFC 9700 section 2.1.1
+        .when(d -> d.registration().isPublic() && d.request().codeChallenge() == null).then(
+            returnError(),
+            d -> refusal(d.request(), "invalid_request", "A public client must send code_challenge, with code_challenge_method S256")
+        )
+        // A request which names no resource is for the default resource of the client, if it has one
+        .when(d -> d.request().resource() == null && d.registration().defaultResource() != null).then(forDefaultResource(), d -> d.withResource(d.registration().defaultResource()))
+        .when(d -> d.request().resource() != null).then(forResource(), d -> d)
+        .otherwise(checked(), d -> d);
+  }
+
+  /// Starts a valid request, or asks the user to allow its client first, if its host isn't trusted
+  private static TransitionModel<Checking, Void> checked() {
+    return onEvent(AuthorizationChecked).to(States.Authenticating)
+        .assembleInput()
+        .when(d -> d.consent() != null).then(consentRequested(), d -> new Consent(started(d.request()), d.consent()))
+        .otherwise(authorizationStarted(), d -> started(d.request()));
+  }
+
+  /// The user is shown the consent page by the response creator, which sends the user's answer to the authorization
+  private static TransitionModel<Consent, Consent> consentRequested() {
+    return onEvent(ConsentRequested).to(States.AwaitingConsent)
+        .assemble(c -> tuple(c.input(), c.log().entityId()))
+        .trigger(Replies.ReplyCreated).with(d -> Reply.json(200, consent(d.t2(), d.t1().prompt()))).on(Request).identifiedBy(entityIdFromSession())
+        .output(d -> d.t1().t1());
+  }
+
+  /// What the user is asked to allow, if the request is of a client of a metadata document whose host isn't trusted
+  private static ConsentPrompt consentPrompt(DocumentClient client) {
+    if (!ConsentRequired.equals(client.request().trust()))
+      return null;
+    return new ConsentPrompt(
+        client.registration().clientName(),
+        URI.create(client.request().clientId()).getHost(),
+        Clients.isLoopbackRedirectUri(client.request().redirectUri())
+    );
+  }
+
+  /// The reply to a request waiting for the user's consent, which the response creator makes the consent page of
+  private static Map<String, Object> consent(UUID authorization, ConsentPrompt prompt) {
+    var consent = new LinkedHashMap<String, Object>();
+    if (prompt.clientName() != null)
+      consent.put("client_name", prompt.clientName());
+    consent.put("host", prompt.host());
+    consent.put("loopback", prompt.loopback());
+    var reply = new LinkedHashMap<String, Object>();
+    reply.put("authorization", authorization.toString());
+    reply.put("consent", consent);
+    return reply;
+  }
+
   /// The user is redirected to the upstream provider by the response creator, with the authorization as state
   private static TransitionModel<Started, Started> authorizationStarted() {
     return onEvent(AuthorizationStarted).to(States.Authenticating)
@@ -377,33 +519,33 @@ public interface Authorizations {
   }
 
   /// Starts a request for a resource, which must be that of a client, RFC 8707 section 2
-  private static TransitionModel<Tuple2<Request, UUID>, Void> forResource() {
+  private static TransitionModel<Checking, Void> forResource() {
     return onEvent(AuthorizationForResourceRequested).to(States.Authenticating)
         .assembleInput()
-        .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(Clients.ResourceClaimed, d.t1().resource()))
+        .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(Clients.ResourceClaimed, d.request().resource()))
         // isRejected() marks a rejected read of an unknown resource as handled
         .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
             returnError(),
-            d -> refusal(d.t1().t1(), "invalid_target", "The resource is unknown")
+            d -> refusal(d.t1().request(), "invalid_target", "The resource is unknown")
         )
-        .otherwise(authorizationStarted(), d -> started(d.t1().t1()));
+        .otherwise(checked(), Tuple2::t1);
   }
 
   /// Starts a request for the default resource of the client, which must be that of a client
-  private static TransitionModel<Tuple2<Request, UUID>, Void> forDefaultResource() {
+  private static TransitionModel<Checking, Void> forDefaultResource() {
     return onEvent(AuthorizationForDefaultResourceRequested).to(States.Authenticating)
         .assembleInput()
-        .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(Clients.ResourceClaimed, d.t1().resource()))
+        .trigger(Clients.ClientLookedUp).on(Client).identifiedBy(d -> idEvent(Clients.ResourceClaimed, d.request().resource()))
         // isRejected() marks a rejected read of an unknown resource as handled
         .when(d -> d.t2().isRejected() || !d.t2().isAccepted()).then(
             returnError(),
-            d -> refusal(d.t1().t1(), "invalid_target", "The default resource of the client is unknown")
+            d -> refusal(d.t1().request(), "invalid_target", "The default resource of the client is unknown")
         )
-        .otherwise(authorizationStarted(), d -> started(d.t1().t1()));
+        .otherwise(checked(), Tuple2::t1);
   }
 
   private static Request withResource(Request request, String resource) {
-    return new Request(request.clientId(), request.redirectUri(), request.scope(), request.state(), request.nonce(), request.codeChallenge(), request.error(), request.errorDescription(), request.upstream(), resource);
+    return new Request(request.clientId(), request.redirectUri(), request.scope(), request.state(), request.nonce(), request.codeChallenge(), request.error(), request.errorDescription(), request.upstream(), resource, request.trust());
   }
 
   /// A request with an invalid client or redirect URI, which is answered with an error page. As many of them may be

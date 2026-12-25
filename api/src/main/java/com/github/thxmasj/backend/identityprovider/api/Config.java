@@ -31,6 +31,7 @@ import java.util.stream.Stream;
 /// @param upstreams       the OpenID Connect providers users sign in with, none if users can't sign in
 /// @param upstreamTimeout how long serving waits at startup for each upstream provider to be discovered, as it may be
 ///                        starting itself, e.g. from zero instances
+/// @param metadataDocuments which clients identified by Client ID Metadata Documents are accepted
 public record Config(
     int port,
     String database,
@@ -42,7 +43,8 @@ public record Config(
     BootstrapClient bootstrapClient,
     List<ImportedClient> clients,
     List<Upstream> upstreams,
-    Duration upstreamTimeout
+    Duration upstreamTimeout,
+    MetadataDocumentPolicy metadataDocuments
 ) {
 
   /// The schema, unless `DATABASE_SCHEMA` gives another
@@ -94,7 +96,7 @@ public record Config(
     // Refused rather than ignored, so that the tokens of a deployment which had it don't lose their audience unseen
     if (env.containsKey("TOKEN_AUDIENCE"))
       throw new IllegalArgumentException("Environment variable TOKEN_AUDIENCE is no longer supported: give the clients a default_resource instead");
-    return new Config(
+    var config = new Config(
         Integer.parseInt(env.getOrDefault("PORT", "8080")),
         database,
         DatabaseClient.Config.fromEnvironment(env, database),
@@ -105,8 +107,34 @@ public record Config(
         bootstrapClient(env),
         importedClients(env),
         upstreams(env),
-        upstreamTimeout(env)
+        upstreamTimeout(env),
+        metadataDocuments(env)
     );
+    if (config.metadataDocuments().enabled() && config.upstreams().isEmpty())
+      throw new IllegalArgumentException("Environment variable CLIENT_ID_METADATA_DOCUMENTS requires an upstream provider, as the clients of documents only sign users in");
+    return config;
+  }
+
+  /// Which clients identified by Client ID Metadata Documents are accepted: by `CLIENT_ID_METADATA_DOCUMENTS`, `none`,
+  /// the default, `trusted` or `any`, and the trusted hosts of `CLIENT_ID_METADATA_HOSTS`, separated by commas, whose
+  /// clients sign users in without asking them
+  static MetadataDocumentPolicy metadataDocuments(Map<String, String> env) {
+    String value = env.getOrDefault("CLIENT_ID_METADATA_DOCUMENTS", "none");
+    MetadataDocumentPolicy.Mode mode = switch (value) {
+      case "none" -> MetadataDocumentPolicy.Mode.None;
+      case "trusted" -> MetadataDocumentPolicy.Mode.Trusted;
+      case "any" -> MetadataDocumentPolicy.Mode.Any;
+      default -> throw new IllegalArgumentException("Environment variable CLIENT_ID_METADATA_DOCUMENTS must be none, trusted or any");
+    };
+    String hostsValue = env.get("CLIENT_ID_METADATA_HOSTS");
+    List<String> hosts = hostsValue == null || hostsValue.isBlank() ? List.of() : Stream.of(hostsValue.split(",", -1)).map(String::strip).toList();
+    if (hosts.stream().anyMatch(host -> !MetadataDocumentPolicy.isValidHost(host)))
+      throw new IllegalArgumentException("Environment variable CLIENT_ID_METADATA_HOSTS must be a comma separated list of host names in lowercase, e.g. agent.example.com, or *. and a domain, e.g. *.example.com");
+    if (mode == MetadataDocumentPolicy.Mode.None && !hosts.isEmpty())
+      throw new IllegalArgumentException("Environment variable CLIENT_ID_METADATA_HOSTS has no effect unless CLIENT_ID_METADATA_DOCUMENTS is trusted or any");
+    if (mode == MetadataDocumentPolicy.Mode.Trusted && hosts.isEmpty())
+      throw new IllegalArgumentException("Environment variable CLIENT_ID_METADATA_HOSTS is required with CLIENT_ID_METADATA_DOCUMENTS trusted");
+    return new MetadataDocumentPolicy(mode, hosts);
   }
 
   /// The upstream providers: those `UPSTREAMS` lists, the only one of `UPSTREAM_ISSUER`, or none

@@ -67,7 +67,7 @@ final class ClientAssertions {
       JWTClaimsSet claims = signed.getJWTClaimsSet();
       String issuer = claims.getIssuer();
       String type = signed.getHeader().getType() != null ? signed.getHeader().getType().getType() : null;
-      return Clients.isValidClientId(issuer) && issuer.equals(claims.getSubject()) ? new Assertion(jwt, type, issuer, claims) : null;
+      return (Clients.isValidClientId(issuer) || Clients.isMetadataDocumentClientId(issuer)) && issuer.equals(claims.getSubject()) ? new Assertion(jwt, type, issuer, claims) : null;
     } catch (ParseException e) {
       return null;
     }
