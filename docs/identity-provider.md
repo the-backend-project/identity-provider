@@ -216,7 +216,11 @@ trusts clients by their host, as other providers do, by a list of hosts, an allo
   allows the client, the sign-in goes on with the upstream provider, and if not, the client is told `access_denied` at
   its redirect URI. The answer is only taken from the page shown, in the browser it was shown in (see
   [Credentials](#credentials)), and the page may not be framed by other sites. The user is asked at every sign-in, as
-  the identity provider keeps no session. As the redirect URI of such a client is anyone's who publishes a document,
+  the identity provider keeps no session. A user who clicks twice sends the answer twice, and the browser shows the
+  response of the last, so an answer repeated is answered as the first was, `Consent answered again`: allowing the
+  client again sends the user to the upstream provider again, while the authorization waits for the user to sign in,
+  and cancelling again tells the client `access_denied` again. Another answer than the first, or one after the user
+  signed in, is answered with an error page, `Consent already answered`. As the redirect URI of such a client is anyone's who publishes a document,
   an invalid request, e.g. without PKCE, with another `response_type` or with `prompt=none`, is answered with an error
   page rather than told the client at its redirect URI before the user allows the client, so that the identity
   provider isn't an open redirector (RFC 9700 section 4.11.2).
@@ -1156,8 +1160,7 @@ and a stub upstream provider.
   expired, so a client whose document no longer exists can redeem its codes and refresh its tokens until the refresh
   tokens of its sign-in expire.
 - The consent page of a client of a Client ID Metadata Document is shown at every sign-in, as the consent isn't
-  remembered, and the identity provider keeps no session. An answer sent twice, e.g. by going back in the browser, is
-  refused with 422, as the authorization no longer waits for it.
+  remembered, and the identity provider keeps no session.
 - The claims of a user are only those the upstream provider gave when the user signed in. The `sub` is made from the
   upstream provider's, so the users get new subjects if the upstream provider is changed, or its id.
 - Accounts can't be linked: a person who signs in with two upstream providers is two users, with two subjects, even

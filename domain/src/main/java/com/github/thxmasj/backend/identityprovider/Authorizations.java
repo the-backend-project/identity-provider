@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 
 /// Sign-in with the OpenID Connect authorization code flow. Every authorization request is an entity of its own, which
 /// records the request of the client, the user who signed in, and the redemption of the code issued to the client.
@@ -141,6 +142,13 @@ public interface Authorizations {
   /// @param tokenHash the hash of the token of the consent page, which the answer must have, so that only the page shown
   ///                  can answer, of which only the hash is stored
   record Consent(Started started, ConsentPrompt prompt, String tokenHash) {}
+
+  /// An answer to the consent page after the authorization has left [States#AwaitingConsent], e.g. by a user who clicked
+  /// twice, whose browser shows the response of the last answer
+  ///
+  /// @param consent the consent requested, or null if the authorization never asked for it
+  /// @param repeat  the reply to the first answer, again, if the answer is the same and can be repeated, or null
+  record LateAnswer(String tokenHash, Consent consent, Reply repeat) {}
 
   /// An authorization request with a valid client and redirect URI, for which the user is to sign in
   ///
@@ -288,6 +296,22 @@ public interface Authorizations {
       UUID.fromString("7b3e9f1a-5d42-4c86-a0e7-2c8f6b1d4e93"),
       DataType.json(Refusal.class)
   );
+  /// The answer to the consent page repeated, e.g. by a user who clicked twice, with the reply to the first answer, as
+  /// the browser shows the response of the last: the redirect to the upstream provider again, as the authorization
+  /// still waits for the user to sign in, or the redirect to the client with `access_denied`
+  EventType<LateAnswer, Started> ConsentAnsweredAgain = EventType.of(
+      "Consent answered again",
+      UUID.fromString("8d4c4921-ff67-474d-a6b3-dfb38530247f"),
+      DataType.unknown(),
+      DataType.json(Started.class)
+  );
+  /// An answer to the consent page which can't be repeated, as it is another than the first, or the user has signed in
+  /// since, which is answered with an error page
+  EventType<Refusal, Refusal> ConsentAlreadyAnswered = EventType.of(
+      "Consent already answered",
+      UUID.fromString("df77dddc-05d4-451a-9356-2172a17f7f3d"),
+      DataType.json(Refusal.class)
+  );
   EventType<Refusal, Refusal> AuthorizationErrorReturned = EventType.of(
       "Authorization error returned",
       UUID.fromString("f8c88b2c-e9c9-4067-98a0-7ff11b000568"),
@@ -412,6 +436,9 @@ public interface Authorizations {
                 })
         ),
         States.Authenticating, List.of(
+            // The user is still to sign in, so allowing the client again sends the user to the upstream provider again
+            lateAnswer(ConsentGiven, log -> Reply.json(200, started(log.entityId(), log.one(AuthorizationStarted).upstream()))),
+            lateAnswer(ConsentDenied),
             onEvent(AuthorizationLookedUp).toSelf().assemble((_, log) -> log.one(AuthorizationStarted)).output(d -> d),
             onEvent(UserAuthenticated).to(States.CodeIssued)
                 .assemble(c -> tuple(authenticated(c.input(), c.timestamp().toEpochSecond()), c.log().one(AuthorizationStarted), c.entityId(), c.input().code()))
@@ -426,6 +453,8 @@ public interface Authorizations {
         ),
         // A code can be redeemed once, whether or not the token request redeeming it succeeds
         States.CodeIssued, List.of(
+            lateAnswer(ConsentGiven),
+            lateAnswer(ConsentDenied),
             onEvent(CodeLookedUp).toSelf().assemble((_, log) -> new Granted(log.one(AuthorizationStarted), log.one(UserAuthenticated))).output(d -> d),
             onEvent(CodeRedeemed).to(States.Redeemed)
                 .assemble((_, log) -> new Granted(log.one(AuthorizationStarted), log.one(UserAuthenticated)))
@@ -433,8 +462,10 @@ public interface Authorizations {
             // Redeemed by a client of the refresh token grant, whose tokens are issued with a refresh token
             rotate(CodeRedeemedWithRefreshToken)
         ),
-        States.Redeemed, List.of(),
+        States.Redeemed, List.of(lateAnswer(ConsentGiven), lateAnswer(ConsentDenied)),
         States.Refreshable, List.of(
+            lateAnswer(ConsentGiven),
+            lateAnswer(ConsentDenied),
             onEvent(RefreshTokenLookedUp).toSelf().assemble((_, log) -> family(log)).output(d -> d),
             onEvent(RedeemedCodeLookedUp).toSelf().assemble((_, log) -> family(log)).output(d -> d),
             rotate(TokenRefreshed),
@@ -442,9 +473,15 @@ public interface Authorizations {
                 .assembleInput()
                 .output(d -> d)
         ),
-        States.Revoked, List.of(),
-        States.Refused, List.of(),
-        States.Failed, List.of()
+        States.Revoked, List.of(lateAnswer(ConsentGiven), lateAnswer(ConsentDenied)),
+        // A refused authorization which requested consent was refused by the user, who is told the client so again
+        States.Refused, List.of(
+            lateAnswer(ConsentGiven),
+            lateAnswer(ConsentDenied, log -> log.lastIfExists(AuthorizationErrorReturned)
+                .map(refusal -> Reply.json(302, error(refusal.redirectUri(), refusal.state(), refusal.error(), refusal.description())))
+                .orElse(null))
+        ),
+        States.Failed, List.of(lateAnswer(ConsentGiven), lateAnswer(ConsentDenied))
     );
   }
 
@@ -510,6 +547,61 @@ public interface Authorizations {
 
   private static Refusal answerRefusal(Consent consent) {
     return new Refusal(consent.started().clientId(), "invalid_request", "The answer is not of the consent page shown", null, null);
+  }
+
+  /// An answer to the consent page after the authorization has left [States#AwaitingConsent], in a state where it is
+  /// the same as the first answer if the reply to the first can be repeated: refused if its token isn't that of the
+  /// page shown, or the authorization never requested consent, answered as the first answer was if it is the same, and
+  /// otherwise with an error page
+  ///
+  /// @param repeat the reply to the first answer, if the answer is the same, from the event log, or null if it isn't
+  private static TransitionModel<String, Void> lateAnswer(EventType<String, Void> answer, Function<EventLog, Reply> repeat) {
+    return onEvent(answer).toSelf()
+        .assemble(c -> {
+          Consent consent = c.log().lastIfExists(ConsentRequested).orElse(null);
+          return new LateAnswer(c.input(), consent, consent != null ? repeat.apply(c.log()) : null);
+        })
+        .when(d -> !isOfPage(d)).then(consentAnswerRefused(), Authorizations::answerRefusal)
+        .when(d -> d.repeat() != null).then(consentAnsweredAgain(), d -> d)
+        .otherwise(consentAlreadyAnswered(), Authorizations::alreadyAnswered);
+  }
+
+  /// An answer to the consent page after the authorization has left [States#AwaitingConsent], in a state where no
+  /// answer can be repeated: refused as above, and otherwise answered with an error page
+  private static TransitionModel<String, Void> lateAnswer(EventType<String, Void> answer) {
+    return onEvent(answer).toSelf()
+        .assemble(c -> new LateAnswer(c.input(), c.log().lastIfExists(ConsentRequested).orElse(null), null))
+        .when(d -> !isOfPage(d)).then(consentAnswerRefused(), Authorizations::answerRefusal)
+        .otherwise(consentAlreadyAnswered(), Authorizations::alreadyAnswered);
+  }
+
+  /// Whether a late answer is of the page shown, which the authorization requested consent with
+  private static boolean isOfPage(LateAnswer answer) {
+    return answer.consent() != null && isOfPage(answer.tokenHash(), answer.consent());
+  }
+
+  private static Refusal answerRefusal(LateAnswer answer) {
+    return answer.consent() != null ?
+        answerRefusal(answer.consent()) :
+        new Refusal(null, "invalid_request", "The authorization has no consent page", null, null);
+  }
+
+  private static Refusal alreadyAnswered(LateAnswer answer) {
+    return new Refusal(answer.consent().started().clientId(), "invalid_request", "The consent page has been answered already", null, null);
+  }
+
+  private static TransitionModel<LateAnswer, Started> consentAnsweredAgain() {
+    return onEvent(ConsentAnsweredAgain).toSelf()
+        .assembleInput()
+        .trigger(Replies.ReplyCreated).with(LateAnswer::repeat).on(Request).identifiedBy(entityIdFromSession())
+        .output(d -> d.t1().consent().started());
+  }
+
+  private static TransitionModel<Refusal, Refusal> consentAlreadyAnswered() {
+    return onEvent(ConsentAlreadyAnswered).toSelf()
+        .assembleInput()
+        .trigger(Replies.ReplyCreated).with(d -> Reply.error(400, d.error(), d.description())).on(Request).identifiedBy(entityIdFromSession())
+        .output(Tuple2::t1);
   }
 
   /// An answer refused, which is answered with an error page, and is a warning, as it may be an attempt to answer for

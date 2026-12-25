@@ -279,26 +279,81 @@ public class MetadataDocumentsTest {
     }
   }
 
-  /// An answer sent again, e.g. by a user clicking twice, finds the authorization no longer waiting for it, which the
-  /// inbox answers as any request its entity refuses, with 422
+  /// A user who clicks Continue twice sends the answer twice, with the cookie of the page both times, and the browser
+  /// shows the response of the last: it sends the user to the upstream provider again, as the authorization still waits
+  /// for the user to sign in, with a sign-in cookie which replaces that of the first, so the sign-in goes on
   @Test
-  public void whenTheAnswerIsSentAgainThenItIsRefused() throws Exception {
-    String clientId = "https://untrusted.example.net/twice";
-    documents.serve(clientId, document(clientId, "Twice", List.of(appRedirectUri.toString()), Map.of()), null);
+  public void whenTheUserAllowsTwiceThenTheLastAnswerSignsIn() throws Exception {
+    Page page = consentPage("https://untrusted.example.net/twice");
+    upstream.signInAs(new UpstreamStub.User("twice-user", "ivan@example.com", "Ivan"));
+    assertThat(send(page.answer("allow")).statusCode()).isEqualTo(302);
+
+    var browser = new CookieJar();
+    HttpResponse<String> again = browser.send(page.answer("allow"));
+
+    assertThat(again.statusCode()).isEqualTo(302);
+    code(follow(browser, URI.create(issuer + Endpoints.consentPath), again));
+  }
+
+  /// Clicking Cancel twice tells the client `access_denied` again
+  @Test
+  public void whenTheUserCancelsTwiceThenTheClientIsToldAccessDeniedAgain() throws Exception {
+    Page page = consentPage("https://untrusted.example.net/cancel-twice");
+    assertThat(send(page.answer("deny")).statusCode()).isEqualTo(302);
+
+    HttpResponse<String> again = send(page.answer("deny"));
+
+    assertThat(again.statusCode()).isEqualTo(302);
+    URI location = URI.create(again.headers().firstValue("Location").orElseThrow());
+    assertThat(location.getHost()).isEqualTo(appRedirectUri.getHost());
+    assertThat(Form.parse(location.getRawQuery().getBytes(UTF_8))).containsEntry("error", "access_denied").containsEntry("state", "a-state");
+  }
+
+  /// A second answer which isn't the first, or comes after the user signed in, can't be repeated, and is answered with
+  /// an error page rather than a bare refusal, and one with another token than that of the page is refused
+  @Test
+  public void whenTheSecondAnswerCannotBeRepeatedThenItIsAnErrorPage() throws Exception {
+    Page changed = consentPage("https://untrusted.example.net/changed");
+    assertThat(send(changed.answer("allow")).statusCode()).isEqualTo(302);
+    assertErrorPage(send(changed.answer("deny")), "answered already");
+    assertErrorPage(send(changed.withToken("made-up").answer("allow")), "not of the consent page");
+
+    Page signedIn = consentPage("https://untrusted.example.net/signed-in");
+    upstream.signInAs(new UpstreamStub.User("signed-in-user", "judy@example.com", "Judy"));
+    var browser = new CookieJar();
+    code(follow(browser, URI.create(issuer + Endpoints.consentPath), browser.send(signedIn.answer("allow"))));
+    assertErrorPage(send(signedIn.answer("allow")), "answered already");
+  }
+
+  /// A consent page of a client, as the browser has it: the authorization, the token and the cookie of the page
+  private record Page(String authorization, String token, String cookie) {
+
+    Page withToken(String token) {
+      return new Page(authorization, token, Endpoints.consentCookieName(authorization) + "=" + token);
+    }
+
+    HttpRequest answer(String decision) {
+      return HttpRequest.newBuilder(URI.create(issuer + Endpoints.consentPath))
+          .header("Content-Type", "application/x-www-form-urlencoded")
+          .header("Cookie", cookie)
+          .POST(BodyPublishers.ofString("authorization=" + authorization + "&token=" + URLEncoder.encode(token, UTF_8) + "&decision=" + decision))
+          .build();
+    }
+
+  }
+
+  private static Page consentPage(String clientId) throws IOException, InterruptedException {
+    documents.serve(clientId, document(clientId, "Agent", List.of(appRedirectUri.toString()), Map.of()), null);
     HttpResponse<String> page = send(HttpRequest.newBuilder(authorizeUri(clientId, appRedirectUri.toString())).GET().build());
-    String cookie = page.headers().firstValue("Set-Cookie").orElseThrow().split(";")[0];
+    assertThat(page.statusCode()).as(page.body()).isEqualTo(200);
     Map<String, String> fields = hiddenFields(page.body());
-    HttpRequest answer = HttpRequest.newBuilder(URI.create(issuer + Endpoints.consentPath))
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .header("Cookie", cookie)
-        .POST(BodyPublishers.ofString("authorization=" + fields.get("authorization") + "&token=" + URLEncoder.encode(fields.get("token"), UTF_8) + "&decision=allow"))
-        .build();
-    assertThat(send(answer).statusCode()).isEqualTo(302);
+    return new Page(fields.get("authorization"), fields.get("token"), page.headers().firstValue("Set-Cookie").orElseThrow().split(";")[0]);
+  }
 
-    HttpResponse<String> again = send(answer);
-
-    assertThat(again.statusCode()).isEqualTo(422);
-    assertThat(again.headers().firstValue("Location")).isEmpty();
+  private static void assertErrorPage(HttpResponse<String> response, String text) {
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
+    assertThat(response.headers().firstValue("Location")).isEmpty();
+    assertThat(response.body()).contains(text);
   }
 
   /// A client redirecting to the user's own machine, which any program there may be, is warned of on the page, and the
