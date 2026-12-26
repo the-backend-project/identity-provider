@@ -12,14 +12,17 @@ import com.github.thxmasj.backend.identityprovider.MetadataDocuments;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.ConnectException;
+import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
-import java.net.UnknownHostException;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -29,6 +32,8 @@ public class MetadataDocumentClientTest {
 
   private static HttpServer server;
   private static String base;
+  /// Counted down when the client closes the connection of the slow body
+  private static final CountDownLatch slowClosed = new CountDownLatch(1);
 
   @BeforeAll
   public static void setUp() throws IOException {
@@ -61,8 +66,11 @@ public class MetadataDocumentClientTest {
           body.flush();
           Thread.sleep(500);
         }
-      } catch (IOException | InterruptedException e) {
-        // The client gave up, as it should
+      } catch (IOException e) {
+        // The client gave up, and closed the connection, as it should
+        slowClosed.countDown();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
       }
       exchange.close();
     });
@@ -106,48 +114,36 @@ public class MetadataDocumentClientTest {
   }
 
   /// The deadline is of the whole response, so a server that sends its headers at once and its body slowly can't hold
-  /// the request, and a shorter wait of the caller is kept
+  /// the request, and a shorter wait of the caller is kept. The request cancelled, its connection is closed.
   @Test
-  public void whenTheBodyIsSentSlowlyThenTheRequestIsCancelledAtTheDeadline() {
+  public void whenTheBodyIsSentSlowlyThenTheRequestIsCancelledAtTheDeadline() throws InterruptedException {
     long start = System.nanoTime();
 
     assertThatThrownBy(() -> new MetadataDocumentClient(true).exchange(new HttpRequest<>(HttpRequest.Method.GET, URI.create(base + "/slow"), Headers.of(), null), Duration.ofSeconds(1)).block())
         .hasMessageContaining("didn't arrive within 1000 ms");
 
     assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(4));
+    assertThat(slowClosed.await(5, TimeUnit.SECONDS)).as("the connection is closed").isTrue();
   }
 
-  /// Hosts are resolved on a pool of their own, so a name server that never answers holds only its threads: the deadline
-  /// gives up waiting for the lookup, and a fetch that finds the pool and its queue full is refused at once, while the
-  /// hosts listed as trusted, on a pool of theirs, are still resolved, though not those trusted by `*.` and a domain
+  /// Hosts are resolved asynchronously, so lookups that a name server never answers hold no threads: the deadline gives
+  /// up waiting for them, and other documents are fetched meanwhile, however many such lookups there are
   @Test
-  public void whenTheNameServerDoesNotAnswerThenTheLookupsHoldOnlyTheirOwnThreads() throws Exception {
-    var answer = new CountDownLatch(1);
-    var client = new MetadataDocumentClient(true, host -> {
-      if (host.equals("127.0.0.1"))
-        return new InetAddress[] {InetAddress.getLoopbackAddress()};
-      try {
-        answer.await();
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
-      throw new UnknownHostException(host);
-    }, new MetadataDocumentPolicy(MetadataDocumentPolicy.Mode.Any, List.of("127.0.0.1:" + server.getAddress().getPort(), "*.wild.example.com")), 1, 1);
-    try {
-      var first = client.exchange(new HttpRequest<>(HttpRequest.Method.GET, URI.create("https://slow.example.com/a"), Headers.of(), null), Duration.ofMillis(500)).toFuture();
-      var second = client.exchange(new HttpRequest<>(HttpRequest.Method.GET, URI.create("https://slow.example.com/b"), Headers.of(), null), Duration.ofSeconds(5)).toFuture();
+  public void whenTheNameServerDoesNotAnswerThenOtherDocumentsAreStillFetched() throws IOException {
+    // A name server that receives the queries and never answers them
+    try (var nameServer = new DatagramSocket(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))) {
+      var client = new MetadataDocumentClient(true, (InetSocketAddress) nameServer.getLocalSocketAddress());
+      var waiting = IntStream.range(0, 100)
+          .mapToObj(i -> client.exchange(new HttpRequest<>(HttpRequest.Method.GET, URI.create("https://unanswered-" + i + ".example.com/a"), Headers.of(), null), Duration.ofSeconds(5)).toFuture())
+          .toList();
       long start = System.nanoTime();
 
-      assertThatThrownBy(() -> fetch(client, "https://slow.example.com/c")).hasMessageContaining("too many documents are being fetched");
-      assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(1));
-      assertThatThrownBy(first::get).hasMessageContaining("didn't arrive within 500 ms");
-      // The hosts listed as trusted are resolved on a pool of their own, which the others can't fill
       assertThat(fetch(client, base + "/client.json").statusCode()).isEqualTo(200);
-      // but not those trusted by *. and a domain, below which anyone may name any number of hosts to fill it with
-      assertThatThrownBy(() -> fetch(client, "https://made-up.wild.example.com/c")).hasMessageContaining("too many documents are being fetched");
-      second.cancel(true);
-    } finally {
-      answer.countDown();
+      assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(2));
+      assertThat(waiting).noneMatch(CompletableFuture::isDone);
+      assertThatThrownBy(() -> client.exchange(new HttpRequest<>(HttpRequest.Method.GET, URI.create("https://unanswered.example.com/a"), Headers.of(), null), Duration.ofMillis(500)).block())
+          .hasMessageContaining("didn't arrive within 500 ms");
+      waiting.forEach(f -> f.cancel(true));
     }
   }
 
@@ -181,19 +177,6 @@ public class MetadataDocumentClientTest {
     assertThat(any.trust("https://evil-agent.example.com/client.json")).isEqualTo(Authorizations.ConsentRequired);
     assertThat(trusted.trust("https://evil-agent.example.com/client.json")).isEqualTo(Authorizations.NotAllowed);
     assertThat(trusted.trust("https://agent.example.com.evil.net/client.json")).isEqualTo(Authorizations.NotAllowed);
-  }
-
-  /// Only a trusted host listed as it is, with its port, is listed, not those below a domain trusted by `*.`, though they
-  /// are trusted
-  @Test
-  public void whenTheHostIsTrustedByADomainThenItIsNotListed() {
-    var policy = new MetadataDocumentPolicy(MetadataDocumentPolicy.Mode.Any, List.of("agent.example.com", "dev.example.com:8443", "*.example.org"));
-
-    assertThat(policy.isTrustedHostListed("https://agent.example.com/client.json")).isTrue();
-    assertThat(policy.isTrustedHostListed("https://dev.example.com:8443/client.json")).isTrue();
-    assertThat(policy.isTrustedHostListed("https://dev.example.com/client.json")).isFalse();
-    assertThat(policy.isTrustedHostListed("https://a.example.org/client.json")).isFalse();
-    assertThat(policy.trust("https://a.example.org/client.json")).isEqualTo(Authorizations.Trusted);
   }
 
   /// A trusted host is trusted on port 443 only, unless it is listed with another port, as the server on another port of

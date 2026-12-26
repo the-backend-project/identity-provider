@@ -1,224 +1,197 @@
 package com.github.thxmasj.backend.identityprovider.api;
 
-import com.github.thxmasj.backend.http.Headers;
 import com.github.thxmasj.backend.http.HttpRequest;
 import com.github.thxmasj.backend.http.HttpResponse;
 import com.github.thxmasj.backend.http.outbox.HttpClient;
+import com.github.thxmasj.backend.http.outbox.NettyHttpClient;
+import com.github.thxmasj.backend.http.outbox.NettyHttpClientBuilder;
 import com.github.thxmasj.backend.identityprovider.MetadataDocuments;
-import java.io.ByteArrayOutputStream;
+import io.netty.channel.ChannelOption;
+import io.netty.channel.EventLoop;
+import io.netty.resolver.AbstractAddressResolver;
+import io.netty.resolver.AddressResolver;
+import io.netty.resolver.NameResolver;
+import io.netty.resolver.dns.DnsAddressResolverGroup;
+import io.netty.resolver.dns.DnsNameResolverBuilder;
+import io.netty.resolver.dns.SingletonDnsServerAddressStreamProvider;
+import io.netty.util.concurrent.EventExecutor;
+import io.netty.util.concurrent.Future;
+import io.netty.util.concurrent.Promise;
 import java.net.ConnectException;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
-import java.net.http.HttpResponse.BodySubscriber;
-import java.nio.ByteBuffer;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
-import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Flow;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
 import reactor.core.publisher.Mono;
 
 /// The HTTP client the Client ID Metadata Documents are fetched with, which a client id makes the identity provider
 /// call, so it is kept from calling anything but a public web server, draft-ietf-oauth-client-id-metadata-document
 /// section 8.6 (SSRF): it fetches `https` URLs only, refuses a host with an address which isn't public, e.g. of the
 /// loopback, a private network, a link-local network such as that of cloud metadata services, or a multicast group,
-/// follows no redirects, waits 5 seconds at most for the whole response, its body included, and reads at most
-/// [MetadataDocuments#MaxDocumentBytes] bytes.
+/// follows no redirects, uses no proxy, waits 5 seconds at most for the whole response, its body included, and reads at
+/// most [MetadataDocuments#MaxDocumentBytes] bytes.
 ///
-/// The host is resolved on a small pool of threads of its own, with a short queue, so that hosts whose name servers
-/// are slow or never answer can't hold the threads the rest of the identity provider, e.g. the database driver, blocks
-/// on: a lookup can't be interrupted, so the deadline of a fetch only gives up waiting for it, and a fetch that finds
-/// the pool and its queue full is refused at once, as unavailable. The hosts the [MetadataDocumentPolicy] lists as
-/// trusted are resolved on a pool of their own, so that anyone filling the pool of the others, e.g. with client ids of
-/// a domain whose name server never answers, can't keep their clients from signing users in. The hosts trusted by `*.`
-/// and a domain are resolved on the pool of the others, as anyone may name any number of hosts below the domain, which
-/// no cache has, and so fill a pool with them: their clients can be kept from fetching their documents as the others
-/// can.
-///
-/// The host is resolved to check its addresses before the request is sent, and again by the request, so a name server
-/// answering with a public address first and a private one next could still have it call its own network (see Gaps in
-/// the docs).
+/// It is a [NettyHttpClient], whose host names are resolved by Netty's asynchronous DNS resolver, with the name servers
+/// of the system, so that a lookup holds no thread while it waits for a name server, also one that never answers. The
+/// resolver drops a host with an address which isn't public, before anything is sent to it, and the connection is made
+/// to the addresses it checked, so a name server can't answer the check with a public address and the connection with a
+/// private one (DNS rebinding).
 final class MetadataDocumentClient implements HttpClient {
 
   private static final Duration timeout = Duration.ofSeconds(5);
-  private static final int lookupThreads = 4;
-  private static final int lookupQueue = 16;
 
-  /// Resolves a host to its addresses, blocking, as [InetAddress#getAllByName(String)]
-  interface Resolver {
-    InetAddress[] resolve(String host) throws UnknownHostException;
-  }
-
-  private final java.net.http.HttpClient client = java.net.http.HttpClient.newBuilder()
-      .connectTimeout(timeout)
-      .followRedirects(java.net.http.HttpClient.Redirect.NEVER)
-      // Never through a proxy, e.g. of https.proxyHost, which would resolve the host again itself, past the check of
-      // its addresses
-      .proxy(java.net.http.HttpClient.Builder.NO_PROXY)
-      .build();
   /// Whether `http` URLs of the loopback are fetched too, for tests only
   private final boolean loopback;
-  private final Resolver resolver;
-  private final MetadataDocumentPolicy policy;
-  /// The lookups of the hosts which aren't listed as trusted, those trusted by `*.` and a domain included
-  private final ExecutorService lookups;
-  /// The lookups of the hosts listed as trusted, which the others can't fill
-  private final ExecutorService trustedLookups;
+  private final NettyHttpClient client;
 
-  /// A client which trusts no host, e.g. of an inbox that isn't served
+  /// A client of the public addresses only
   MetadataDocumentClient() {
-    this(MetadataDocumentPolicy.Disabled);
+    this(false, null);
   }
 
-  /// @param policy the policy whose trusted hosts, as listed, are resolved on a pool of their own
-  MetadataDocumentClient(MetadataDocumentPolicy policy) {
-    this(false, InetAddress::getAllByName, policy, lookupThreads, lookupQueue);
-  }
-
-  /// @param loopback whether `http` URLs of the loopback are fetched too, which only a test may want
+  /// @param loopback whether `http` URLs and addresses of the loopback are fetched too, which only a test may want
   MetadataDocumentClient(boolean loopback) {
-    this(loopback, InetAddress::getAllByName, MetadataDocumentPolicy.Disabled, lookupThreads, lookupQueue);
+    this(loopback, null);
   }
 
-  /// @param resolver the resolver of the hosts, which a test may make slow
-  /// @param policy   the policy whose trusted hosts, as listed, are resolved on a pool of their own
-  /// @param threads  the threads hosts are resolved on at the same time, in each pool
-  /// @param queue    the lookups which may wait for a thread, in each pool, beyond which a fetch is refused
-  MetadataDocumentClient(boolean loopback, Resolver resolver, MetadataDocumentPolicy policy, int threads, int queue) {
+  /// @param loopback   whether `http` URLs and addresses of the loopback are fetched too, which only a test may want
+  /// @param nameServer the name server host names are resolved by, which a test may make one that never answers, or
+  ///                   `null` for those of the system
+  MetadataDocumentClient(boolean loopback, InetSocketAddress nameServer) {
     this.loopback = loopback;
-    this.resolver = resolver;
-    this.policy = policy;
-    this.lookups = lookups("metadata-document-lookup-", threads, queue);
-    this.trustedLookups = lookups("metadata-document-trusted-lookup-", threads, queue);
-  }
-
-  private static ExecutorService lookups(String name, int threads, int queue) {
-    return new ThreadPoolExecutor(
-        threads, threads, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(queue),
-        Thread.ofPlatform().daemon().name(name, 0).factory(),
-        new ThreadPoolExecutor.AbortPolicy()
-    );
+    this.client = new NettyHttpClient(new NettyHttpClientBuilder()
+        .responseTimeout(timeout)
+        .maxResponseBodySize(MetadataDocuments.MaxDocumentBytes)
+        // HTTP/1.1 only, which a single small GET needs no more than, so that the TLS offered is the JDK's, as the
+        // ciphers HTTP/2 allows would keep a server with only older ones of TLS 1.2 from serving its document
+        .http11Only()
+        .build()
+        // The connection given up with the deadline, rather than at reactor-netty's default of 30 seconds
+        .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, (int) timeout.toMillis())
+        // reactor-netty follows no redirects and uses no proxy unless told to: a proxy, e.g. of https.proxyHost, would
+        // resolve the host again itself, past the check of its addresses
+        .followRedirect(false)
+        .noProxy()
+        .resolver(spec -> spec
+            // As the JDK's resolver does, rather than for as long as the name server of a host says, which any client id
+            // may name, so that the cache of the hosts doesn't grow without bound
+            .cacheMaxTimeToLive(Duration.ofSeconds(30))
+            .dnsAddressResolverGroupProvider(dns -> new PublicAddresses(
+                nameServer == null ? dns : dns.nameServerProvider(new SingletonDnsServerAddressStreamProvider(nameServer)),
+                loopback
+            ))));
   }
 
   @Override
   public Mono<HttpResponse<byte[]>> exchange(HttpRequest<byte[]> message, Duration maxWait) {
     URI uri = message.uri();
     Duration wait = maxWait != null && maxWait.compareTo(timeout) < 0 ? maxWait : timeout;
-    // The host is resolved blocking, on the threads of the lookups only. The response is read without blocking, and the
-    // deadline is of the whole response, the lookup included, so that neither a slow name server nor a server sending
-    // its body slowly can hold the request: the request is cancelled when it passes.
-    return Mono.fromFuture(() -> CompletableFuture.supplyAsync(() -> {
-          try {
-            return request(message);
-          } catch (ConnectException e) {
-            throw new CompletionException(e);
-          }
-        }, policy.isTrustedHostListed(uri.toString()) ? trustedLookups : lookups))
-        .onErrorMap(RejectedExecutionException.class, _ -> refused(uri, "too many documents are being fetched"))
-        .flatMap(request -> Mono.fromFuture(() -> client.sendAsync(request, info -> new LimitedBody(uri, info.headers().firstValueAsLong("Content-Length").orElse(-1)))))
-        .timeout(wait, Mono.error(() -> refused(uri, "it didn't arrive within " + wait.toMillis() + " ms")))
-        .map(MetadataDocumentClient::response);
+    if (!"https".equals(uri.getScheme()) && !(loopback && "http".equals(uri.getScheme())))
+      return Mono.error(() -> refused(uri, "it is not an https URL"));
+    // The deadline is of the whole response, the lookup included, as reactor-netty's response timeout is of the time
+    // between reads only, so that a server sending its body slowly can't hold the request: the request is cancelled,
+    // and its connection closed, when it passes.
+    return client.exchange(message, wait)
+        .onErrorMap(ResponseTooLargeException.class, _ -> refused(uri, "it is larger than " + MetadataDocuments.MaxDocumentBytes + " bytes"))
+        .onErrorMap(failure -> cause(failure, UnknownHostException.class) != null, _ -> refused(uri, "its host is unknown"))
+        .onErrorMap(failure -> cause(failure, NotPublic.class) != null, failure -> refused(uri, cause(failure, NotPublic.class).getMessage()))
+        .timeout(wait, Mono.error(() -> refused(uri, "it didn't arrive within " + wait.toMillis() + " ms")));
   }
 
-  /// The request of a document whose URL is `https`, and whose host has public addresses only
-  private java.net.http.HttpRequest request(HttpRequest<byte[]> message) throws ConnectException {
-    URI uri = message.uri();
-    boolean http = loopback && "http".equals(uri.getScheme());
-    if (!"https".equals(uri.getScheme()) && !http)
-      throw refused(uri, "it is not an https URL");
-    InetAddress[] addresses;
-    try {
-      addresses = resolver.resolve(uri.getHost());
-    } catch (UnknownHostException e) {
-      throw refused(uri, "its host is unknown");
-    }
-    for (InetAddress address : addresses)
-      if (!isPublic(address) && !(loopback && address.isLoopbackAddress()))
-        throw refused(uri, "its host has an address which isn't public, " + address.getHostAddress());
-    var request = java.net.http.HttpRequest.newBuilder(uri).timeout(timeout).GET();
-    message.headers().forEach(request::header);
-    return request.build();
+  private static <T extends Throwable> T cause(Throwable failure, Class<T> type) {
+    for (Throwable t = failure; t != null; t = t.getCause())
+      if (type.isInstance(t))
+        return type.cast(t);
+    return null;
   }
 
-  private static HttpResponse<byte[]> response(java.net.http.HttpResponse<byte[]> response) {
-    var headers = new ArrayList<Map.Entry<String, String>>();
-    response.headers().map().forEach((name, values) -> {
-      // HTTP/2 pseudo-headers, e.g. :status, are not headers
-      if (!name.startsWith(":"))
-        values.forEach(value -> headers.add(Map.entry(name, value)));
-    });
-    return new HttpResponse<>(response.statusCode(), "", Headers.ofResponseEntries(headers), response.body());
-  }
+  /// The lookups of Netty's asynchronous DNS resolver, with the addresses checked to be public
+  private static final class PublicAddresses extends DnsAddressResolverGroup {
 
-  /// The body of a document, which is refused, and its response cancelled, as soon as it is larger than
-  /// [MetadataDocuments#MaxDocumentBytes], by its `Content-Length` or by the bytes received
-  private static final class LimitedBody implements BodySubscriber<byte[]> {
+    private final boolean loopback;
 
-    private final URI uri;
-    private final long contentLength;
-    private final CompletableFuture<byte[]> body = new CompletableFuture<>();
-    private final ByteArrayOutputStream received = new ByteArrayOutputStream();
-    private Flow.Subscription subscription;
-
-    /// @param contentLength the `Content-Length` of the response, or -1 if it has none
-    LimitedBody(URI uri, long contentLength) {
-      this.uri = uri;
-      this.contentLength = contentLength;
+    PublicAddresses(DnsNameResolverBuilder dns, boolean loopback) {
+      super(dns);
+      this.loopback = loopback;
     }
 
     @Override
-    public void onSubscribe(Flow.Subscription subscription) {
-      this.subscription = subscription;
-      if (contentLength > MetadataDocuments.MaxDocumentBytes)
-        tooLarge();
-      else
-        subscription.request(Long.MAX_VALUE);
+    protected AddressResolver<InetSocketAddress> newAddressResolver(EventLoop eventLoop, NameResolver<InetAddress> resolver) {
+      return new PublicAddressResolver(eventLoop, resolver, loopback);
+    }
+
+  }
+
+  /// Resolves a host to its addresses, and fails if any of them isn't public. An address given as it is, e.g. a URL with
+  /// an IP address as its host, is checked too, rather than taken as resolved, which would connect to it unchecked.
+  private static final class PublicAddressResolver extends AbstractAddressResolver<InetSocketAddress> {
+
+    private final NameResolver<InetAddress> resolver;
+    private final boolean loopback;
+
+    PublicAddressResolver(EventExecutor executor, NameResolver<InetAddress> resolver, boolean loopback) {
+      super(executor, InetSocketAddress.class);
+      this.resolver = resolver;
+      this.loopback = loopback;
     }
 
     @Override
-    public void onNext(List<ByteBuffer> buffers) {
-      if (body.isDone())
+    protected boolean doIsResolved(InetSocketAddress address) {
+      return false;
+    }
+
+    @Override
+    protected void doResolve(InetSocketAddress unresolved, Promise<InetSocketAddress> promise) {
+      Promise<List<InetSocketAddress>> all = executor().newPromise();
+      all.addListener(_ -> {
+        if (all.isSuccess())
+          promise.setSuccess(all.getNow().getFirst());
+        else
+          promise.setFailure(all.cause());
+      });
+      doResolveAll(unresolved, all);
+    }
+
+    @Override
+    protected void doResolveAll(InetSocketAddress unresolved, Promise<List<InetSocketAddress>> promise) {
+      if (!unresolved.isUnresolved()) {
+        checked(List.of(unresolved.getAddress()), unresolved.getPort(), promise);
         return;
-      for (ByteBuffer buffer : buffers) {
-        if (received.size() + buffer.remaining() > MetadataDocuments.MaxDocumentBytes) {
-          tooLarge();
+      }
+      Future<List<InetAddress>> lookup = resolver.resolveAll(unresolved.getHostString());
+      lookup.addListener(_ -> {
+        if (lookup.isSuccess())
+          checked(lookup.getNow(), unresolved.getPort(), promise);
+        else
+          promise.setFailure(lookup.cause());
+      });
+    }
+
+    private void checked(List<InetAddress> addresses, int port, Promise<List<InetSocketAddress>> promise) {
+      for (InetAddress address : addresses)
+        if (!isPublic(address) && !(loopback && address.isLoopbackAddress())) {
+          promise.setFailure(new NotPublic(address));
           return;
         }
-        byte[] bytes = new byte[buffer.remaining()];
-        buffer.get(bytes);
-        received.writeBytes(bytes);
-      }
+      promise.setSuccess(addresses.stream().map(address -> new InetSocketAddress(address, port)).toList());
     }
 
     @Override
-    public void onError(Throwable throwable) {
-      body.completeExceptionally(throwable);
+    public void close() {
+      resolver.close();
     }
 
-    @Override
-    public void onComplete() {
-      body.complete(received.toByteArray());
-    }
+  }
 
-    @Override
-    public CompletionStage<byte[]> getBody() {
-      return body;
-    }
+  /// A host with an address which isn't public
+  private static final class NotPublic extends ConnectException {
 
-    private void tooLarge() {
-      subscription.cancel();
-      body.completeExceptionally(refused(uri, "it is larger than " + MetadataDocuments.MaxDocumentBytes + " bytes"));
+    NotPublic(InetAddress address) {
+      super("its host has an address which isn't public, " + address.getHostAddress());
     }
 
   }
