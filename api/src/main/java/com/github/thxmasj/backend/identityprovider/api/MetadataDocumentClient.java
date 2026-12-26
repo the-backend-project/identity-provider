@@ -6,6 +6,7 @@ import com.github.thxmasj.backend.http.outbox.HttpClient;
 import com.github.thxmasj.backend.http.outbox.NettyHttpClient;
 import com.github.thxmasj.backend.http.outbox.NettyHttpClientBuilder;
 import com.github.thxmasj.backend.identityprovider.MetadataDocuments;
+import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoop;
 import io.netty.resolver.AbstractAddressResolver;
 import io.netty.resolver.AddressResolver;
@@ -65,15 +66,24 @@ final class MetadataDocumentClient implements HttpClient {
     this.client = new NettyHttpClient(new NettyHttpClientBuilder()
         .responseTimeout(timeout)
         .maxResponseBodySize(MetadataDocuments.MaxDocumentBytes)
+        // HTTP/1.1 only, which a single small GET needs no more than, so that the TLS offered is the JDK's, as the
+        // ciphers HTTP/2 allows would keep a server with only older ones of TLS 1.2 from serving its document
+        .http11Only()
         .build()
+        // The connection given up with the deadline, rather than at reactor-netty's default of 30 seconds
+        .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, (int) timeout.toMillis())
         // reactor-netty follows no redirects and uses no proxy unless told to: a proxy, e.g. of https.proxyHost, would
         // resolve the host again itself, past the check of its addresses
         .followRedirect(false)
         .noProxy()
-        .resolver(spec -> spec.dnsAddressResolverGroupProvider(dns -> new PublicAddresses(
-            nameServer == null ? dns : dns.nameServerProvider(new SingletonDnsServerAddressStreamProvider(nameServer)),
-            loopback
-        ))));
+        .resolver(spec -> spec
+            // As the JDK's resolver does, rather than for as long as the name server of a host says, which any client id
+            // may name, so that the cache of the hosts doesn't grow without bound
+            .cacheMaxTimeToLive(Duration.ofSeconds(30))
+            .dnsAddressResolverGroupProvider(dns -> new PublicAddresses(
+                nameServer == null ? dns : dns.nameServerProvider(new SingletonDnsServerAddressStreamProvider(nameServer)),
+                loopback
+            ))));
   }
 
   @Override
