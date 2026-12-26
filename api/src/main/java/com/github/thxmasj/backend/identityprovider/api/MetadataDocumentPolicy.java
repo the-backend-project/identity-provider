@@ -76,15 +76,6 @@ record MetadataDocumentPolicy(Mode mode, List<String> trustedHosts) {
     return mode == Mode.Any ? Authorizations.ConsentRequired : Authorizations.NotAllowed;
   }
 
-  /// Whether the host of the client id is one of the trusted hosts listed as it is, not by `*.` and a domain, below which
-  /// anyone may name any number of hosts, e.g. to fill the lookups of the trusted hosts with names no cache has
-  boolean isTrustedHostListed(String clientId) {
-    URI uri = URI.create(clientId);
-    String host = uri.getHost().toLowerCase(Locale.ROOT);
-    int port = uri.getPort() == -1 ? 443 : uri.getPort();
-    return trustedHosts.stream().filter(trusted -> !trusted.startsWith("*.")).anyMatch(trusted -> matches(trusted, host, port));
-  }
-
   /// Whether the trusted host, with its port or 443, is that of the client id
   private static boolean matches(String trusted, String host, int port) {
     int colon = trusted.indexOf(':');
