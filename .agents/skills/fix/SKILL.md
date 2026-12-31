@@ -425,10 +425,26 @@ repository has what they name, and skip them where it doesn't. The repository's
 
     ```sh
     git push -u origin issue-N-<slug>
-    gh pr create --repo <repo> --title "<what the change does>" --body-file - <<'EOF'
+    gh pr create --repo <repo> --title "<type>: <what the change does>" --body-file - <<'EOF'
     Closes #N. ...
     EOF
     ```
+
+    **Title it as a Conventional Commit**, such as `feat: Pick games from
+    chess.com` or `fix(api): Refuse an empty game`, since the pull request is
+    squash-merged with its title as the commit's title, and in a repository with
+    `.github/workflows/release-merged.yml` that title decides whether merging it
+    releases and deploys the app (see "Deploying each merged pull request" in
+    https://github.com/the-backend-project/agents#deploying-each-merged-pull-request).
+    Choose the type by what the change does to what the repository runs or
+    publishes: `feat` for something new it can do, `fix` for something it did
+    wrong, `perf` for doing it faster, and `revert` for taking back an earlier
+    change; these release. For a change that leaves that as it is, choose
+    `docs`, `test`, `ci`, `build`, `refactor`, `style` or `chore`, which don't
+    release. A scope in parentheses is optional. Mark a breaking change with `!`
+    after the type or scope, as in `feat(api)!: ...`, as below. Keep the title
+    in line with the change when it grows, with `gh pr edit <number> --repo
+    <repo> --title "..."`.
 
     Pass the description with `--body-file` and a quoted heredoc as above, never
     with `--body`: inside double quotes the shell runs whatever is in backticks,
@@ -454,7 +470,8 @@ repository has what they name, and skip them where it doesn't. The repository's
     copies the section below into the issues it opens in the repositories that
     use the library, since it can't judge the change itself. If it is breaking:
 
-    - Add `--label breaking` to `gh pr create`.
+    - Add `--label breaking` to `gh pr create`, and `!` after the type of the
+      title.
     - Add a section `## How to adapt` to the description, saying concretely what
       a repository that uses the library has to change: the code, configuration
       or documentation, with the old and the new names.
@@ -475,7 +492,7 @@ repository has what they name, and skip them where it doesn't. The repository's
     --body-file -`, if the change has grown. Decide again whether it is
     breaking, and make the label and the section `## How to adapt` match, with
     `gh pr edit <number> --repo <repo> --add-label breaking` or
-    `--remove-label breaking`. If it was a draft and the fix is
+    `--remove-label breaking`, and the `!` of the title. If it was a draft and the fix is
     now complete, mark it ready with `gh pr ready <number> --repo
     <repo>`. When the user chose to start over, close the
     earlier pull request, if it is still open, once the new one is open:
