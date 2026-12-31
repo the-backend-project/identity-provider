@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -26,6 +27,48 @@ public class ConfigTest {
     for (int i = 0; i < keysAndValues.length; i += 2)
       env.put(keysAndValues[i], keysAndValues[i + 1]);
     return env;
+  }
+
+  private static final String[] upstream = {
+      "DATABASE_USER", "u", "DATABASE_PASSWORD", "p",
+      "UPSTREAM_ISSUER", "https://login.example.com/tenant/v2.0", "UPSTREAM_CLIENT_ID", "idp", "UPSTREAM_CLIENT_SECRET", "s"
+  };
+
+  private static Map<String, String> withUpstream(String... keysAndValues) {
+    var env = env(upstream);
+    for (int i = 0; i < keysAndValues.length; i += 2)
+      env.put(keysAndValues[i], keysAndValues[i + 1]);
+    return env;
+  }
+
+  @Test
+  public void whenClientIdMetadataDocumentsAreNotConfiguredThenNoneAreAccepted() {
+    assertThat(Config.forServing(withUpstream()).metadataDocuments()).isEqualTo(MetadataDocumentPolicy.Disabled);
+  }
+
+  @Test
+  public void whenClientIdMetadataDocumentsAreConfiguredThenTheModeAndTrustedHostsAreRead() {
+    var policy = Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "any", "CLIENT_ID_METADATA_HOSTS", "agent.example.com, *.example.org, dev.example.com:8443")).metadataDocuments();
+    assertThat(policy.mode()).isEqualTo(MetadataDocumentPolicy.Mode.Any);
+    assertThat(policy.trustedHosts()).containsExactly("agent.example.com", "*.example.org", "dev.example.com:8443");
+    assertThat(Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "any")).metadataDocuments().trustedHosts()).isEmpty();
+    assertThat(Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "trusted", "CLIENT_ID_METADATA_HOSTS", "agent.example.com")).metadataDocuments().mode()).isEqualTo(MetadataDocumentPolicy.Mode.Trusted);
+  }
+
+  @Test
+  public void whenClientIdMetadataDocumentsAreMisconfiguredThenServingFails() {
+    assertThatThrownBy(() -> Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "all")))
+        .hasMessageContaining("CLIENT_ID_METADATA_DOCUMENTS must be none, trusted or any");
+    assertThatThrownBy(() -> Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "trusted")))
+        .hasMessageContaining("CLIENT_ID_METADATA_HOSTS is required");
+    assertThatThrownBy(() -> Config.forServing(withUpstream("CLIENT_ID_METADATA_HOSTS", "agent.example.com")))
+        .hasMessageContaining("no effect");
+    for (String hosts : List.of("Agent.example.com", "https://agent.example.com", "*.", "agent.example.com/x", "*example.com", "a..b"))
+      assertThatThrownBy(() -> Config.forServing(withUpstream("CLIENT_ID_METADATA_DOCUMENTS", "any", "CLIENT_ID_METADATA_HOSTS", hosts)))
+          .as(hosts)
+          .hasMessageContaining("CLIENT_ID_METADATA_HOSTS must be");
+    assertThatThrownBy(() -> Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "CLIENT_ID_METADATA_DOCUMENTS", "any")))
+        .hasMessageContaining("requires an upstream provider");
   }
 
   @Test
@@ -99,16 +142,18 @@ public class ConfigTest {
           {"client_id": "a", "secret_hash": "%s", "subject": "https://wallet.example.com/provider/example", "scope": "x y", "client_name": "A"},
           {"client_id": "b", "secret_hash": "%s", "scope": ""},
           {"client_id": "c", "secret_hash": "%s", "subject": null},
-          {"client_id": "d", "secret_hash": "%s", "grant_types": ["authorization_code"], "redirect_uris": ["https://app.example.com/callback"]}
+          {"client_id": "d", "secret_hash": "%s", "grant_types": ["authorization_code"], "redirect_uris": ["https://app.example.com/callback"], "default_resource": "HTTPS://api.example.com/"},
+          {"client_id": "e", "secret_hash": "%s", "resource": "https://mcp.example.com/mcp", "grant_types": ["urn:ietf:params:oauth:grant-type:token-exchange"], "token_exchange_targets": ["orders", "https://api.example.com"]}
         ]
-        """.formatted(hash, hash.replace("$2a$", "$2b$"), hash.replace("$2a$", "$2y$"), hash);
+        """.formatted(hash, hash.replace("$2a$", "$2b$"), hash.replace("$2a$", "$2y$"), hash, hash);
     var inline = Config.forServing(clients(json)).clients();
     var clientCredentials = List.of(Clients.ClientCredentials);
     assertThat(inline).containsExactly(
-        new ImportedClient("a", hash, "https://wallet.example.com/provider/example", "x y", "A", clientCredentials, List.of()),
-        new ImportedClient("b", hash.replace("$2a$", "$2b$"), null, "", null, clientCredentials, List.of()),
-        new ImportedClient("c", hash.replace("$2a$", "$2y$"), null, "", null, clientCredentials, List.of()),
-        new ImportedClient("d", hash, null, "", null, List.of(Clients.AuthorizationCode), List.of("https://app.example.com/callback"))
+        new ImportedClient("a", hash, "https://wallet.example.com/provider/example", "x y", "A", clientCredentials, List.of(), null, List.of(), null),
+        new ImportedClient("b", hash.replace("$2a$", "$2b$"), null, "", null, clientCredentials, List.of(), null, List.of(), null),
+        new ImportedClient("c", hash.replace("$2a$", "$2y$"), null, "", null, clientCredentials, List.of(), null, List.of(), null),
+        new ImportedClient("d", hash, null, "", null, List.of(Clients.AuthorizationCode), List.of("https://app.example.com/callback"), null, List.of(), "https://api.example.com"),
+        new ImportedClient("e", hash, null, "", null, List.of(Clients.TokenExchange), List.of(), "https://mcp.example.com/mcp", List.of("orders", "https://api.example.com"), null)
     );
     Path file = Files.createTempFile("clients", ".json");
     try {
@@ -119,6 +164,12 @@ public class ConfigTest {
       Files.delete(file);
     }
     assertThat(Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p")).clients()).isEmpty();
+    // The default resource of d is the resource of no imported client, as they are registered
+    assertThat(ImportedClients.unknownDefaultResources(inline)).singleElement().asString()
+        .contains("https://api.example.com").contains("imported client d");
+    var withApi = new ArrayList<>(inline);
+    withApi.add(new ImportedClient("api", hash, null, "", null, clientCredentials, List.of(), "https://api.example.com", List.of(), null));
+    assertThat(ImportedClients.unknownDefaultResources(withApi)).isEmpty();
   }
 
   @Test
@@ -142,9 +193,21 @@ public class ConfigTest {
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"grant_types\": [\"authorization_code\"]}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"grant_types\": [\"authorization_code\"], \"redirect_uris\": [\"http://app.example.com/callback\"]}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"redirect_uris\": [\"https://app.example.com/callback\"]}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"no-uri\"}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"https://x.example.com\"}, {\"client_id\": \"b\", \"secret_hash\": \"%s\", \"resource\": \"HTTPS://x.example.com/\"}]".formatted(hash, hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"resource\": \"https://mcp.example.com/#fragment\"}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"default_resource\": \"no-uri\"}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"grant_types\": [\"urn:ietf:params:oauth:grant-type:token-exchange\"]}]".formatted(hash),
+        "[{\"client_id\": \"a\", \"secret_hash\": \"%s\", \"token_exchange_targets\": [\"orders\"]}]".formatted(hash),
         "[{\"client_id\": \"a\", \"secret_hash\": \"%s\"}, {\"client_id\": \"a\", \"secret_hash\": \"%s\"}]".formatted(hash, hash)
     ))
       assertThatThrownBy(() -> Config.forServing(clients(json))).as(json).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  public void whenTokenAudienceIsSetThenFails() {
+    assertThatThrownBy(() -> Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "TOKEN_AUDIENCE", "api")))
+        .hasMessageContaining("default_resource");
   }
 
   @Test
@@ -261,6 +324,46 @@ public class ConfigTest {
           "DATABASE_USER", "u", "DATABASE_PASSWORD", "p",
           "UPSTREAM_ISSUER", "https://login.example.com", "UPSTREAM_CLIENT_ID", "idp", "UPSTREAM_CLIENT_SECRET", "s", "UPSTREAM_TIMEOUT_SECONDS", timeout
       ))).hasMessageContaining("UPSTREAM_TIMEOUT_SECONDS");
+  }
+
+  @Test
+  public void anImportedClientOfTheAuthorizationCodeGrantMayHaveTheRefreshTokenGrant() {
+    var imported = Config.forServing(clients("""
+        [{"client_id": "r", "secret_hash": "%s", "grant_types": ["authorization_code", "refresh_token"], "redirect_uris": ["https://app.example.com/callback"]}]
+        """.formatted(hash))).clients();
+    assertThat(imported.getFirst().grantTypes()).containsExactly(Clients.AuthorizationCode, Clients.RefreshToken);
+    assertThatThrownBy(() -> Config.forServing(clients("""
+        [{"client_id": "r", "secret_hash": "%s", "grant_types": ["client_credentials", "refresh_token"]}]
+        """.formatted(hash))))
+        .hasMessageContaining("refresh_token grant is only for a client of the authorization_code grant");
+  }
+
+  @Test
+  public void refreshTokensMayBeUsedForADayWithoutIdleTimeoutUnlessConfigured() {
+    var defaults = Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p")).lifetimes();
+    assertThat(defaults.accessToken()).isEqualTo(Duration.ofSeconds(300));
+    assertThat(defaults.refreshToken()).isEqualTo(Duration.ofDays(1));
+    assertThat(defaults.refreshTokenIdle()).isNull();
+
+    var configured = Config.forServing(env(
+        "DATABASE_USER", "u", "DATABASE_PASSWORD", "p",
+        "TOKEN_LIFETIME_SECONDS", "60", "REFRESH_TOKEN_LIFETIME_SECONDS", "28800", "REFRESH_TOKEN_IDLE_SECONDS", "3600"
+    )).lifetimes();
+    assertThat(configured.accessToken()).isEqualTo(Duration.ofMinutes(1));
+    assertThat(configured.refreshToken()).isEqualTo(Duration.ofHours(8));
+    assertThat(configured.refreshTokenIdle()).isEqualTo(Duration.ofHours(1));
+  }
+
+  @Test
+  public void whenRefreshTokenLifetimesAreInvalidThenServingFails() {
+    for (String variable : new String[] {"REFRESH_TOKEN_LIFETIME_SECONDS", "REFRESH_TOKEN_IDLE_SECONDS"})
+      for (String seconds : new String[] {"a day", "0", "-1"})
+        assertThatThrownBy(() -> Config.forServing(env("DATABASE_USER", "u", "DATABASE_PASSWORD", "p", variable, seconds)))
+            .hasMessageContaining(variable);
+    // An idle timeout longer than the lifetime would never apply
+    assertThatThrownBy(() -> Config.forServing(env(
+        "DATABASE_USER", "u", "DATABASE_PASSWORD", "p", "REFRESH_TOKEN_LIFETIME_SECONDS", "3600", "REFRESH_TOKEN_IDLE_SECONDS", "7200"
+    ))).hasMessageContaining("REFRESH_TOKEN_IDLE_SECONDS");
   }
 
   /// A provider keeping the subjects beside others is warned about, as subjects it gave before may start with their ids

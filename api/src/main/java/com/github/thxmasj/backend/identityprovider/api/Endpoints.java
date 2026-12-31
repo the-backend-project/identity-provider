@@ -54,12 +54,19 @@ final class Endpoints {
   /// The start of the name of the cookie holding the secret of a sign-in with an upstream provider, see
   /// [#cookieName(String, String)]
   static final String cookiePrefix = "idp_authorization_";
+  /// The start of the name of the cookie binding the answer of the consent page to the browser it was shown in, see
+  /// [#consentCookieName(String)]
+  static final String consentCookiePrefix = "idp_consent_";
+  /// The path the consent page sends the user's answer to
+  static final String consentPath = "/authorize/consent";
   /// The path of the callback of the only upstream provider, and the start of those of several
   private static final String callbackPath = "/callback";
   /// How long a user has to sign in with the upstream provider
   private static final Duration signInLifetime = Duration.ofMinutes(10);
   /// The headers keeping a response out of caches, RFC 6749 section 5.1
   private static final Headers noCache = Headers.builder().add("Cache-Control", "no-store").add("Pragma", "no-cache").build();
+  /// The token type of an access token, RFC 8693 section 3, the only type of token exchanged
+  private static final String AccessTokenType = "urn:ietf:params:oauth:token-type:access_token";
   /// The value of [Inbox#InternalHeader] of the registrations of the identity provider itself, which no other request
   /// knows, as it is generated for the process and masked in the event log
   private static final String internalKey = Secrets.generate();
@@ -73,6 +80,8 @@ final class Endpoints {
   private final String metadata;
   /// The BCrypt hashes of the secrets of the imported clients, by client id
   private final Map<String, String> importedSecretHashes;
+  /// Which clients of Client ID Metadata Documents are accepted
+  private final MetadataDocumentPolicy metadataDocuments;
 
   /// @param keys      the signing keys, or null for an inbox only giving its entity types
   /// @param upstreams the providers users sign in with, none if users can't sign in. They are discovered here, if they
@@ -80,7 +89,8 @@ final class Endpoints {
   ///                  the provider, so this blocks until each provider has answered, or fails if one can't be used.
   ///                  Serving discovers them before, waiting for a provider that is starting, see
   ///                  [OpenIdConnectClient#discover(Duration)].
-  Endpoints(Keys keys, List<Upstream> upstreams, Map<String, String> importedSecretHashes) {
+  /// @param metadataDocuments which clients of Client ID Metadata Documents are accepted
+  Endpoints(Keys keys, List<Upstream> upstreams, Map<String, String> importedSecretHashes, MetadataDocumentPolicy metadataDocuments) {
     this.keys = keys;
     this.assertions = keys != null ? new ClientAssertions(keys.issuer(), keys.clock()) : null;
     this.proofs = keys != null ? new DPoPProofs(keys.issuer(), keys.clock()) : null;
@@ -90,12 +100,17 @@ final class Endpoints {
         upstream.client().discover()
             .onErrorMap(e -> new IllegalStateException("The upstream provider " + (upstream.id() != null ? upstream.id() + " " : "") + "can't be used: " + e.getMessage(), e))
             .block();
-    this.metadata = keys != null ? metadata(keys, !upstreams.isEmpty()) : null;
+    this.metadataDocuments = metadataDocuments;
+    this.metadata = keys != null ? metadata(keys, !upstreams.isEmpty(), metadataDocuments.enabled()) : null;
     this.importedSecretHashes = Map.copyOf(importedSecretHashes);
   }
 
   List<Upstream> upstreams() {
     return upstreams;
+  }
+
+  MetadataDocumentPolicy metadataDocuments() {
+    return metadataDocuments;
   }
 
   /// The path of the callback of an upstream provider, where it redirects users back to: `/callback/<id>`, or
@@ -135,7 +150,7 @@ final class Endpoints {
           if (request.method() != Method.GET)
             return methodNotAllowed("GET");
           // A request without a valid client id and redirect URI can't be redirected to the client
-          Validated<Authorizations.Request> parsed = Inbox.authorizationRequest(request, upstreams);
+          Validated<Authorizations.Request> parsed = Inbox.authorizationRequest(request, upstreams, metadataDocuments);
           if (parsed.isInvalid())
             return errorPage("The sign-in request is invalid or has already been used");
           // A request which hasn't chosen one of several providers, and has no error to tell the client, is answered
@@ -143,6 +158,9 @@ final class Endpoints {
           if (parsed.validValue().error() == null && parsed.validValue().upstream() == null && upstreams.size() > 1)
             return chooser(request);
           return null;
+        }
+        case consentPath -> {
+          return request.method() == Method.POST ? consentRefusal(request) : methodNotAllowed("POST");
         }
         case "/userinfo" -> {
           return request.method() == Method.GET ? withoutToken(request) : methodNotAllowed("GET");
@@ -163,48 +181,64 @@ final class Endpoints {
   // The token endpoint
 
   /// A request to the token endpoint of RFC 6749 section 3.2, parsed once: refused at the endpoint, a token request of
-  /// the client credentials grant, or a code redemption of the authorization code grant, of which one is not null
+  /// the client credentials grant, a code redemption of the authorization code grant, a token exchange of RFC 8693, or
+  /// a refresh of the refresh token grant, of which one is not null
   ///
   /// @param refusal           why the request is refused, if it is invalid or isn't authenticated
   /// @param clientCredentials a token request, with the hash of the secret of the client or its client assertion
   /// @param codeRedemption    a code redemption, with the hash of the secret of the client or its client assertion,
   ///                          and the hashes of the code and the code verifier, which is the S256 challenge of the
   ///                          verifier
-  record TokenEndpointRequest(Tokens.Refusal refusal, Tokens.Request clientCredentials, Tokens.CodeRequest codeRedemption) {
+  /// @param tokenExchange     a token exchange, with the hash of the secret of the client or its client assertion, and
+  ///                          the claims of the subject token, which is verified here
+  /// @param refresh           a refresh, with the hash of the secret of the client or its client assertion, and the hash
+  ///                          of the refresh token
+  record TokenEndpointRequest(Tokens.Refusal refusal, Tokens.Request clientCredentials, Tokens.CodeRequest codeRedemption, Tokens.ExchangeRequest tokenExchange, Tokens.RefreshRequest refresh) {
 
     /// @param asserted whether the client authenticated with a client assertion, rather than by the Authorization header
     static TokenEndpointRequest refused(String clientId, boolean asserted, String error, String description) {
-      return new TokenEndpointRequest(new Tokens.Refusal(clientId, error, description, null, asserted), null, null);
+      return refused(new Tokens.Refusal(clientId, error, description, null, asserted));
+    }
+
+    static TokenEndpointRequest refused(Tokens.Refusal refusal) {
+      return new TokenEndpointRequest(refusal, null, null, null, null);
     }
 
   }
 
-  /// The credentials of a request to the token endpoint: its Basic credentials or its client assertion of a client, of
-  /// which one is not null, or the refusal of a request which isn't authenticated. They are parsed both by the requests
-  /// answered at once, to find those which aren't authenticated, and by the content parser of the token endpoint,
-  /// which the inbox asks separately, so that a request with a client assertion has its form and assertion parsed by
-  /// each. The form of a request with Basic credentials is only parsed by the content parser.
-  ///
-  /// @param unauthenticated why the request isn't authenticated, or null if it is. It is answered at once and not
-  ///                        stored, as anyone can send it.
-  /// @param form            the form of a request with a client assertion, or null
-  private record Credentials(
-      Tokens.Refusal unauthenticated,
-      String[] basic,
-      ClientAssertions.Assertion assertion,
-      Map<String, String> form
-  ) {
+  /// The credentials of a request to the token endpoint, or why it isn't authenticated. They are parsed both by the
+  /// requests answered at once, to find those which aren't authenticated, and by the content parser of the token
+  /// endpoint, which the inbox asks separately, so that a request with a client assertion has its form and assertion
+  /// parsed by each.
+  private sealed interface Credentials {
 
+    /// A request which isn't authenticated, answered at once and not stored, as anyone can send it
+    ///
     /// @param asserted whether the request has a client assertion, rather than an Authorization header or no
     ///                 credentials, so that its refusal has no challenge of HTTP Basic
     static Credentials refused(boolean asserted, String error, String description) {
-      return new Credentials(new Tokens.Refusal(null, error, description, null, asserted), null, null, null);
+      return new Unauthenticated(new Tokens.Refusal(null, error, description, null, asserted));
     }
+
+    /// A request which isn't authenticated
+    record Unauthenticated(Tokens.Refusal refusal) implements Credentials {}
+
+    /// The client id and secret of a Basic Authorization header. The form of the request is parsed only by the content
+    /// parser, so that an invalid form of an authenticated client is stored as a refusal of its token request.
+    record Basic(String clientId, String secret) implements Credentials {}
+
+    /// The client assertion of a client, with the form it was parsed from
+    record Asserted(ClientAssertions.Assertion assertion, Map<String, String> form) implements Credentials {}
+
+    /// The `client_id` of the form of a request without credentials, which the token request refuses unless it is
+    /// that of a public client
+    record Public(String clientId, Map<String, String> form) implements Credentials {}
 
   }
 
   /// The credentials of a request to the token endpoint. A request which isn't a form, has several Authorization
-  /// headers, or has neither Basic credentials nor a client assertion of a client isn't authenticated. A secret in the
+  /// headers, or has neither Basic credentials, a client assertion of a client nor, without an Authorization header,
+  /// the `client_id` of a public client, isn't authenticated. A secret in the
   /// form of a request without credentials is an invalid request, as RFC 6749 refuses it rather than as a failed client
   /// authentication, and so is a client assertion with an Authorization header of any kind, as a client authenticates
   /// with one method, RFC 6749 section 2.3.
@@ -215,10 +249,10 @@ final class Endpoints {
     if (!Masking.isForm(request))
       return Credentials.refused(false, "invalid_request", "Content-Type must be application/x-www-form-urlencoded");
     String authorization = request.singleHeaderValue("Authorization");
-    Optional<String[]> basic = basicCredentials(authorization);
+    Optional<Credentials.Basic> basic = basicCredentials(authorization);
     // A refusal of an authenticated client, e.g. of an invalid form, is stored as its token request
     if (basic.isPresent())
-      return new Credentials(null, basic.get(), null, null);
+      return basic.get();
     Map<String, String> form;
     try {
       form = Form.parse(request.body());
@@ -228,7 +262,11 @@ final class Endpoints {
     if (!form.containsKey("client_assertion") && !form.containsKey("client_assertion_type")) {
       if (form.containsKey("client_secret"))
         return Credentials.refused(false, "invalid_request", "Clients must authenticate with HTTP Basic or a client assertion");
-      return Credentials.refused(false, "invalid_client", "Clients must authenticate with HTTP Basic or a client assertion");
+      // A public client names itself by client_id, RFC 6749 section 3.2.1. Whether it is public is told by the token
+      // request, so that a confidential client without credentials is refused as any failed client authentication.
+      if (authorization == null && form.get("client_id") != null && !form.get("client_id").isEmpty())
+        return new Credentials.Public(form.get("client_id"), form);
+      return Credentials.refused(false, "invalid_client", "Clients must authenticate with HTTP Basic or a client assertion, or name themselves by client_id as public clients");
     }
     if (authorization != null)
       return Credentials.refused(true, "invalid_request", "Clients must authenticate with one method only");
@@ -245,15 +283,14 @@ final class Endpoints {
       return Credentials.refused(true, "invalid_request", "Clients must authenticate with one method only");
     if (assertion == null)
       return Credentials.refused(true, "invalid_client", "Client authentication failed");
-    return new Credentials(null, null, assertion, form);
+    return new Credentials.Asserted(assertion, form);
   }
 
   /// The error response of RFC 6749 section 5.2 to a request to the token endpoint which isn't authenticated, or null
   /// if it is. A failed client authentication is a 401 with the challenge of HTTP Basic, or a 400 if the request has a
   /// client assertion (see [Tokens#status(Tokens.Refusal)]).
   private HttpResponse<byte[]> unauthenticatedRefusal(HttpRequest<byte[]> request) {
-    Tokens.Refusal refusal = credentials(request).unauthenticated();
-    if (refusal == null)
+    if (!(credentials(request) instanceof Credentials.Unauthenticated(Tokens.Refusal refusal)))
       return null;
     int status = Tokens.status(refusal);
     var headers = noStore(Headers.none());
@@ -267,13 +304,19 @@ final class Endpoints {
   /// which isn't authenticated is answered at once, and doesn't get here. A request with a DPoP proof, RFC 9449
   /// section 5, has it verified here, and claimed by the token request, which binds the access token to its key.
   Validated<TokenEndpointRequest> tokenEndpointRequest(HttpRequest<byte[]> request) {
-    Credentials credentials = credentials(request);
-    if (credentials.unauthenticated() != null)
-      return valid(new TokenEndpointRequest(credentials.unauthenticated(), null, null));
+    return switch (credentials(request)) {
+      case Credentials.Unauthenticated(Tokens.Refusal refusal) -> valid(TokenEndpointRequest.refused(refusal));
+      case Credentials.Asserted(ClientAssertions.Assertion assertion, Map<String, String> form) ->
+          valid(assertedTokenEndpointRequest(form, assertion, proof(request)));
+      case Credentials.Public(String clientId, Map<String, String> form) ->
+          valid(tokenEndpointRequest(form, clientId, null, null, proof(request)));
+      case Credentials.Basic(String clientId, String secret) -> basicTokenEndpointRequest(request, clientId, secret);
+    };
+  }
+
+  /// The request to the token endpoint of a client with Basic credentials, whose form is parsed here
+  private Validated<TokenEndpointRequest> basicTokenEndpointRequest(HttpRequest<byte[]> request, String clientId, String secret) {
     Validated<Tokens.DPoPProof> proof = proof(request);
-    if (credentials.assertion() != null)
-      return valid(assertedTokenEndpointRequest(credentials.form(), credentials.assertion(), proof));
-    String clientId = credentials.basic()[0];
     Map<String, String> form;
     try {
       form = Form.parse(request.body());
@@ -283,7 +326,7 @@ final class Endpoints {
     // A client authenticates with one method, RFC 6749 section 2.3
     if (form.containsKey("client_secret") || form.containsKey("client_assertion") || form.containsKey("client_assertion_type"))
       return valid(TokenEndpointRequest.refused(clientId, false, "invalid_request", "Clients must authenticate with one method only"));
-    return valid(tokenEndpointRequest(form, clientId, credentials.basic()[1], null, proof));
+    return valid(tokenEndpointRequest(form, clientId, secret, null, proof));
   }
 
   /// The DPoP proof of a request to the token endpoint, verified for the endpoint, or null if it has none. The token
@@ -312,7 +355,7 @@ final class Endpoints {
       return TokenEndpointRequest.refused(clientId, true, "invalid_request", "Clients must authenticate with one method only");
     ClientAssertions.Checked checked = assertions().check(assertion);
     if (checked.jti() == null)
-      return new TokenEndpointRequest(new Tokens.Refusal(clientId, "invalid_client", "Client authentication failed", checked.invalid(), true), null, null);
+      return TokenEndpointRequest.refused(new Tokens.Refusal(clientId, "invalid_client", "Client authentication failed", checked.invalid(), true));
     return tokenEndpointRequest(form, clientId, null, new Tokens.ClientAssertion(assertion.jwt(), checked.jti()), proof);
   }
 
@@ -330,8 +373,8 @@ final class Endpoints {
     return proofs;
   }
 
-  /// @param secret    the secret of the client, or null if it authenticates with the assertion
-  /// @param assertion the client assertion of the client, or null if it authenticates with the secret
+  /// @param secret    the secret of the client, or null if it authenticates with the assertion or is public
+  /// @param assertion the client assertion of the client, or null if it authenticates with the secret or is public
   /// @param proof     the DPoP proof of the request, or null if it has none. An invalid one is refused, as RFC 9449
   ///                  section 5.1 says, with the reason in the event log only.
   private TokenEndpointRequest tokenEndpointRequest(Map<String, String> form, String clientId, String secret, Tokens.ClientAssertion assertion, Validated<Tokens.DPoPProof> proof) {
@@ -340,18 +383,29 @@ final class Endpoints {
     String grantType = form.get("grant_type");
     if (grantType == null)
       return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_request", "grant_type is missing");
-    if (!grantType.equals(Clients.ClientCredentials) && !grantType.equals(Clients.AuthorizationCode))
-      return TokenEndpointRequest.refused(clientId, assertion != null, "unsupported_grant_type", "Only the client_credentials and authorization_code grants are supported");
-    if (!Clients.isValidClientId(clientId))
+    if (!Clients.grantTypes.contains(grantType))
+      return TokenEndpointRequest.refused(clientId, assertion != null, "unsupported_grant_type", "Only the grants " + String.join(", ", Clients.grantTypes) + " are supported");
+    if (!Clients.isValidClientId(clientId) && !acceptsDocumentClient(clientId))
       return TokenEndpointRequest.refused(null, assertion != null, "invalid_client", "Client authentication failed");
     if (proof != null && proof.isInvalid())
-      return new TokenEndpointRequest(Tokens.invalidProof(clientId, assertion != null, proof.invalidReason()), null, null);
+      return TokenEndpointRequest.refused(Tokens.invalidProof(clientId, assertion != null, proof.invalidReason()));
     Tokens.DPoPProof verifiedProof = proof != null ? proof.validValue() : null;
+    // One resource at most, as a token has one audience. A form with several is refused as a repeated parameter.
+    if (form.containsKey("resource") && !Clients.isValidResource(form.get("resource")))
+      return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_target", "resource must be an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters");
+    if (grantType.equals(Clients.TokenExchange))
+      return tokenExchange(form, clientId, secret, assertion, verifiedProof);
+    // RFC 8693 defines audience for the token exchange only. A client that names its target with it in another grant is
+    // refused, rather than given a token for another audience without knowing.
+    if (form.containsKey("audience"))
+      return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_request", "audience is only for the token exchange grant: name the resource with resource");
     if (grantType.equals(Clients.ClientCredentials)) {
       if (form.containsKey("scope") && !Scopes.isValid(form.get("scope")))
         return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_scope", "scope must be a space separated list of scopes");
-      return new TokenEndpointRequest(null, new Tokens.Request(clientId, secretHash(clientId, secret), assertion, form.get("scope"), verifiedProof), null);
+      return new TokenEndpointRequest(null, new Tokens.Request(clientId, secretHash(clientId, secret), assertion, form.get("scope"), verifiedProof, Clients.normalized(form.get("resource"))), null, null, null);
     }
+    if (grantType.equals(Clients.RefreshToken))
+      return refresh(form, clientId, secret, assertion, verifiedProof);
     String code = form.get("code");
     String verifier = form.get("code_verifier");
     if (code == null || code.isEmpty())
@@ -367,8 +421,80 @@ final class Endpoints {
         Secrets.hash(code),
         form.get("redirect_uri"),
         verifier != null ? Secrets.hash(verifier) : null,
-        verifiedProof
+        verifiedProof,
+        Clients.normalized(form.get("resource")),
+        newRefreshToken()
+    ), null, null);
+  }
+
+  /// A refresh of RFC 6749 section 6, with the refresh token, of which only the hash goes on, an optional `scope`,
+  /// which narrows that of the access token, and an optional `resource`, which must be that of the authorization request
+  private TokenEndpointRequest refresh(Map<String, String> form, String clientId, String secret, Tokens.ClientAssertion assertion, Tokens.DPoPProof proof) {
+    String refreshToken = form.get("refresh_token");
+    if (refreshToken == null || refreshToken.isEmpty())
+      return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_request", "refresh_token is missing");
+    if (form.containsKey("scope") && !Scopes.isValid(form.get("scope")))
+      return TokenEndpointRequest.refused(clientId, assertion != null, "invalid_scope", "scope must be a space separated list of scopes");
+    return new TokenEndpointRequest(null, null, null, null, new Tokens.RefreshRequest(
+        clientId,
+        secretHash(clientId, secret),
+        assertion,
+        Secrets.hash(refreshToken),
+        form.get("scope"),
+        proof,
+        Clients.normalized(form.get("resource")),
+        newRefreshToken()
     ));
+  }
+
+  /// The refresh token issued by a request if its client may use the refresh token grant, generated here, so that only
+  /// its hash enters the event log, and the token the response, which the event log masks. The token request binds it
+  /// to a key, if it is to be bound.
+  private static Tokens.NewRefreshToken newRefreshToken() {
+    return new Tokens.NewRefreshToken(Secrets.generate(), null);
+  }
+
+  /// A token exchange of RFC 8693 section 2.1, of an access token issued here for a token for a client, the target,
+  /// which the request names by `resource`, its resource, or by `audience`, its resource or client id. It names one
+  /// target, and has no actor token. The subject token is verified here, and the token exchange refuses it if it is
+  /// invalid, once the client is authenticated, with the reason in the event log only.
+  private TokenEndpointRequest tokenExchange(Map<String, String> form, String clientId, String secret, Tokens.ClientAssertion assertion, Tokens.DPoPProof proof) {
+    boolean asserted = assertion != null;
+    String subjectToken = form.get("subject_token");
+    if (subjectToken == null || subjectToken.isEmpty())
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_request", "subject_token is missing");
+    if (!AccessTokenType.equals(form.get("subject_token_type")))
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_request", "subject_token_type must be " + AccessTokenType);
+    if (form.containsKey("actor_token") || form.containsKey("actor_token_type"))
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_request", "Actor tokens are not supported");
+    if (form.containsKey("requested_token_type") && !AccessTokenType.equals(form.get("requested_token_type")))
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_request", "requested_token_type must be " + AccessTokenType);
+    if (form.containsKey("resource") && form.containsKey("audience"))
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_target", "Only one of resource and audience may be given");
+    String target = form.containsKey("resource") ? form.get("resource") : form.get("audience");
+    if (target == null)
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_request", "resource or audience is required");
+    if (!Clients.isValidTarget(target))
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_target", "audience must be a client id or an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters");
+    if (form.containsKey("scope") && !Scopes.isValid(form.get("scope")))
+      return TokenEndpointRequest.refused(clientId, asserted, "invalid_scope", "scope must be a space separated list of scopes");
+    Optional<Tokens.SubjectToken> verified = keys.subjectToken(subjectToken);
+    return new TokenEndpointRequest(null, null, null, new Tokens.ExchangeRequest(
+        clientId,
+        secretHash(clientId, secret),
+        assertion,
+        verified.orElse(null),
+        verified.isEmpty() ? keys.invalidSubjectToken(subjectToken) : null,
+        Clients.normalized(target),
+        form.get("scope"),
+        proof
+    ), null);
+  }
+
+  /// Whether the client id is that of a client of a Client ID Metadata Document which the policy accepts, now that it
+  /// redeems a code or refreshes, as its host may no longer be allowed since the user signed in
+  private boolean acceptsDocumentClient(String clientId) {
+    return metadataDocuments.accepts(clientId) && !Authorizations.NotAllowed.equals(metadataDocuments.trust(clientId));
   }
 
   /// The hash the state machine compares with that of the client, or null if the client authenticates with a client
@@ -381,8 +507,9 @@ final class Endpoints {
   }
 
   /// The response of the token endpoint: the access token response of RFC 6749 section 5.1, with the tokens signed from
-  /// the claims the state machine issued, and with the ID token of OpenID Connect Core section 3.1.3.3 for a code
-  /// redemption, or the error response of section 5.2, with the challenge of HTTP Basic for a failed client
+  /// the claims the state machine issued, with the ID token of OpenID Connect Core section 3.1.3.3 for a code
+  /// redemption or a refresh, and its refresh token if it has one, and the issued token type of RFC 8693 section 2.2.1 for a token exchange, or the error response of
+  /// section 5.2, with the challenge of HTTP Basic for a failed client
   /// authentication, which is a 401 only by the Authorization header (see [Tokens#status(Tokens.Refusal)])
   HttpResponse<byte[]> tokenEndpointResponse(TransitionContext<Reply> c) {
     HttpResponse<byte[]> issued = Inbox.reply(c);
@@ -393,7 +520,8 @@ final class Endpoints {
     };
   }
 
-  /// The body of the access token response of the tokens issued, of a code redemption if they have an ID token
+  /// The body of the access token response of the tokens issued, of a code redemption or a refresh if they have an ID
+  /// token
   private Map<String, Object> signed(byte[] issued) {
     // Parsed once, and read as user tokens or as an access token
     JsonNode tree = DataType.objectMapper.readTree(issued);
@@ -407,8 +535,13 @@ final class Endpoints {
     body.put("token_type", accessToken.jkt() != null ? "DPoP" : "Bearer");
     body.put("expires_in", accessToken.expiresAt() - accessToken.issuedAt());
     body.put("scope", accessToken.scope());
+    if (userTokens != null && userTokens.refreshToken() != null)
+      body.put("refresh_token", userTokens.refreshToken());
     if (userTokens != null)
       body.put("id_token", keys.sign(userTokens.idToken()));
+    // Only a token exchanged has an actor
+    if (accessToken.act() != null)
+      body.put("issued_token_type", AccessTokenType);
     return body;
   }
 
@@ -418,7 +551,7 @@ final class Endpoints {
   /// Authorizes a registration for the client of its access token, a bearer token or one bound by DPoP with its proof,
   /// which must have the registration scope
   Authorization<Refused> registrationAuthorization(HttpRequest<byte[]> request, Clients.RegistrationRequest registration) {
-    return HttpInbox.<Clients.RegistrationRequest>accessToken(keys::verify, proofs(), realm(), (_, principal) -> Optional.of(principal.clientId()), Clients.RegistrationScope)
+    return HttpInbox.<Clients.RegistrationRequest>accessToken(keys::verifyForIdentityProvider, proofs(), realm(), (_, principal) -> Optional.of(principal.clientId()), Clients.RegistrationScope)
         .apply(request, registration);
   }
 
@@ -473,6 +606,9 @@ final class Endpoints {
       case 200 -> {
         JsonNode started = DataType.objectMapper.readTree(response.body());
         String authorization = started.get("authorization").asString();
+        // A client of a metadata document whose host isn't trusted, which the user is asked to allow first
+        if (started.has("consent"))
+          yield consentPage(authorization, started.get("consent"), started.get("token").asString());
         Upstream upstream = upstream(started.has("upstream") ? started.get("upstream").asString() : null);
         String secret = Secrets.generate();
         // The upstream provider is discovered by the constructor, before any request, and its discovery is kept, so the
@@ -490,6 +626,115 @@ final class Endpoints {
       case 302 -> redirect(response);
       default -> errorPage(response);
     };
+  }
+
+  /// The answer of the user on the consent page, to the authorization waiting for it
+  ///
+  /// @param allowed   whether the user allowed the client
+  /// @param tokenHash the hash of the token of the answer, which the authorization compares with that of the page shown
+  record ConsentAnswer(UUID authorization, boolean allowed, String tokenHash) {}
+
+  /// The answer of the user on the consent page, which [#consentRefusal(HttpRequest)] has found valid
+  Validated<ConsentAnswer> consentAnswer(HttpRequest<byte[]> request) {
+    Map<String, String> form = Form.parse(request.body());
+    return valid(new ConsentAnswer(UUID.fromString(form.get("authorization")), "allow".equals(form.get("decision")), Secrets.hash(form.get("token"))));
+  }
+
+  /// The refusal of an answer on the consent page which isn't one, or isn't sent from the browser the page was shown in,
+  /// or null. The page has a token which is also in a cookie sent to the path of the answer only, and only from the
+  /// identity provider's own pages (`SameSite=Strict`), so that another site can't answer for the user, nor a link skip
+  /// the page. The authorization checks that the token is that of the page shown, of which it has the hash, so that no
+  /// one can make up a token and a cookie to match.
+  private static HttpResponse<byte[]> consentRefusal(HttpRequest<byte[]> request) {
+    if (!Masking.isForm(request))
+      return errorPage("The answer is invalid");
+    Map<String, String> form;
+    try {
+      form = Form.parse(request.body());
+    } catch (IllegalArgumentException e) {
+      return errorPage("The answer is invalid");
+    }
+    String authorization = form.get("authorization");
+    try {
+      UUID.fromString(authorization != null ? authorization : "");
+    } catch (IllegalArgumentException e) {
+      return errorPage("The answer is invalid");
+    }
+    if (!"allow".equals(form.get("decision")) && !"deny".equals(form.get("decision")))
+      return errorPage("The answer is invalid");
+    String cookie = Cookies.value(request, consentCookieName(authorization));
+    if (cookie == null || form.get("token") == null || !Secrets.matches(form.get("token"), cookie))
+      return errorPage("The sign-in has expired, or was started in another browser. Please sign in again.");
+    return null;
+  }
+
+  /// The name of the cookie of the consent page of an authorization, `idp_consent_<authorization>`
+  static String consentCookieName(String authorization) {
+    return consentCookiePrefix + authorization;
+  }
+
+  /// The cookie of the consent page, only sent with the answer, and only from the identity provider's own pages
+  private String consentCookie(String authorization, String token, Duration maxAge) {
+    return consentCookieName(authorization) + "=" + token
+        + "; Path=" + consentPath + "; Max-Age=" + maxAge.toSeconds() + "; HttpOnly; SameSite=Strict"
+        + ("https".equals(keys.issuer().getScheme()) ? "; Secure" : "");
+  }
+
+  /// The page on which a user is asked to allow a client of a Client ID Metadata Document whose host isn't trusted, as
+  /// anyone can publish a document: it shows the host of the client id, which is all that tells who the client is, and
+  /// the name the document gives the client, if any, draft-ietf-oauth-client-id-metadata-document section 8.5, and warns
+  /// of a redirect to the user's own machine, which any program there may be. Its answer is sent with a token, which is
+  /// also in a cookie, so that it is answered in this browser only. It may not be framed by other sites, so that a user
+  /// can't be tricked into allowing the client.
+  private HttpResponse<byte[]> consentPage(String authorization, JsonNode consent, String token) {
+    String host = consent.get("host").asString();
+    String name = consent.has("client_name") ? consent.get("client_name").asString() : null;
+    String client = name != null ?
+        "<strong><bdi>%s</bdi></strong>, an application at <strong>%s</strong>,".formatted(html(name), html(host)) :
+        "An application at <strong>%s</strong>".formatted(html(host));
+    String loopback = consent.get("loopback").asBoolean() ?
+        "<p class=\"warning\">You will be sent back to a program on this computer, which may be any program on it. Continue only if you started signing in from a program you trust.</p>\n" :
+        "";
+    // The code goes to the redirect URI, which the document may put on another host than its own, e.g. a document on a
+    // host which serves the files of its users, so the user is told where it goes
+    String redirect = consent.has("redirect_host") ?
+        "<p class=\"warning\">You will be sent on to <strong>%s</strong>, not to <strong>%s</strong>, which gets your sign-in. Continue only if you trust it too.</p>\n".formatted(html(consent.get("redirect_host").asString()), html(host)) :
+        "";
+    // The access tokens of the client may be for a resource, which the user lets it use as the user
+    String resource = consent.has("resource") ?
+        "<p>It will be able to use <strong>%s</strong> as you.</p>\n".formatted(html(consent.get("resource").asString())) :
+        "";
+    String page = """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Allow the application?</title>
+        <style>
+        body { font-family: system-ui, sans-serif; max-width: 28rem; margin: 4rem auto; padding: 0 1rem; }
+        .warning { padding: 0.75rem 1rem; border-left: 0.25rem solid #c60; background: #fff4e5; }
+        button { margin: 0.5rem 0.5rem 0 0; padding: 0.75rem 1.5rem; border: 1px solid #888; border-radius: 0.5rem; font: inherit; cursor: pointer; }
+        </style>
+        </head>
+        <body>
+        <h1>Allow the application?</h1>
+        <p>%s wants you to sign in to it.</p>
+        %s<p>Its name is the one it gives itself: only the address <strong>%s</strong> tells who it is. Continue only if you trust it.</p>
+        %s%s<form method="post" action="%s">
+        <input type="hidden" name="authorization" value="%s">
+        <input type="hidden" name="token" value="%s">
+        <button type="submit" name="decision" value="allow">Continue</button>
+        <button type="submit" name="decision" value="deny">Cancel</button>
+        </form>
+        </body>
+        </html>
+        """.formatted(client, resource, html(host), redirect, loopback, html(keys.issuer() + consentPath), html(authorization), html(token));
+    var headers = noCache.plus("Content-Type", "text/html;charset=UTF-8")
+        .with("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+        .with("X-Frame-Options", "DENY")
+        .with("Set-Cookie", consentCookie(authorization, token, signInLifetime));
+    return new HttpResponse<>(200, "OK", headers, page.getBytes(UTF_8));
   }
 
   /// The refusal of a return from the upstream provider which isn't to an authorization, or is in another browser than
@@ -546,7 +791,7 @@ final class Endpoints {
   /// Authorizes a request to the UserInfo endpoint of OpenID Connect Core section 5.3 for the `jti` of its access
   /// token, a bearer token or one bound by DPoP with its proof, which must have the scope `openid`
   Authorization<Refused> userInfoAuthorization(HttpRequest<byte[]> request, String tokenId) {
-    return HttpInbox.<String>accessToken(keys::verify, proofs(), realm(), (token, _) -> Keys.tokenId(token), "openid")
+    return HttpInbox.<String>accessToken(keys::verifyForIdentityProvider, proofs(), realm(), (token, _) -> Keys.tokenId(token), "openid")
         .apply(request, tokenId);
   }
 
@@ -590,7 +835,7 @@ final class Endpoints {
   }
 
   /// The client id and secret of a Basic Authorization header, which are form-urlencoded, RFC 6749 section 2.3.1
-  private static Optional<String[]> basicCredentials(String authorization) {
+  private static Optional<Credentials.Basic> basicCredentials(String authorization) {
     if (authorization == null || !authorization.regionMatches(true, 0, "Basic ", 0, 6))
       return Optional.empty();
     try {
@@ -602,7 +847,7 @@ final class Endpoints {
       String secret = Form.decode(decoded.substring(colon + 1));
       if (clientId.isEmpty() || secret.isEmpty())
         return Optional.empty();
-      return Optional.of(new String[] {clientId, secret});
+      return Optional.of(new Credentials.Basic(clientId, secret));
     } catch (IllegalArgumentException e) {
       return Optional.empty();
     }
@@ -742,7 +987,9 @@ final class Endpoints {
 
   /// The authorization server metadata of RFC 8414, which is also the provider metadata of OpenID Connect Discovery
   /// section 3 if users can sign in
-  private static String metadata(Keys keys, boolean signIn) {
+  ///
+  /// @param metadataDocuments whether clients may be identified by Client ID Metadata Documents
+  private static String metadata(Keys keys, boolean signIn, boolean metadataDocuments) {
     String issuer = keys.issuer().toString();
     var metadata = new LinkedHashMap<String, Object>();
     metadata.put("issuer", issuer);
@@ -758,7 +1005,7 @@ final class Endpoints {
       metadata.put("scopes_supported", Authorizations.SupportedScopes);
       metadata.put("response_types_supported", List.of("code"));
       metadata.put("response_modes_supported", List.of("query"));
-      metadata.put("grant_types_supported", List.of(Clients.AuthorizationCode, Clients.ClientCredentials));
+      metadata.put("grant_types_supported", List.of(Clients.AuthorizationCode, Clients.RefreshToken, Clients.ClientCredentials, Clients.TokenExchange));
       metadata.put("subject_types_supported", List.of("public"));
       metadata.put("id_token_signing_alg_values_supported", List.of("RS256"));
       metadata.put("token_endpoint_auth_methods_supported", Clients.tokenEndpointAuthMethods);
@@ -767,9 +1014,12 @@ final class Endpoints {
       metadata.put("claims_supported", List.of("iss", "sub", "aud", "exp", "iat", "auth_time", "nonce", "email", "email_verified", "name"));
       metadata.put("request_parameter_supported", false);
       metadata.put("request_uri_parameter_supported", false);
+      if (metadataDocuments)
+        metadata.put("client_id_metadata_document_supported", true);
     } else {
-      metadata.put("grant_types_supported", List.of(Clients.ClientCredentials));
-      metadata.put("token_endpoint_auth_methods_supported", Clients.tokenEndpointAuthMethods);
+      metadata.put("grant_types_supported", List.of(Clients.ClientCredentials, Clients.TokenExchange));
+      // A public client only signs users in
+      metadata.put("token_endpoint_auth_methods_supported", Clients.tokenEndpointAuthMethods.stream().filter(m -> !m.equals(Clients.None)).toList());
       metadata.put("token_endpoint_auth_signing_alg_values_supported", Clients.assertionSigningAlgorithms);
       metadata.put("response_types_supported", List.of());
     }

@@ -56,6 +56,20 @@ jobs:
         if: failure()
         run: docker logs $CONTAINER
 
+  # The check that main's ruleset requires in place of the builds, as a job of a matrix reports one check per database,
+  # and a single one when it is skipped. It passes if the build succeeded on every database, and fails otherwise.
+  verified:
+    needs: [ build ]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check that the build succeeded
+        env:
+          BUILD: ${{ needs.build.result }}
+        run: |
+          echo "build: $BUILD"
+          [[ $BUILD == success ]]
+
   # The native images of the identity provider and its backoffice, run with their database as in compose.yaml. They are
   # built in quick build mode (-Ob), as this job only checks that they run, and for pull requests only. The native images
   # take 5 to 6½ minutes to build.

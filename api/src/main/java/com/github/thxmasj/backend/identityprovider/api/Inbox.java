@@ -32,6 +32,7 @@ import com.github.thxmasj.backend.http.outbox.JdkHttpClient;
 import com.github.thxmasj.backend.identityprovider.Authorizations;
 import com.github.thxmasj.backend.identityprovider.Clients.Registration;
 import com.github.thxmasj.backend.identityprovider.Clients;
+import com.github.thxmasj.backend.identityprovider.MetadataDocuments;
 import com.github.thxmasj.backend.identityprovider.Replies.Reply;
 import com.github.thxmasj.backend.identityprovider.Scopes;
 import com.github.thxmasj.backend.identityprovider.Tokens;
@@ -105,21 +106,21 @@ public interface Inbox {
         .build("ImmediateHttpRequest", UUID.fromString("8a4c2e6f-1d9b-4f73-a5e0-3c7b9d1f2e84"));
   }
 
-  /// The masking of a token request: its credentials in the form, the code, the code verifier, a client secret and a
-  /// client assertion, also in a body which isn't a form and in the query, where a client may put them by mistake, and
-  /// the tokens of its response
+  /// The masking of a token request: its credentials in the form, the code, the code verifier, a client secret, a
+  /// client assertion, the tokens of a token exchange and the refresh token, also in a body which isn't a form and in
+  /// the query, where a client may put them by mistake, and the tokens of its response
   private static Masking tokenMasking() {
-    String[] credentials = {"code", "code_verifier", "client_secret", "client_assertion"};
+    String[] credentials = {"code", "code_verifier", "client_secret", "client_assertion", "subject_token", "actor_token", "refresh_token"};
     return Masking.formFields(credentials).andQueryParameters(credentials).andResponseBody();
   }
 
   /// A request to the token endpoint, `POST /token`, with client authentication by HTTP Basic or by a client assertion
-  /// of `private_key_jwt`, processed on the token requests: one refused at the endpoint, e.g. with a secret in its form
-  /// as well as in HTTP Basic, a code redemption of the grant type `authorization_code`, or a token request of the grant
-  /// type `client_credentials`. One without client authentication is answered at once, by the
-  /// [#immediateHttpRequest(Endpoints)]. Its form and credentials are parsed by its content parser, whose result
-  /// chooses the process. The code, the code verifier, the client assertion and a client secret wrongly in the form
-  /// are masked in the event log, and the response, with the tokens signed.
+  /// of `private_key_jwt`, or with the `client_id` of a public client, processed on the token requests: one refused at
+  /// the endpoint, e.g. with a secret in its form as well as in HTTP Basic, a code redemption of the grant type `authorization_code`, a token exchange of RFC 8693,
+  /// a refresh of the grant type `refresh_token`, or a token request of the grant type `client_credentials`. One without client authentication is answered at once,
+  /// by the [#immediateHttpRequest(Endpoints)]. Its form and credentials are parsed by its content parser, whose result
+  /// chooses the process. The code, the code verifier, the client assertion, the subject token, the refresh token and a
+  /// client secret wrongly in the form are masked in the event log, and the response, with the tokens signed.
   static HttpInboxRequest<Endpoints.TokenEndpointRequest> tokenHttpRequest(EntityType tokenRequest, Endpoints endpoints) {
     return HttpInboxRequest
         .matching(m -> m.method() == Method.POST && m.uri().getPath().equals("/token"))
@@ -127,6 +128,8 @@ public interface Inbox {
         .masking(tokenMasking())
         .process(when("refused", r -> r.refusal() != null), Tokens.TokenRefused, tokenRequest, r -> r.body().refusal(), newEntity())
         .process(when("grant_type == authorization_code", r -> r.codeRedemption() != null), Tokens.CodeRedemptionRequested, tokenRequest, r -> r.body().codeRedemption(), newEntity())
+        .process(when("grant_type == token-exchange", r -> r.tokenExchange() != null), Tokens.TokenExchangeRequested, tokenRequest, r -> r.body().tokenExchange(), newEntity())
+        .process(when("grant_type == refresh_token", r -> r.refresh() != null), Tokens.RefreshRequested, tokenRequest, r -> r.body().refresh(), newEntity())
         .process(Tokens.TokenRequested, tokenRequest, r -> r.body().clientCredentials(), newEntity())
         .response(ReplyCreated, endpoints::tokenEndpointResponse)
         .build("TokenHttpRequest", UUID.fromString("d1c8f5a2-3e97-4b06-a4d1-5f2b8e7c9a63"));
@@ -160,14 +163,37 @@ public interface Inbox {
 
   /// An authorization request of a user, `GET /authorize`, which redirects the user to the upstream provider chosen
   /// with the secret of the sign-in in a cookie, which the event log masks. One which hasn't chosen one of several
-  /// providers is answered at once with a page to choose one on, see [Endpoints#immediate(HttpRequest)].
-  static HttpInboxRequest<Authorizations.Request> authorizationHttpRequest(Endpoints endpoints) {
+  /// providers is answered at once with a page to choose one on, see [Endpoints#immediate(HttpRequest)]. One of a
+  /// client of a Client ID Metadata Document starts at a [MetadataDocuments] fetch, which passes its client on to the
+  /// authorization, or shows the user the consent page first, if its host isn't trusted.
+  static HttpInboxRequest<Authorizations.Request> authorizationHttpRequest(Endpoints endpoints, EntityType metadataDocuments) {
     return HttpInboxRequest
         .matching(m -> m.method() == Method.GET && m.uri().getPath().equals("/authorize"))
-        .contentParser(m -> authorizationRequest(m, endpoints.upstreams()))
+        .contentParser(m -> authorizationRequest(m, endpoints.upstreams(), endpoints.metadataDocuments()))
+        // The consent page has the token which its answer must have
+        .masking(Masking.responseBody())
+        .process(when("client_id is a URL", r -> r.trust() != null), MetadataDocuments.MetadataDocumentRequested, metadataDocuments, r -> r.body(), newEntity())
         .process(Authorizations.AuthorizationRequested, Authorizations.Authorization, r -> r.body(), newEntity())
         .response(ReplyCreated, endpoints::authorizationResponse)
         .build("AuthorizationHttpRequest", UUID.fromString("709a9c55-28ab-4aaf-83b6-b5755fc4c50b"));
+  }
+
+  /// The answer of the user on the consent page, `POST /authorize/consent`, to the authorization waiting for it, which
+  /// redirects the user to the upstream provider if the user allowed the client, or to the client with
+  /// `access_denied`. One without the cookie of the page, which binds the answer to the browser the page was shown in,
+  /// is answered at once with an error page, see [Endpoints#immediate(HttpRequest)].
+  static HttpInboxRequest<Endpoints.ConsentAnswer> consentHttpRequest(Endpoints endpoints) {
+    return HttpInboxRequest
+        .matching(m -> m.method() == Method.POST && m.uri().getPath().equals(Endpoints.consentPath))
+        .contentParser(endpoints::consentAnswer)
+        .masking(Masking.formFields("token"))
+        .process(when("allowed", Endpoints.ConsentAnswer::allowed), Authorizations.ConsentGiven, Authorizations.Authorization, r -> r.body().tokenHash(), (_, answer) -> HttpInboxRequest.entityId(answer.authorization()))
+        .process(Authorizations.ConsentDenied, Authorizations.Authorization, r -> r.body().tokenHash(), (_, answer) -> HttpInboxRequest.entityId(answer.authorization()))
+        // As the response to the authorization request would have been: the consent cookie is left to expire, rather than
+        // cleared, so that an answer sent again after the first was answered, e.g. by a user who clicked twice, is still
+        // the browser's, and answered as the first was
+        .response(ReplyCreated, endpoints::authorizationResponse)
+        .build("ConsentHttpRequest", UUID.fromString("b4e8d2a6-9c13-4f57-a1e0-6d3f8b5c2a94"));
   }
 
   /// The user returning from an upstream provider to its callback, `GET /callback/<id>`, or `GET /callback` from the
@@ -212,22 +238,30 @@ public interface Inbox {
   /// The inbox of the identity provider for its entity types only, e.g. for a backoffice or a diagram. Its requests
   /// can't be served, as it has no keys.
   static HttpInbox inbox(Duration tokenLifetime) {
-    return inbox(tokenLifetime, new Endpoints(null, List.of(), Map.of()), new JdkHttpClient(), true);
+    return inbox(new Tokens.Lifetimes(tokenLifetime, Config.DefaultRefreshTokenLifetime, null), new Endpoints(null, List.of(), Map.of(), MetadataDocumentPolicy.Disabled), new JdkHttpClient(), new MetadataDocumentClient(), true);
   }
 
   /// The inbox of the identity provider, whose requests trigger events on the clients, the token requests, whose tokens
-  /// live as long as the token lifetime, and the authorizations
+  /// live as long as the lifetimes say, and the authorizations
   ///
   /// @param keys                 the keys tokens are signed and verified with
   /// @param upstreams            the providers users sign in with, none if users can't sign in
   /// @param importedSecretHashes the BCrypt hashes of the secrets of the imported clients, by client id
   /// @param forwarder            the HTTP client the token requests to the upstream providers are sent with
-  static HttpInbox inbox(Duration tokenLifetime, Keys keys, List<Upstream> upstreams, Map<String, String> importedSecretHashes, HttpClient forwarder) {
-    return inbox(tokenLifetime, new Endpoints(keys, upstreams, importedSecretHashes), forwarder, !upstreams.isEmpty());
+  static HttpInbox inbox(Tokens.Lifetimes lifetimes, Keys keys, List<Upstream> upstreams, Map<String, String> importedSecretHashes, HttpClient forwarder) {
+    return inbox(lifetimes, keys, upstreams, importedSecretHashes, forwarder, MetadataDocumentPolicy.Disabled, new MetadataDocumentClient());
   }
 
-  private static HttpInbox inbox(Duration tokenLifetime, Endpoints endpoints, HttpClient forwarder, boolean signIn) {
-    EntityType tokenRequest = Tokens.tokenRequest(tokenLifetime);
+  /// The inbox of the identity provider, as [#inbox(Tokens.Lifetimes, Keys, List, Map, HttpClient)], with the clients
+  /// of Client ID Metadata Documents the policy accepts
+  ///
+  /// @param documents the HTTP client the documents are fetched with, see [MetadataDocumentClient]
+  static HttpInbox inbox(Tokens.Lifetimes lifetimes, Keys keys, List<Upstream> upstreams, Map<String, String> importedSecretHashes, HttpClient forwarder, MetadataDocumentPolicy metadataDocuments, HttpClient documents) {
+    return inbox(lifetimes, new Endpoints(keys, upstreams, importedSecretHashes, metadataDocuments), forwarder, documents, !upstreams.isEmpty());
+  }
+
+  private static HttpInbox inbox(Tokens.Lifetimes lifetimes, Endpoints endpoints, HttpClient forwarder, HttpClient documents, boolean signIn) {
+    EntityType tokenRequest = Tokens.tokenRequest(lifetimes);
     // In the order they are matched in, as the first matching one takes a request
     var requests = new ArrayList<HttpInboxRequest<?>>(List.of(
         immediateHttpRequest(endpoints),
@@ -237,7 +271,8 @@ public interface Inbox {
     ));
     if (signIn)
       requests.addAll(List.of(
-          authorizationHttpRequest(endpoints),
+          authorizationHttpRequest(endpoints, new MetadataDocuments(documents).entityType()),
+          consentHttpRequest(endpoints),
           callbackHttpRequest(endpoints, new UpstreamSignIn(endpoints.upstreams(), forwarder).entityType()),
           userInfoHttpRequest(tokenRequest, endpoints)
       ));
@@ -252,7 +287,10 @@ public interface Inbox {
   /// the client as `invalid_request`, except with the only provider of `UPSTREAM_ISSUER`, which has no id and ignores
   /// `idp_hint`, as before there could be several. One naming none of several has no upstream provider, and is answered at once with
   /// a page to choose one on.
-  static Validated<Authorizations.Request> authorizationRequest(HttpRequest<byte[]> request, List<Upstream> upstreams) {
+  ///
+  /// The client id is that of a registered client, or the URL of a Client ID Metadata Document of a client the policy
+  /// may accept, with the trust of its host, which the [MetadataDocuments] fetch refuses if it is not allowed.
+  static Validated<Authorizations.Request> authorizationRequest(HttpRequest<byte[]> request, List<Upstream> upstreams, MetadataDocumentPolicy metadataDocuments) {
     Map<String, String> query;
     try {
       query = Form.parse(request.uri().getRawQuery());
@@ -260,7 +298,8 @@ public interface Inbox {
       return invalid(e.getMessage());
     }
     String clientId = query.get("client_id");
-    if (!Clients.isValidClientId(clientId))
+    boolean document = metadataDocuments.accepts(clientId);
+    if (!Clients.isValidClientId(clientId) && !document)
       return invalid("client_id is missing or invalid");
     String redirectUri = query.get("redirect_uri");
     if (redirectUri == null || redirectUri.length() > Clients.maxRedirectUriLength)
@@ -274,6 +313,9 @@ public interface Inbox {
     String method = query.get("code_challenge_method");
     String responseType = query.get("response_type");
     String prompt = query.get("prompt");
+    // One resource at most, RFC 8707 section 2, as a token has one audience. A query with several is invalid, as a
+    // repeated parameter.
+    String resource = query.get("resource");
     // The only provider of UPSTREAM_ISSUER has no id, and there is nothing to choose, so idp_hint is ignored, as it was
     // before there could be several providers
     boolean ofIds = !(upstreams.size() == 1 && upstreams.getFirst().id() == null);
@@ -307,6 +349,12 @@ public interface Inbox {
       error = new String[] {"invalid_request", "code_challenge is invalid"};
     else if (hint != null && !knownHint)
       error = new String[] {"invalid_request", "idp_hint is not one of the identity providers"};
+    // audience is for the token exchange only, so an app that names its service with it, as some SDKs do, is told so,
+    // rather than given a token for another audience without knowing
+    else if (query.containsKey("audience"))
+      error = new String[] {"invalid_request", "audience is not supported: name the resource with resource"};
+    else if (resource != null && !Clients.isValidResource(resource))
+      error = new String[] {"invalid_target", "resource must be an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters"};
     // Without a session the user can't be signed in without interaction
     else if (prompt != null && List.of(prompt.split(" ")).contains("none"))
       error = new String[] {"login_required", "The user must sign in"};
@@ -319,14 +367,20 @@ public interface Inbox {
         error == null ? challenge : null,
         error != null ? error[0] : null,
         error != null ? error[1] : null,
-        error == null ? upstream : null
+        error == null ? upstream : null,
+        error == null ? Clients.normalized(resource) : null,
+        document ? metadataDocuments.trust(clientId) : null
     ));
   }
 
   /// A registration request, e.g. `{"client_id": "orders", "scope": "orders:read orders:write"}`, with an optional
   /// `subject` for the `sub` of the client's tokens. A client without `scope` has no scopes. A client of
   /// `private_key_jwt` registers its public keys, `jwks`, and gets no secret. A client with `dpop_bound_access_tokens`
-  /// `true`, RFC 9449 section 5.2, gets only access tokens bound by DPoP.
+  /// `true`, RFC 9449 section 5.2, gets only access tokens bound by DPoP. A public client, of `none`, gets no secret, and
+  /// has the grant type `authorization_code`, and `refresh_token` if it likes, without scopes or claims. A client which is a service may have a
+  /// `resource`, the `aud` of the tokens for it, and a client of the token exchange grant has the
+  /// `token_exchange_targets` it may exchange tokens for. A client may have a `default_resource`, the resource of a
+  /// client, which its tokens are for when it names none.
   ///
   /// @param registeredBy the client id of the client registering the client
   /// @param secretHash   the hash of the secret of the client
@@ -338,7 +392,7 @@ public interface Inbox {
   }
 
   /// A registration of the request's body, with the hash of the secret generated for the client unless it
-  /// authenticates with `private_key_jwt`, on behalf of no client yet
+  /// authenticates with `private_key_jwt` or is public, on behalf of no client yet
   static Validated<Registration> registration(HttpRequest<byte[]> request, String secretHash) {
     if (secretHash == null)
       return invalid("Unauthenticated");
@@ -360,21 +414,32 @@ public interface Inbox {
     JsonNode subject = optional(body, "subject");
     if (subject != null && (!subject.isString() || !Clients.isValidSubject(subject.asString())))
       return invalid("subject must be a string of 1 to " + Clients.maxSubjectLength + " characters, not blank and without control characters");
+    JsonNode resource = optional(body, "resource");
+    if (resource != null && (!resource.isString() || !Clients.isValidResource(resource.asString())))
+      return invalid("resource must be an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters");
+    JsonNode defaultResource = optional(body, "default_resource");
+    if (defaultResource != null && (!defaultResource.isString() || !Clients.isValidResource(defaultResource.asString())))
+      return invalid("default_resource must be an absolute URI without a fragment, of at most " + Clients.maxResourceLength + " characters");
     List<String> grantTypes = strings(optional(body, "grant_types"));
     List<String> redirectUris = strings(optional(body, "redirect_uris"));
+    List<String> targets = strings(optional(body, "token_exchange_targets"));
     if (optional(body, "grant_types") != null && grantTypes == null)
       return invalid("grant_types must be an array of strings");
     if (optional(body, "redirect_uris") != null && redirectUris == null)
       return invalid("redirect_uris must be an array of strings");
+    if (optional(body, "token_exchange_targets") != null && targets == null)
+      return invalid("token_exchange_targets must be an array of strings");
     grantTypes = grantTypes != null ? grantTypes.stream().distinct().toList() : List.of(Clients.ClientCredentials);
     redirectUris = redirectUris != null ? redirectUris.stream().distinct().toList() : List.of();
-    String invalidGrant = Clients.invalidGrant(grantTypes, redirectUris);
+    String invalidGrant = Clients.invalidGrant(grantTypes, redirectUris, targets != null ? targets : List.of());
+    targets = targets != null ? targets.stream().map(Clients::normalized).distinct().toList() : List.of();
     if (invalidGrant != null)
       return invalid(invalidGrant);
     JsonNode method = optional(body, "token_endpoint_auth_method");
     if (method != null && (!method.isString() || !Clients.tokenEndpointAuthMethods.contains(method.asString())))
       return invalid("token_endpoint_auth_method must be one of " + String.join(", ", Clients.tokenEndpointAuthMethods));
     boolean privateKeyJwt = method != null && method.asString().equals(Clients.PrivateKeyJwt);
+    boolean publicClient = method != null && method.asString().equals(Clients.None);
     // The identity provider doesn't fetch the keys of clients, so that it makes no requests to URLs clients choose
     if (optional(body, "jwks_uri") != null)
       return invalid("jwks_uri is not supported: register the public keys with jwks");
@@ -405,18 +470,30 @@ public interface Inbox {
       if (invalidClaims != null)
         return invalid(invalidClaims);
     }
+    List<String> scopes = scope != null ? Scopes.parse(scope.asString()) : List.of();
+    if (publicClient) {
+      String invalidPublicClient = Clients.invalidPublicClient(grantTypes, scopes, claimValues);
+      if (invalidPublicClient != null)
+        return invalid(invalidPublicClient);
+    }
+    String authMethod = privateKeyJwt ? Clients.PrivateKeyJwt : publicClient ? Clients.None : Clients.ClientSecretBasic;
     return valid(new Registration(
         clientId.asString(),
         subject != null ? subject.asString() : null,
-        privateKeyJwt ? null : secretHash,
-        scope != null ? Scopes.parse(scope.asString()) : List.of(),
+        privateKeyJwt || publicClient ? null : secretHash,
+        scopes,
         null,
         grantTypes,
         redirectUris,
-        privateKeyJwt ? Clients.PrivateKeyJwt : Clients.ClientSecretBasic,
+        authMethod,
         publicKeys,
         claimValues,
-        dpopBound != null && dpopBound.asBoolean()
+        dpopBound != null && dpopBound.asBoolean(),
+        resource != null ? Clients.normalized(resource.asString()) : null,
+        targets,
+        defaultResource != null ? Clients.normalized(defaultResource.asString()) : null,
+        null,
+        null
     ));
   }
 
