@@ -699,8 +699,11 @@ public interface Tokens {
   /// token must have been issued for the client, by its resource or client id in its `aud`, so that a service only
   /// exchanges the tokens sent to it, and the target must be one of the targets of the client: a resource, which needn't
   /// be that of a client, so that a service behind the client, e.g. the API behind an MCP server, needn't be registered,
-  /// or a client, by its client id or resource. A subject token which is invalid or not issued for the client is
-  /// `invalid_request`, section 2.2.2.
+  /// or a client, by its client id or resource. A subject token which is invalid or has expired is `invalid_grant`, the
+  /// error of RFC 6749 section 5.2 for a grant which is "invalid, expired, revoked", rather than the `invalid_request` of
+  /// RFC 8693 section 2.2.2, so that the client can tell it apart from the refusals of policy, which a new subject token
+  /// doesn't change: those are `invalid_request`, `invalid_scope` or `invalid_target`, as is a subject token not issued
+  /// for the client. The description doesn't say why the token is invalid, which the event log has.
   private static TransitionModel<Tuple2<Tuple3<ExchangeRequest, UUID, ZonedDateTime>, Registration>, Void> exchange(Lifetimes lifetimes) {
     return onEvent(TokenExchangeAuthenticated).to(States.Exchanged)
         .assembleInput()
@@ -709,7 +712,7 @@ public interface Tokens {
         .map(d -> tuple(d.t1().t1(), d.t1().t2(), found(d.t2())))
         .when(d -> d.t1().t1().subjectToken() == null).then(
             refuse(),
-            d -> exchangeRefusal(d.t1().t1(), "invalid_request", "The subject token is invalid", d.t1().t1().invalidSubjectToken())
+            d -> exchangeRefusal(d.t1().t1(), "invalid_grant", "The subject token is invalid", d.t1().t1().invalidSubjectToken())
         )
         .when(d -> d.t1().t1().subjectToken().audience().stream().noneMatch(d.t2()::isNamedBy)).then(
             refuse(),
@@ -717,7 +720,7 @@ public interface Tokens {
         )
         .when(d -> d.t1().t1().subjectToken().expiresAt() <= d.t1().t3().toEpochSecond()).then(
             refuse(),
-            d -> exchangeRefusal(d.t1().t1(), "invalid_request", "The subject token is invalid", "The subject token has expired")
+            d -> exchangeRefusal(d.t1().t1(), "invalid_grant", "The subject token is invalid", "The subject token has expired")
         )
         // A token bound by DPoP is exchanged for one bound by DPoP, to the key of the client exchanging it, so that
         // the token on its behalf can't be used by anyone who gets hold of it either

@@ -1670,22 +1670,45 @@ public class IdentityProviderTest {
     assertThat(claims.getJSONObjectClaim("act")).isEqualTo(Map.of("sub", "hop", "act", Map.of("sub", "front")));
   }
 
+  /// A subject token which is invalid or has expired is told apart from the refusals of policy, as a new token may
+  /// be exchanged, e.g. by an MCP server which asks its client for one
   @Test
-  public void whenSubjectTokenIsInvalidOrNotForTheClientThenInvalidRequest() throws Exception {
+  public void whenSubjectTokenIsInvalidOrExpiredThenInvalidGrant() throws Exception {
     assertThat(register(Map.of("client_id", "guarded-app", "scope", "a")).statusCode()).isEqualTo(201);
     String secret = registerExchanger("guarded-mcp", "https://guarded-mcp.example.com", List.of("guarded-app"));
+    long now = Instant.now().getEpochSecond();
     String forged = new Keys(Keys.generate(), issuer, Clock.systemUTC()).sign(new Tokens.IssuedToken(
-        UUID.randomUUID().toString(), adminId, adminId, "a", Instant.now().getEpochSecond(), Instant.now().getEpochSecond() + 300, null, null, "https://guarded-mcp.example.com", null
+        UUID.randomUUID().toString(), adminId, adminId, "a", now, now + 300, null, null, "https://guarded-mcp.example.com", null
     ));
+    String expired = signingKeys.sign(new Tokens.IssuedToken(
+        UUID.randomUUID().toString(), adminId, adminId, "a", now - 600, now - 300, null, null, "https://guarded-mcp.example.com", null
+    ));
+    for (String subjectToken : List.of("not-a-token", forged, expired)) {
+      HttpResponse<String> response = exchange("guarded-mcp", secret, subjectToken, "audience=guarded-app");
+      assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
+      assertThat(json(response).get("error").asString()).isEqualTo("invalid_grant");
+      // The description doesn't say why, which the event log does
+      assertThat(json(response).get("error_description").asString()).isEqualTo("The subject token is invalid");
+    }
+    assertThat(eventLog())
+        .contains("The subject token has expired")
+        .contains("The subject token is not a valid access token of the identity provider");
+  }
+
+  /// A subject token not issued for the client is refused as a request the policy refuses, which a new token of the
+  /// same kind wouldn't change
+  @Test
+  public void whenSubjectTokenIsNotForTheClientThenInvalidRequest() throws Exception {
+    assertThat(register(Map.of("client_id", "picky-app", "scope", "a")).statusCode()).isEqualTo(201);
+    String secret = registerExchanger("picky-mcp", "https://picky-mcp.example.com", List.of("picky-app"));
     for (String subjectToken : List.of(
-        "not-a-token",
-        forged,
         subjectToken(ordersApi(), "a"),
         json(token(adminId, adminSecret, "grant_type=client_credentials")).get("access_token").asString()
     )) {
-      HttpResponse<String> response = exchange("guarded-mcp", secret, subjectToken, "audience=guarded-app");
+      HttpResponse<String> response = exchange("picky-mcp", secret, subjectToken, "audience=picky-app");
       assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
       assertThat(json(response).get("error").asString()).isEqualTo("invalid_request");
+      assertThat(json(response).get("error_description").asString()).isEqualTo("The subject token was not issued for the client");
     }
   }
 

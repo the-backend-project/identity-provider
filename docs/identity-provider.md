@@ -679,11 +679,17 @@ The response is the access token response, with `issued_token_type`, `urn:ietf:p
 A token exchange with a [DPoP](#dpop) proof gets a token bound to its key, so that the target can require DPoP of the
 service too. A subject token bound by DPoP can only be exchanged with a proof, so that the token on behalf of the
 client is bound too, to the key of the service, as the service can't make a proof with the key of the client it got
-the token from. Without one the exchange is refused with `invalid_dpop_proof`. A subject token which is invalid, has
-expired or wasn't issued for the client is refused with `invalid_request`, as RFC 8693 section 2.2.2 says, with the
-reason in the event log only, after the client is authenticated: that the token has expired, if it is otherwise a
-valid access token of the identity provider, or else that it is not one. So is a request without the subject token or the
-target, or with an actor token, `actor_token`, which isn't supported. The token exchanged is not one of a user at the
+the token from. Without one the exchange is refused with `invalid_dpop_proof`. A subject token which is invalid or has
+expired is refused with `invalid_grant`, the error of RFC 6749 section 5.2 for a grant which is "invalid, expired,
+revoked", with the description `The subject token is invalid` and the reason in the event log only, after the client
+is authenticated: that the token has expired, if it is otherwise a valid access token of the identity provider, or else
+that it is not one. RFC 8693 section 2.2.2 says `invalid_request`, which the identity provider keeps for the requests
+it refuses by its policy, which a new subject token wouldn't change: a subject token which wasn't issued for the
+client, one with 5 actors, or a request without the subject token or the target, or with an actor token,
+`actor_token`, which isn't supported. So a client exchanging tokens, e.g. an MCP server, can tell a subject token
+that a new one replaces, for which it may ask its own client, from a refusal of policy, which is a fault of the
+configuration. Other authorization servers answer refusals of policy with `invalid_grant` too, so the distinction
+holds with the identity provider only. The token exchanged is not one of a user at the
 UserInfo endpoint, which refuses it as it does a token of a client.
 
 ## Signing users in
