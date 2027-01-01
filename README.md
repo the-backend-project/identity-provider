@@ -94,7 +94,8 @@ bin/draw-diagrams.sh
 ## Releasing
 
 A release created on GitHub, with a tag such as `0.7.0`, runs the workflow [Release](.github/workflows/release.yml),
-which publishes the images of the identity provider and its backoffice, built from the release's version:
+which publishes the images of the identity provider and its backoffice, built from the release's version, with the
+reusable workflow `publish.yml` of [the-backend-project/agents](https://github.com/the-backend-project/agents#publishing-a-release):
 
 - `ghcr.io/the-backend-project/identity-provider-api:<version>`
 - `ghcr.io/the-backend-project/identity-provider-backoffice:<version>`
