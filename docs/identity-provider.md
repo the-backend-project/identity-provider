@@ -239,13 +239,14 @@ outbox request, so a request is never sent twice, also if the transition is calc
 - The host must resolve to public addresses only, not to loopback, private, link-local or other reserved addresses,
   nor IPv6 addresses outside global unicast (2000::/3) or embedding such an IPv4 address, so that the identity
   provider can't be made to call the services next to it. Hosts are resolved by Netty's asynchronous DNS resolver, with
-  the name servers of the system (`/etc/resolv.conf`) and the hosts file, so that a lookup holds no thread while it
-  waits, and name servers which are slow or never answer hold up only the documents of their hosts. The resolver drops
-  a host with an address which isn't public, and the connection is made to the addresses it checked, so a name server
-  can't answer the check with a public address and the connection with a private one (DNS rebinding). The document is
-  never fetched through a proxy, which would resolve the host again itself. Redirects aren't followed, the whole
-  response, its body included, must come within 5 seconds, and a document of more than 5 KB is refused as soon as it
-  is seen to be.
+  the name servers of the system (`/etc/resolv.conf`) and the hosts file, but no search domains, so that a lookup
+  holds no thread while it waits. A query is given up after 2 seconds, and the answers are cached for 30 seconds at
+  most (see Gaps for name servers that never answer). The resolver drops a host with an address which isn't public,
+  and the connection is made to the addresses it checked, so a name server can't answer the check with a public
+  address and the connection with a private one (DNS rebinding). The document is never fetched through a proxy, which
+  would resolve the host again itself. Redirects aren't followed, the whole response, its body included, must come
+  within 5 seconds, and a document of more than 5 KB is refused as soon as it is seen to be. The connection is closed
+  once the document has come.
 - The document must be a JSON object, with `client_id` the URL itself, and `redirect_uris`, which follow the rules of
   the redirect URIs of a public client (see [Clients](#clients)). `grant_types` defaults to `["authorization_code"]`,
   and may have `refresh_token` too. `response_types`, if present, must be `["code"]`. `client_name` is at most 200
@@ -1163,6 +1164,13 @@ and a stub upstream provider.
   removed, so the event log can be made to grow without bound. A document refused or unavailable isn't cached, and is
   fetched again at the next request. Limiting the fetches, per host and overall, and caching failures for a while, are
   not done yet. With `trusted`, only the documents of the hosts trusted are fetched.
+- With `CLIENT_ID_METADATA_DOCUMENTS=any`, the hosts of all client ids share the DNS resolver, the trusted hosts
+  included. A flood of client ids of hosts whose name server never answers keeps many queries in flight, each for
+  up to 2 seconds, which can slow or fail the lookups of other hosts while it lasts. The HTTP client also keeps a
+  small pool entry for each host it has fetched from, or tried to, for as long as the identity provider runs, so the
+  memory it uses grows with the number of hosts named
+  ([backend#640](https://github.com/the-backend-project/backend/issues/640)). With `trusted`, no other host is
+  resolved or connected to.
 - The keys of a client of a Client ID Metadata Document are those in its document, `jwks`: `jwks_uri` is not
   supported. The token endpoint uses the document as it was last fetched, and doesn't fetch it again when it has
   expired, so a client whose document no longer exists can redeem its codes and refresh its tokens until the refresh

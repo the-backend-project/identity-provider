@@ -34,11 +34,14 @@ public class MetadataDocumentClientTest {
   private static String base;
   /// Counted down when the client closes the connection of the slow body
   private static final CountDownLatch slowClosed = new CountDownLatch(1);
+  /// The `Connection` header of the last request of the document
+  private static volatile String connectionHeader;
 
   @BeforeAll
   public static void setUp() throws IOException {
     server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
     server.createContext("/client.json", exchange -> {
+      connectionHeader = exchange.getRequestHeaders().getFirst("Connection");
       byte[] body = "{\"client_id\": \"x\"}".getBytes(UTF_8);
       exchange.getResponseHeaders().add("Cache-Control", "max-age=60");
       exchange.sendResponseHeaders(200, body.length);
@@ -92,6 +95,8 @@ public class MetadataDocumentClientTest {
     assertThat(response.statusCode()).isEqualTo(200);
     assertThat(new String(response.body(), UTF_8)).isEqualTo("{\"client_id\": \"x\"}");
     assertThat(response.headers().firstValue("Cache-Control")).hasValue("max-age=60");
+    // The connection isn't kept for another request, which would keep it open idle
+    assertThat(connectionHeader).isEqualToIgnoringCase("close");
   }
 
   /// The loopback, as any address which isn't public, is refused before anything is sent, and so is plain http
@@ -127,7 +132,7 @@ public class MetadataDocumentClientTest {
   }
 
   /// Hosts are resolved asynchronously, so lookups that a name server never answers hold no threads: the deadline gives
-  /// up waiting for them, and other documents are fetched meanwhile, however many such lookups there are
+  /// up waiting for them, and other documents are fetched meanwhile. The resolver gives up their queries itself soon.
   @Test
   public void whenTheNameServerDoesNotAnswerThenOtherDocumentsAreStillFetched() throws IOException {
     // A name server that receives the queries and never answers them
@@ -143,6 +148,8 @@ public class MetadataDocumentClientTest {
       assertThat(waiting).noneMatch(CompletableFuture::isDone);
       assertThatThrownBy(() -> client.exchange(new HttpRequest<>(HttpRequest.Method.GET, URI.create("https://unanswered.example.com/a"), Headers.of(), null), Duration.ofMillis(500)).block())
           .hasMessageContaining("didn't arrive within 500 ms");
+      // The queries are given up after 2 seconds, well before the deadline of 5, so they aren't in flight for long
+      assertThat(waiting.getFirst()).failsWithin(Duration.ofSeconds(4)).withThrowableThat().withMessageContaining("its host is unknown");
       waiting.forEach(f -> f.cancel(true));
     }
   }

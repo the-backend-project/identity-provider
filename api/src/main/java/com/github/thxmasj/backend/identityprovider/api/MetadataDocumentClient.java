@@ -36,7 +36,8 @@ import reactor.core.publisher.Mono;
 /// most [MetadataDocuments#MaxDocumentBytes] bytes.
 ///
 /// It is a [NettyHttpClient], whose host names are resolved by Netty's asynchronous DNS resolver, with the name servers
-/// of the system, so that a lookup holds no thread while it waits for a name server, also one that never answers. The
+/// of the system, so that a lookup holds no thread while it waits for a name server, also one that never answers. A
+/// query is given up after 2 seconds, and each connection is closed once its document has come. The
 /// resolver drops a host with an address which isn't public, before anything is sent to it, and the connection is made
 /// to the addresses it checked, so a name server can't answer the check with a public address and the connection with a
 /// private one (DNS rebinding).
@@ -72,6 +73,10 @@ final class MetadataDocumentClient implements HttpClient {
         .build()
         // The connection given up with the deadline, rather than at reactor-netty's default of 30 seconds
         .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, (int) timeout.toMillis())
+        // A connection closed once its document has come, rather than kept for the next request, as a document is
+        // fetched again only once it has expired, and the hosts are any that client ids name, each of which would keep
+        // an idle connection open for as long as its server lets it, in a pool that never closes them
+        .keepAlive(false)
         // reactor-netty follows no redirects and uses no proxy unless told to: a proxy, e.g. of https.proxyHost, would
         // resolve the host again itself, past the check of its addresses
         .followRedirect(false)
@@ -80,6 +85,12 @@ final class MetadataDocumentClient implements HttpClient {
             // As the JDK's resolver does, rather than for as long as the name server of a host says, which any client id
             // may name, so that the cache of the hosts doesn't grow without bound
             .cacheMaxTimeToLive(Duration.ofSeconds(30))
+            // A query given up soon, and few of them for a host, so that the queries to name servers that never answer,
+            // of any hosts that client ids name, are in flight only briefly, as each holds an id of the resolver's
+            // while it is. The hosts of documents are names of the public internet, which no search domain completes.
+            .queryTimeout(Duration.ofSeconds(2))
+            .maxQueriesPerResolve(4)
+            .searchDomains(List.of())
             .dnsAddressResolverGroupProvider(dns -> new PublicAddresses(
                 nameServer == null ? dns : dns.nameServerProvider(new SingletonDnsServerAddressStreamProvider(nameServer)),
                 loopback
