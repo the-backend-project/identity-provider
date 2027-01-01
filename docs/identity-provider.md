@@ -1168,7 +1168,8 @@ and a stub upstream provider.
   included. A flood of client ids of hosts whose name server never answers keeps many queries in flight, each for
   up to 2 seconds, which can slow or fail the lookups of other hosts while it lasts. The HTTP client also keeps a
   small pool entry for each host it has fetched from, or tried to, for as long as the identity provider runs, so the
-  memory it uses grows with the number of hosts named
+  memory it uses grows with the number of hosts named, and it has at most 16 connections to a host, or twice the
+  processors if more, with twice as many fetches waiting, beyond which a fetch is refused as unavailable
   ([backend#640](https://github.com/the-backend-project/backend/issues/640)). With `trusted`, no other host is
   resolved or connected to.
 - The keys of a client of a Client ID Metadata Document are those in its document, `jwks`: `jwks_uri` is not

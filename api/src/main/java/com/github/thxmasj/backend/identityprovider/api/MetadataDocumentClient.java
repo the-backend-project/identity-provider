@@ -85,11 +85,13 @@ final class MetadataDocumentClient implements HttpClient {
             // As the JDK's resolver does, rather than for as long as the name server of a host says, which any client id
             // may name, so that the cache of the hosts doesn't grow without bound
             .cacheMaxTimeToLive(Duration.ofSeconds(30))
-            // A query given up soon, and few of them for a host, so that the queries to name servers that never answer,
-            // of any hosts that client ids name, are in flight only briefly, as each holds an id of the resolver's
-            // while it is. The hosts of documents are names of the public internet, which no search domain completes.
+            // A query given up soon, so that the queries to name servers that never answer, of any hosts that client
+            // ids name, are in flight only briefly, as each holds an id of the resolver's while it is. The queries of a
+            // host, of A and AAAA, again at the next name server, and of CNAMEs the name server didn't follow, are
+            // fewer than reactor-netty's default of 16, but enough for those. The hosts of documents are names of the
+            // public internet, which no search domain completes.
             .queryTimeout(Duration.ofSeconds(2))
-            .maxQueriesPerResolve(4)
+            .maxQueriesPerResolve(8)
             .searchDomains(List.of())
             .dnsAddressResolverGroupProvider(dns -> new PublicAddresses(
                 nameServer == null ? dns : dns.nameServerProvider(new SingletonDnsServerAddressStreamProvider(nameServer)),
