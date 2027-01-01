@@ -1,4 +1,5 @@
 # Functions shared by bin/start-mssql.sh and bin/start-postgres.sh, which source this file from the repository root.
+# Copied from the-backend-project/agents into each repository that uses its shared files: change it there.
 # A person running the scripts is asked before anything is replaced. Without a terminal, e.g. in CI, the scripts fail
 # instead of asking.
 

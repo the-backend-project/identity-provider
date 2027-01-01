@@ -1,3 +1,4 @@
+-- Copied from the-backend-project/agents into each repository that uses its shared files: change it there.
 CREATE DATABASE work;
 CREATE ROLE "Test";
 CREATE ROLE testlogin LOGIN PASSWORD 'Please_hide_me!' IN ROLE "Test";
