@@ -41,10 +41,18 @@ and follows the conventions of the backend project, in its
 - Don't add `Co-Authored-By` trailers for coding agents to commit messages.
 - Title a pull request as a [Conventional Commit](https://www.conventionalcommits.org/en/v1.0.0/), such as
   `feat: Add a page` or `fix(api)!: Change a response`, as it is squash-merged with its title as the commit's title.
-  In an app, merging a `feat`, `fix`, `perf` or `revert` releases and deploys it, and other types don't (see
+  `!` after the type or scope marks a breaking change, which the release takes its version from. In an app, merging a
+  `feat`, `fix`, `perf` or `revert` releases and deploys it, and other types don't (see
   [Deploying each merged pull request](https://github.com/the-backend-project/agents#deploying-each-merged-pull-request)).
-- Include `Closes #N` in the description of a pull request that resolves issue N. Say which documentation was updated, or
-  why none needed to change.
+- The description of a pull request becomes the body of its commit on `main`, which the release takes its notes from
+  (see [Releasing](https://github.com/the-backend-project/agents#releasing)). Lay it out in this order:
+  1. What changed and why, for someone who uses the library or the app, with no heading: the text of the notes.
+  2. `## How to adapt`, for a breaking change: what a repository that uses it has to change.
+  3. What only a reviewer needs, such as which documentation was updated, or why none needed to change, under
+     `## Review`. The notes leave out every heading but `## How to adapt`.
+  4. `Closes #N`, for a pull request that resolves issue N, and other trailers, which the notes leave out too.
+
+  Make the description final before turning on auto-merge, as the commit may get the description of that moment.
 - When you create a repository in the organization, tell the user, so that an owner can take it over: until then you
   are its admin, and it has no rules for `main` (see
   [Repositories the agents create](https://github.com/the-backend-project/agents#repositories-the-agents-create)).
@@ -66,12 +74,12 @@ is missing.
 
 - `/fix N` takes issue N from the board to a pull request, following the conventions above. See
   [The `/fix` skill](https://github.com/the-backend-project/agents#the-fix-skill).
-- `/fix` labels a pull request `breaking`, with a section `## How to adapt`, when a repository that uses the library
-  has to change to take it, since the release chooses its version by the label.
+- `/fix` marks a pull request breaking, with `!` in its title and a section `## How to adapt`, when a repository that
+  uses the library or the app has to change to take it, since the release chooses its version by the commits.
 - `/release [V]` starts the repository's workflow Release, which releases the library to GitHub Packages, as version V
-  or the one the labels of the pull requests call for, and opens a pull request in each repository that uses it, which
-  raises the version and records the checksums. The workflow also runs on a schedule. The poms on `main` keep the
-  version `0-SNAPSHOT`, which a release doesn't change. See
+  or the one the commits since the last release call for, and opens a pull request in each repository that uses it,
+  which raises the version and records the checksums. The workflow also runs on a schedule. The poms on `main` keep
+  the version `0-SNAPSHOT`, which a release doesn't change. See
   [Releasing](https://github.com/the-backend-project/agents#releasing) and
   [The `/release` skill](https://github.com/the-backend-project/agents#the-release-skill).
 - `/fix`, `/release` and this part of `AGENTS.md` are copied from

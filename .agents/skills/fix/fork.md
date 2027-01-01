@@ -29,8 +29,5 @@ board or push branches to `<repo>`:
 - Push the branch to the fork's remote (usually `origin`), not to `<base>`.
 - Open the pull request across forks, by adding `--head <fork-owner>:issue-N-<slug>`
   to `gh pr create`.
-- Leave out `--label breaking`: the user can't label the pull request. If
-  `breaking.md` finds the change breaking, start the description with "Breaking:" for
-  a reviewer to add the label.
 - If the issue belongs to another repository (`other-repository.md`), the user can't
   move it: stop and tell them which repository it belongs to.
