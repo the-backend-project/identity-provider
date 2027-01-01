@@ -39,6 +39,10 @@ and follows the conventions of the backend project, in its
 - Rebase onto `main` before the first push, and merge `main` into the branch after that. Don't force-push a branch that
   has been pushed.
 - Don't add `Co-Authored-By` trailers for coding agents to commit messages.
+- Title a pull request as a [Conventional Commit](https://www.conventionalcommits.org/en/v1.0.0/), such as
+  `feat: Add a page` or `fix(api)!: Change a response`, as it is squash-merged with its title as the commit's title.
+  In an app, merging a `feat`, `fix`, `perf` or `revert` releases and deploys it, and other types don't (see
+  [Deploying each merged pull request](https://github.com/the-backend-project/agents#deploying-each-merged-pull-request)).
 - Include `Closes #N` in the description of a pull request that resolves issue N. Say which documentation was updated, or
   why none needed to change.
 - When you create a repository in the organization, tell the user, so that an owner can take it over: until then you
