@@ -11,13 +11,17 @@ Release the library of the repository whose checkout the skill runs in, as in
 The repository's workflow `release.yml` makes the release, by hand or on a
 schedule, with the reusable workflow `release.yml` of
 `the-backend-project/agents` (see "Releasing" in its README). It releases the last
-commit of `main`, if a pull request other than a sync of the shared files was
-merged since the last release and the commit's build passed. It takes the next
-minor version below 1.0.0 if one of those pull requests has the label `breaking`,
-and the next patch version otherwise, or the version it is given. It creates the
-release, waits for `maven-deploy.yml` to publish the package, and opens a pull
-request in each repository of the organization that uses the library, which
-raises the version and records the checksums. The skill starts
+commit of `main`, if a commit other than a sync of the shared files was made
+since the last release and the commit's build passed. The pull requests are
+squash-merged with their titles and descriptions as the commits' titles and
+bodies, and the release reads only the commits. It takes the next minor version
+below 1.0.0 if one of those commits marks a breaking change, with `!` after the
+type or scope of its title or a footer `BREAKING CHANGE:`, and the next patch
+version otherwise, or the version it is given. It writes the notes from the
+commits into an annotated tag and the release, waits for `maven-deploy.yml` to
+publish the package, and opens a pull request in each repository of the
+organization that uses the library, which raises the version and records the
+checksums. The skill starts
 it, first as a dry run that creates nothing, and reports what it did. It changes
 nothing in the checkout it runs in.
 
@@ -112,48 +116,45 @@ project's settings allow.
    it waits for the runs still going on the commit. Or check
    `gh run view <id> --repo <repo> --json status,conclusion` until its status is
    `completed`. Read what it found with `gh run view <id> --repo <repo> --log`:
-   the step Release prints the pull requests since the last release, the version,
+   the step Release prints the commits since the last release, the version,
    the notes and each pull request it would open or update, and ends with a
    report.
 
-   If the run failed, tell the user why, from the log. If it failed because the
-   repository has no label `breaking`, tell the user that an owner of the
-   organization sets the repository up with `bin/set-up-repository.sh <name>` of
-   `the-backend-project/agents`, and that the breaking pull requests since the
-   last release are then labelled before the dry run is started again. If it
+   If the run failed, tell the user why, from the log. If it
    didn't start because the job asks for `packages: read`, which the repository's `release.yml` doesn't
    grant, tell the user to add `packages: read` to its `permissions`, as "Releasing"
    in the README shows. If it found nothing to
    release, tell the user and stop. If the user gave a version lower than the
-   pull requests call for, the log warns: tell the user.
+   commits call for, the log warns: tell the user.
 
-3. **Look for breaking pull requests without the label.** The label alone decides
-   the version, and a pull request may lack it although it is breaking, as when
-   it was merged before `/fix` labelled pull requests or a reviewer missed it.
-   Read each pull request of the dry run's list that isn't labelled `breaking`,
-   other than the syncs of the shared files: its description and its diff,
-   `gh pr view <number> --repo <repo> --json title,body,files` and
-   `gh pr diff <number> --repo <repo>`. Judge it by the definition `/fix` uses: it
+3. **Look for breaking commits that aren't marked so.** The commits alone decide
+   the version, and a commit may lack the `!` although it is breaking, as when it
+   was merged before `/fix` marked breaking changes so or a reviewer missed it.
+   Read each commit of the dry run's list that isn't marked breaking, other than
+   the syncs of the shared files: its message and its diff,
+   `gh api repos/<repo>/commits/<sha> --jq .commit.message` and
+   `gh api repos/<repo>/commits/<sha> -H 'Accept: application/vnd.github.diff'`.
+   Judge it by the definition `/fix` uses: it
    is breaking if a repository that uses the library has to change to take the
    release, as when a public type, method, module or artifact is renamed, changed
    or removed, a type is sealed or made final, a default or a behaviour that
    callers rely on changed, a pom stops managing a version or a plugin that the
    repositories that use it may rely on, or a convention that another repository
    relies on changed, where the repository documents such conventions. The log
-   names the pull requests that change a `pom.xml` without the label: read those
-   with particular care.
+   names the commits that change a `pom.xml` without being marked breaking: read
+   those with particular care.
 
 4. **Confirm, then release.** Show the user the version, the commit with its
-   title, the pull requests labelled `breaking`, or that there are none, the
-   pull requests that look breaking without the label, each with why, the notes
-   and the pull requests that would be opened or updated, and that releasing
-   publishes V, which
+   title, the commits marked breaking, or that there are none, the commits that
+   look breaking without the mark, each with why, the notes and the pull requests
+   that would be opened or updated, and that releasing publishes V, which
    can't be replaced. Then stop and ask the user to confirm, and don't go on until
-   they do. The label decides the version, so if the user thinks a pull request
-   is labelled wrongly, they change its label, or ask you to, with
-   `gh pr edit <number> --repo <repo> --add-label breaking` and a section
-   `## How to adapt` added to its description, which the pull requests in the
-   repositories that use the library quote. Then start over at step 2.
+   they do. A commit on `main` can't be changed, so if the user thinks one is
+   breaking although it isn't marked so, they give the version it calls for
+   instead, as V: start over at step 2 with it. Its notes and the pull requests
+   in the repositories that use the library then don't say how to adapt to it:
+   once they are opened, offer to comment on each of them how to adapt, with
+   `gh pr comment <number> --repo <other-repo> --body-file -`.
 
    Once confirmed, start the workflow with the version of the dry run, so that a
    pull request merged since doesn't change it without the user seeing it:
@@ -167,16 +168,16 @@ project's settings allow.
    agent lets a command run.
 
    If its log shows another commit than the dry run's, as when a pull request was
-   merged in between, tell the user which pull requests that added.
+   merged in between, tell the user which commits that added.
 
 5. **Report.** From the log of the run, tell the user the URL of the release,
    the run that published the package, and the pull requests opened or updated,
    each with its repository and URL. Say which of them Maven failed in while
    recording the checksums, as when a breaking change needs the repository's code
    to change: those are adapted on their branch before they are merged. Name the
-   pull requests that the log lists as changing poms without the label, which
-   are the first place to look, and their descriptions say so too. If the run
-   failed, tell them why, with the URL of the run. If it failed only for some of
+   commits that the log lists as changing poms without being marked breaking,
+   which are the first place to look, and their descriptions say so too. If the
+   run failed, tell them why, with the URL of the run. If it failed only for some of
    the repositories that use the library, the release and the package stay: say
    which repositories didn't get their pull request, and why. If publishing failed, the release stays: GitHub Packages
    refuses to replace what was published, so a rerun of the run of

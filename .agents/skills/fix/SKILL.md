@@ -260,15 +260,21 @@ opening the pull request. If you continue earlier work that has an open pull req
 ```sh
 git push -u <base> issue-N-<slug>
 gh pr create --repo <repo> --title "<type>: <what the change does>" --body-file - <<'EOF'
-Closes #N. ...
+<What changed and why, for someone who uses the library or the app.>
+
+## Review
+
+<Which pages of documentation were updated, or why none needed to change.>
+
+Closes #N
 EOF
 ```
 
 **Title it as a Conventional Commit**, such as `feat: Pick games from chess.com` or
 `fix(api): Refuse an empty game`, since the pull request is squash-merged with its
-title as the commit's title, and in a repository with
-`.github/workflows/release-merged.yml` that title decides whether merging it releases
-and deploys the app (see "Deploying each merged pull request" in
+title as the commit's title and its description as the commit's body, and in a
+repository with `.github/workflows/release-merged.yml` that title decides whether
+merging it releases and deploys the app (see "Deploying each merged pull request" in
 https://github.com/the-backend-project/agents#deploying-each-merged-pull-request).
 Choose the type by what the change does to what the repository runs or publishes:
 `feat` for something new it can do, `fix` for something it did wrong, `perf` for
@@ -279,9 +285,23 @@ breaking change gets `!` after the type or scope, as in `feat(api)!: ...`
 (`breaking.md`). Keep the title in line with the change when it grows, with
 `gh pr edit <number> --repo <repo> --title "..."`.
 
+**Lay the description out for the release notes**, which are written from the commits
+on `main`, in this order:
+
+1. What changed and why, for someone who uses the library or the app, with no heading
+   above it. This is the text of the notes.
+2. `## How to adapt`, for a breaking change (`breaking.md`).
+3. `## Review`: what only a reviewer needs, such as the pages of documentation that
+   were updated, or why none needed to change. The notes leave out every heading but
+   `## How to adapt`.
+4. `Closes #N`, last, which the notes leave out too.
+
+Keep the description in line with the change when it grows, with
+`gh pr edit <number> --repo <repo> --body-file -`, and make it final before anyone
+turns on auto-merge: the commit may get the description of that moment.
+
 Pass the description with `--body-file` and a quoted heredoc, never with `--body`:
-inside double quotes the shell runs whatever is in backticks. Include `Closes #N`, and
-name the pages of documentation that were updated, or say why none needed to change.
+inside double quotes the shell runs whatever is in backticks.
 
 Tell the user the pull request's URL and the absolute path of the worktree. If the
 fix isn't complete, for example because a question is open or tests fail, don't open
