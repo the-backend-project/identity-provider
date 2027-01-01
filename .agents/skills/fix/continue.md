@@ -82,9 +82,8 @@ a force push.
   another one. If the change has grown, update its title, which stays a Conventional
   Commit, and its description, with
   `gh pr edit <number> --repo <repo> --title "..." --body-file -`. Decide again
-  whether it is breaking (`breaking.md`), and make the label, the section
-  `## How to adapt` and the `!` of the title match, with
-  `gh pr edit <number> --repo <repo> --add-label breaking` or `--remove-label breaking`.
+  whether it is breaking (`breaking.md`), and make the section `## How to adapt` and
+  the `!` of the title match.
   If it was a draft and the fix is now complete, mark it ready with
   `gh pr ready <number> --repo <repo>`.
 - **Started over**: once the new pull request is open, close the earlier one, if it is
