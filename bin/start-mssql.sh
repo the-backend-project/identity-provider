@@ -1,13 +1,26 @@
 #!/bin/sh
 # Starts SQL Server for the tests on port 11433, and sets it up with test/mssql/init-server.sql and init-database.sql
+# Copied from the-backend-project/agents into each repository that uses its shared files: change it there.
+#
+#   bin/start-mssql.sh [image]
 set -e
-cd "$(dirname "$0")/.."
-. test/database.sh
 
 # The Azure SQL Database container, in preview, which is built for amd64 and arm64. It is only tagged latest, so the
 # digest of its "manifest list" pins the version.
 # > docker buildx imagetools inspect mcr.microsoft.com/mssql/azure-sql-db-server:latest
+# This is the only place the image is pinned: a new digest is changed in the-backend-project/agents, whose sync brings
+# it into the repositories.
 image=mcr.microsoft.com/mssql/azure-sql-db-server:latest@sha256:a3591ad6a6b0e47e768de141cd211c0bef2bf0b739cec0ff21b777894d6b411a
+
+# With the argument image, prints the image and exits, before anything else, for the Java kit's cache of the images
+# (docker-sbx/java/java.yaml), which runs this script from main of agents on its own, without the rest of the checkout.
+if [ "${1:-}" = image ]; then
+  echo "$image"
+  exit 0
+fi
+
+cd "$(dirname "$0")/.."
+. test/database.sh
 
 check_unchanged
 replace_existing mssql
