@@ -1,3 +1,4 @@
+-- Copied from the-backend-project/agents into each repository that uses its shared files: change it there.
 -- The logins and the database of the tests, run on master. test/mssql/init-database.sql then sets up the database,
 -- connected to it, as the server is an Azure SQL Database, where USE can't switch to another database. Both can be
 -- run again, also after a run that failed half way.

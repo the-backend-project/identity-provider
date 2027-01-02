@@ -1,12 +1,25 @@
 #!/bin/sh
 # Starts PostgreSQL for the tests on port 15432, and sets it up with test/postgres/init.sql
+# Copied from the-backend-project/agents into each repository that uses its shared files: change it there.
+#
+#   bin/start-postgres.sh [image]
 set -e
-cd "$(dirname "$0")/.."
-. test/database.sh
 
 # Support multiple architectures using the digest for the "manifest list".
 # > docker buildx imagetools inspect postgres:18.4
+# This is the only place the image is pinned: a new digest is changed in the-backend-project/agents, whose sync brings
+# it into the repositories.
 image=postgres:18.4@sha256:a02db8cac496f15b094798a38254f14d6e00741f709360e5e00bb6668ea31636
+
+# With the argument image, prints the image and exits, before anything else, for the Java kit's cache of the images
+# (docker-sbx/java/java.yaml), which runs this script from main of agents on its own, without the rest of the checkout.
+if [ "${1:-}" = image ]; then
+  echo "$image"
+  exit 0
+fi
+
+cd "$(dirname "$0")/.."
+. test/database.sh
 
 check_unchanged
 replace_existing postgres

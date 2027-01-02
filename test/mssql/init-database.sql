@@ -1,3 +1,4 @@
+-- Copied from the-backend-project/agents into each repository that uses its shared files: change it there.
 -- The users and rights of the tests in the database work, run connected to it, after test/mssql/init-server.sql has
 -- created it and the logins
 IF DATABASE_PRINCIPAL_ID('testuser') IS NULL
