@@ -115,6 +115,7 @@
 29c1f9a8329ba29806f98fb2ec78768870c7def2cc8be435617680577662cfaf  org/apache/maven/doxia/doxia-sink-api/2.2.0/doxia-sink-api-2.2.0.pom
 29e3eaed16fff23633143e7e2b0482cfc853ad6fe7155a0026c4328917f89490  com/azure/azure-json/1.5.1/azure-json-1.5.1.pom
 2a1940e774b844f867ffdbc204fbf36bab32ec268092baff748121932dc180c2  com/ongres/stringprep/saslprep/2.4/saslprep-2.4.pom
+2a8824eae9ac4ca878391c575e83ed1b1fc6e4181240ef79496cca0e2b787fc8  com/github/thxmasj/backend/diagram/0.8.0/diagram-0.8.0.jar
 2b1a1c0b60f840ab6488def04cb7769c6f7da32f64c476b38b06b9951890231f  org/apache/maven/surefire/surefire-booter/3.7.0/surefire-booter-3.7.0.pom
 2b3f02f2d0ec3e95884f9ab415596ce627492469c2d8fd75e3fb00fb69532c44  org/sonatype/sisu/sisu-guice/2.1.7/sisu-guice-2.1.7.pom
 2b73ff73bcafdaab15b71b8bec4bc31096dee30fdce5c0d444684813283fee3d  io/projectreactor/netty/reactor-netty-core/1.4.0/reactor-netty-core-1.4.0.jar
@@ -209,6 +210,7 @@
 4946e60a547c8eda69f3bc23c5b6f0dadcf8469ea49b1d1da7de34aecfcf18dd  org/apache/apache/9/apache-9.pom
 4a55cff79ca6326639181041b2ab1a6d9237661205c1f7f62db7bf85ccd7815f  org/apache/maven/plugins/maven-source-plugin/3.4.0/maven-source-plugin-3.4.0.jar
 4a8f3bc226f6f1b7f7362fa2a6e1da451561f86783ec512176e1c467a03708eb  org/apache/maven/shared/maven-shared-components/48/maven-shared-components-48.pom
+4ac1f6746960344d45b6e40574ec93c76fd21fb9d407376d13f0bce77fcb7008  com/github/thxmasj/backend/backoffice/0.8.0/backoffice-0.8.0.pom
 4aee72f9b30b507964c2f52b63f70e7b41fb9d957359cb5dc13c428abb4b6189  org/apache/maven/doxia/doxia-integration-tools/2.0.0/doxia-integration-tools-2.0.0.jar
 4b05895d1cd65013d4b8e7eeb09cde6b567b4c31729fe5c77c0f0898b5e04b88  org/apache/maven/doxia/doxia-sink-api/2.0.0/doxia-sink-api-2.0.0.pom
 4b3b26c438d0b41d5a0613787115ea4013adeae1478314535976b2b3a65fc2f8  org/codehaus/plexus/plexus-archiver/4.12.0/plexus-archiver-4.12.0.pom
@@ -490,6 +492,7 @@ a5a3a1aec96113b1e953545c3d8c5117ff0220c56f7293c6fff7d35b1cd37c14  org/junit/plat
 a5cafbf2ea2ddd52bcd5b0b532db67b939d1fc3338555b6e073c32b46d7645f5  org/junit/platform/junit-platform-engine/1.14.5/junit-platform-engine-1.14.5.jar
 a5faffad416b0a27d223df3cddb52d856c07557928ba745c2f9397158fd61739  tools/jackson/jackson-bom/3.1.9/jackson-bom-3.1.9.pom
 a655b6a5dc00d1bebc91fb2b15c0c7e8aeac9d6bdcf879595505370e27530287  org/junit/junit-bom/6.0.3/junit-bom-6.0.3.pom
+a6f20346daad7578f78818a516c6e626a7bedcf3b8ad6a3a48ffc20c5ba7294d  com/github/thxmasj/backend/diagram/0.8.0/diagram-0.8.0.pom
 a6f50cb3f413875c039652269d2a89f8878d0d9fc8cc662fc13591ca20d84758  org/apache/velocity/tools/velocity-tools-generic/3.1/velocity-tools-generic-3.1.pom
 a709ce17111e4149d9b79a5295644e0cd5a8355aec4b2ef4c0436aba7b25d08a  org/iq80/snappy/snappy/0.4/snappy-0.4.pom
 a74bd487718e07d3e30b26de1ca2775e70b51b8c1235b6fa7cfb619f2611d6de  net/minidev/json-smart/2.6.1/json-smart-2.6.1.pom
@@ -646,6 +649,7 @@ d6be915c0611908f48fcaf9d206eb433d6448370e5141fdbe8f27474330929fc  org/apache/mav
 d76a8ea1b84a07ec38cad9a7f040984535e5cda96c78143c4b572a181e7d8862  com/fasterxml/jackson/jackson-parent/2.23/jackson-parent-2.23.pom
 d78396e3c5bce3f2865c9186647481e5589d34cacc632484715b686108d17c66  net/bytebuddy/byte-buddy/1.18.3/byte-buddy-1.18.3.jar
 d78bd8524c5f8380a190a6525686629a95dfe512df21111383a6d8c0923a4415  org/apache/apache/33/apache-33.pom
+d792fe5ef8a066b8090d2e36d7a13732a446d0f289ebd4bfa12d0e4347ce10c1  com/github/thxmasj/backend/backoffice/0.8.0/backoffice-0.8.0.jar
 d7a08a99b2502f0bb68cd4e1f984f0bf69324aaa208bd0f73366c03fc3548a42  org/junit/junit-bom/5.13.4/junit-bom-5.13.4.pom
 d7a73a63cc0c09a066200e85cda560b262072fe64bd515c8e3e242071b1cd0cc  io/vertx/vertx-sql-client-codec/5.2.5/vertx-sql-client-codec-5.2.5.pom
 d82408269aada2eb1521ee8ff17f7c67333684f8ed2a09a9e35badd2e7575957  org/apache/maven/shared/maven-shared-components/19/maven-shared-components-19.pom

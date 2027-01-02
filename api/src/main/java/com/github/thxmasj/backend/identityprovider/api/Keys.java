@@ -1,7 +1,7 @@
 package com.github.thxmasj.backend.identityprovider.api;
 
+import com.github.thxmasj.backend.http.inbox.AccessToken;
 import com.github.thxmasj.backend.http.inbox.AccessTokenVerifier;
-import com.github.thxmasj.backend.http.inbox.AccessTokenVerifier.AccessToken;
 import com.github.thxmasj.backend.identityprovider.Clients;
 import com.github.thxmasj.backend.identityprovider.Tokens;
 import com.nimbusds.jose.JOSEException;
